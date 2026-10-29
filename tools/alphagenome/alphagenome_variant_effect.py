@@ -14,9 +14,9 @@ import sys
 import cyvcf2
 import numpy as np
 from alphagenome.data import genome
-from alphagenome.models import dna_client
+from alphagenome.models.v1 import dna_client
 
-__version__ = "0.6.1"
+__version__ = "0.10.0"
 
 OUTPUT_TYPE_MAP = {
     "RNA_SEQ": dna_client.OutputType.RNA_SEQ,
@@ -59,11 +59,11 @@ SEQUENCE_LENGTH_MAP = {
 }
 
 
-def create_model(api_key, local_model=False):
+def create_model(api_key, local_model=False, model_version="ALL_FOLDS"):
     if local_model:
         from alphagenome_research.model import dna_model
-        return dna_model.create_from_huggingface("all_folds")
-    return dna_client.create(api_key)
+        return dna_model.create_from_huggingface(model_version.lower())
+    return dna_client.create(api_key, model_version=dna_client.ModelVersion[model_version])
 
 
 def compute_max_abs_lfc(ref_values, alt_values):
@@ -117,7 +117,8 @@ def run(args):
             ontology_terms = [t.strip() for t in args.ontology_terms.split(",") if t.strip()]
 
         logging.info("Connecting to AlphaGenome...")
-        model = create_model(api_key, local_model=args.local_model)
+        model = create_model(api_key, local_model=args.local_model,
+                             model_version=args.model_version)
         logging.info("Model ready.")
 
     vcf_reader = cyvcf2.VCF(args.input)
@@ -242,6 +243,9 @@ def parse_arguments():
     parser.add_argument("--input", required=True, help="Input VCF file")
     parser.add_argument("--output", required=True, help="Output VCF file")
     parser.add_argument("--api-key", default=None, help="AlphaGenome API key (or set ALPHAGENOME_API_KEY)")
+    parser.add_argument("--model-version", default="ALL_FOLDS",
+                        choices=["ALL_FOLDS", "FOLD_0", "FOLD_1", "FOLD_2", "FOLD_3"],
+                        help="Model version; FOLD_N held that part of the genome out of training")
     parser.add_argument(
         "--organism", choices=["human", "mouse"], default="human",
         help="Organism (default: human)",

@@ -18,8 +18,8 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 from alphagenome.data import genome
-from alphagenome.models import dna_client
-from alphagenome.models.variant_scorers import RECOMMENDED_VARIANT_SCORERS
+from alphagenome.models.v1 import dna_client
+from alphagenome.models.v1.variant_scorers import RECOMMENDED_VARIANT_SCORERS
 
 
 def _col_as_list(df, col):
@@ -173,7 +173,7 @@ def _load_mock_ism_results(path):
     return regions, data.get("scorers", [])
 
 
-__version__ = "0.6.1"
+__version__ = "0.10.0"
 
 ORGANISM_MAP = {
     "human": dna_client.Organism.HOMO_SAPIENS,
@@ -188,11 +188,11 @@ SEQUENCE_LENGTH_MAP = {
 }
 
 
-def create_model(api_key, local_model=False):
+def create_model(api_key, local_model=False, model_version="ALL_FOLDS"):
     if local_model:
         from alphagenome_research.model import dna_model
-        return dna_model.create_from_huggingface("all_folds")
-    return dna_client.create(api_key)
+        return dna_model.create_from_huggingface(model_version.lower())
+    return dna_client.create(api_key, model_version=dna_client.ModelVersion[model_version])
 
 
 def parse_bed(bed_path, max_regions, max_region_width):
@@ -284,7 +284,8 @@ def run(args):
     logging.info("Loaded %d regions", len(regions))
 
     logging.info("Connecting to AlphaGenome...")
-    model = create_model(api_key, local_model=args.local_model)
+    model = create_model(api_key, local_model=args.local_model,
+                         model_version=args.model_version)
     logging.info("Model ready.")
 
     stats = {"regions": 0, "scored": 0, "errors": 0}
@@ -344,6 +345,9 @@ def parse_arguments():
     parser.add_argument("--input", required=True, help="Input BED file")
     parser.add_argument("--output", required=True, help="Output TSV file")
     parser.add_argument("--api-key", default=None, help="AlphaGenome API key (or set ALPHAGENOME_API_KEY)")
+    parser.add_argument("--model-version", default="ALL_FOLDS",
+                        choices=["ALL_FOLDS", "FOLD_0", "FOLD_1", "FOLD_2", "FOLD_3"],
+                        help="Model version; FOLD_N held that part of the genome out of training")
     parser.add_argument(
         "--organism", choices=["human", "mouse"], default="human",
     )
