@@ -19,7 +19,7 @@ import pandas as pd
 from alphagenome.data import genome
 from alphagenome.models.v1 import dna_client
 from alphagenome.models.v1.variant_scorers import RECOMMENDED_VARIANT_SCORERS
-from alphagenome_model import add_model_arguments, create_model, get_api_key, is_local
+from alphagenome_model import add_model_arguments, create_model, get_api_key, is_local, prepare_local_inputs
 
 
 def _col_as_list(df, col):
@@ -226,6 +226,9 @@ def run(args):
     logging.info("Organism: %s", args.organism)
     logging.info("Sequence length: %s", args.sequence_length)
     logging.info("Max regions: %d, max region width: %dbp", args.max_regions, args.max_region_width)
+
+    if (args.test_fixture or args.mock_ism_results) and args.checkpoint:
+        prepare_local_inputs(args)
 
     if args.test_fixture:
         import json

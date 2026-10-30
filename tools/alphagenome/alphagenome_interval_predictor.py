@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 from alphagenome.data import genome
 from alphagenome.models.v1 import dna_client
-from alphagenome_model import add_model_arguments, create_model, get_api_key
+from alphagenome_model import add_model_arguments, create_model, get_api_key, prepare_local_inputs
 
 __version__ = "0.10.0"
 
@@ -148,6 +148,9 @@ def run(args):
     logging.info("Organism: %s", args.organism)
     logging.info("Sequence length: %s", args.sequence_length)
     logging.info("Max intervals: %d", args.max_intervals)
+
+    if args.test_fixture and args.checkpoint:
+        prepare_local_inputs(args)
 
     if args.test_fixture:
         import json

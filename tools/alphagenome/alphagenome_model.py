@@ -77,7 +77,8 @@ def is_local(model):
 
 def create_model(args, api_key):
     if args.checkpoint:
-        return create_local_model(args.checkpoint, args.genome_fasta, args.annotation_dir, args.organism)
+        checkpoint_dir = prepare_local_inputs(args)
+        return create_local_model(checkpoint_dir, args.genome_fasta, args.annotation_dir, args.organism)
     return dna_client.create(api_key, model_version=dna_client.ModelVersion[args.model_version])
 
 
@@ -122,6 +123,16 @@ def check_genome(genome_fasta, organism_name):
         )
 
 
+def prepare_local_inputs(args):
+    """Check the local-run inputs and unpack the weights; returns the checkpoint directory.
+
+    Fixture-mode tests call this too, so CI covers it without a real model.
+    """
+    if args.genome_fasta:
+        check_genome(args.genome_fasta, args.organism)
+    return extract_checkpoint(args.checkpoint, os.path.abspath("alphagenome_checkpoint"))
+
+
 def local_organism_settings(genome_fasta, annotation_dir, organism_name):
     # Imported here so API and fixture runs don't pay for loading JAX.
     from alphagenome_research.model import dna_model
@@ -129,8 +140,6 @@ def local_organism_settings(genome_fasta, annotation_dir, organism_name):
     # Either may be None: predict_sequence needs neither, interval and variant
     # methods need the genome, and variant scorers need the annotations.
     organism = ORGANISMS[organism_name]
-    if genome_fasta:
-        check_genome(genome_fasta, organism_name)
     defaults = dna_model.default_organism_settings()[organism]
     paths = {"fasta_path": genome_fasta or None}
     for field in ANNOTATION_FIELDS:
@@ -152,7 +161,7 @@ def local_organism_settings(genome_fasta, annotation_dir, organism_name):
     return {organism: dna_model.OrganismSettings(**paths)}
 
 
-def create_local_model(checkpoint_archive, genome_fasta, annotation_dir, organism_name):
+def create_local_model(checkpoint_dir, genome_fasta, annotation_dir, organism_name):
     # Imported here so API and fixture runs don't pay for loading JAX.
     import jax
     from alphagenome_research.model import dna_model
@@ -168,7 +177,6 @@ def create_local_model(checkpoint_archive, genome_fasta, annotation_dir, organis
         logging.warning("No GPU visible to JAX; local AlphaGenome inference will be very slow")
         device = devices[0]
 
-    checkpoint_dir = extract_checkpoint(checkpoint_archive, os.path.abspath("alphagenome_checkpoint"))
     logging.info("Loading local AlphaGenome checkpoint from %s", checkpoint_dir)
     return dna_model.create(
         checkpoint_dir,
