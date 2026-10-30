@@ -123,6 +123,7 @@ def check_genome(genome_fasta, organism_name):
 
 
 def local_organism_settings(genome_fasta, annotation_dir, organism_name):
+    # Imported here so API and fixture runs don't pay for loading JAX.
     from alphagenome_research.model import dna_model
 
     # Either may be None: predict_sequence needs neither, interval and variant
@@ -152,6 +153,7 @@ def local_organism_settings(genome_fasta, annotation_dir, organism_name):
 
 
 def create_local_model(checkpoint_archive, genome_fasta, annotation_dir, organism_name):
+    # Imported here so API and fixture runs don't pay for loading JAX.
     import jax
     from alphagenome_research.model import dna_model
 
