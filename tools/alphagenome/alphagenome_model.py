@@ -89,7 +89,13 @@ def extract_checkpoint(archive, dest):
     if not tarfile.is_tarfile(archive):
         raise ValueError("Model weights must be a .tar or .tar.gz archive of an AlphaGenome checkpoint")
     with tarfile.open(archive, "r:*") as tar:
-        tar.extractall(dest, filter="data")
+        try:
+            tar.extractall(dest, filter="data")
+        except tarfile.LinkOutsideDestinationError as e:
+            raise ValueError(
+                f"{e}. A Hugging Face download keeps its files behind symlinks; "
+                "pack it with tar's -h option so the archive holds the files themselves."
+            ) from e
     roots = [dirpath for dirpath, _, files in os.walk(dest) if CHECKPOINT_MARKER in files]
     if len(roots) != 1:
         raise ValueError(
