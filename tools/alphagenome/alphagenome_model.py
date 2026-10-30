@@ -152,12 +152,17 @@ def create_local_model(checkpoint_archive, genome_fasta, annotation_dir, organis
 
     devices = jax.devices()
     logging.info("JAX devices: %s", ", ".join(str(d) for d in devices))
+    # alphagenome_research refuses to fall back to CPU unless it's handed the
+    # device explicitly; leave GPU/TPU selection to its own default.
+    device = None
     if all(d.platform == "cpu" for d in devices):
         logging.warning("No GPU visible to JAX; local AlphaGenome inference will be very slow")
+        device = devices[0]
 
     checkpoint_dir = extract_checkpoint(checkpoint_archive, os.path.abspath("alphagenome_checkpoint"))
     logging.info("Loading local AlphaGenome checkpoint from %s", checkpoint_dir)
     return dna_model.create(
         checkpoint_dir,
         organism_settings=organism_settings,
+        device=device,
     )
