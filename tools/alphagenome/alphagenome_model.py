@@ -23,8 +23,9 @@ ORGANISMS = {
 
 # alphagenome_research's default_organism_settings() reads annotation data from
 # DeepMind's public bucket. A Galaxy annotation directory mirrors that bucket's
-# layout, so local paths are derived from the defaults and stay in step with
-# whatever alphagenome_research version is installed.
+# layout, so local paths are derived from the defaults. The data manager pins
+# the file list for alphagenome_research 0.3.0, so a version bump that changes
+# the defaults needs a matching data manager update.
 ANNOTATION_URL_PREFIXES = (
     "https://storage.googleapis.com/alphagenome/",
     "gs:///alphagenome/",
