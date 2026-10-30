@@ -102,9 +102,10 @@ def run(args):
         organism = ORGANISM_MAP[args.organism]
         seq_length = SEQUENCE_LENGTH_MAP[args.sequence_length]
         requested_outputs = [OUTPUT_TYPE_MAP[t] for t in args.output_types]
-        ontology_terms = []
+        # None means every track; an empty list would select none on the local backend.
+        ontology_terms = None
         if args.ontology_terms:
-            ontology_terms = [t.strip() for t in args.ontology_terms.split(",") if t.strip()]
+            ontology_terms = [t.strip() for t in args.ontology_terms.split(",") if t.strip()] or None
 
         logging.info("Connecting to AlphaGenome...")
         model = create_model(args, api_key)
