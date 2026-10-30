@@ -59,12 +59,13 @@ REFERENCES = {
 TEST_FILE = "reference/exon/hg38/polyadb_human_v3_exon3_contiguous_gtfv46.feather"
 CHUNK = 2 ** 20
 ATTEMPTS = 3
+TIMEOUT = 60
 
 
 def fetch(url, dest):
     """Stream url to dest and return the base64 md5 of what was written."""
     md5 = hashlib.md5()
-    with urlopen(url) as src, open(dest, "wb") as dst:
+    with urlopen(url, timeout=TIMEOUT) as src, open(dest, "wb") as dst:
         while True:
             chunk = src.read(CHUNK)
             if not chunk:
@@ -77,10 +78,15 @@ def fetch(url, dest):
 def download(relpath, expected_md5, target_directory):
     dest = os.path.join(target_directory, relpath)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    # Multi-GB downloads can end early without an error, which only the
-    # checksum catches, so retry before giving up.
+    # A download of a few hundred MB can drop mid-stream, either with a
+    # connection error or by ending early, which only the checksum catches,
+    # so retry both before giving up.
     for attempt in range(1, ATTEMPTS + 1):
-        actual = fetch(BASE_URL + relpath, dest)
+        try:
+            actual = fetch(BASE_URL + relpath, dest)
+        except OSError as e:
+            sys.stderr.write(f"Download of {relpath} failed (attempt {attempt}/{ATTEMPTS}): {e}\n")
+            continue
         if actual == expected_md5:
             sys.stderr.write(f"Downloaded {relpath}\n")
             return
