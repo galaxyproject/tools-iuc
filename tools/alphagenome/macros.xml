@@ -7,7 +7,9 @@
             <requirement type="package" version="@TOOL_VERSION@">alphagenome</requirement>
             <requirement type="package" version="0.31.4">cyvcf2</requirement>
             <requirement type="package" version="2.3.3">pandas</requirement>
-            <credentials name="alphagenome" version="1.0" label="AlphaGenome API" description="API key from Google DeepMind AlphaGenome">
+            <requirement type="package" version="0.3.0">alphagenome-research</requirement>
+            <!-- Optional because local runs use the user's own model weights instead of the API -->
+            <credentials name="alphagenome" version="1.0" label="AlphaGenome API" description="API key from Google DeepMind AlphaGenome" optional="true">
                 <secret name="api_key" inject_as_env="ALPHAGENOME_API_KEY" label="API Key" description="Your personal AlphaGenome API key (https://deepmind.google.com/science/alphagenome)"/>
             </credentials>
         </requirements>
@@ -53,6 +55,37 @@
             <option value="FOLD_3">Fold 3 held out</option>
         </param>
     </xml>
+    <xml name="backend_conditional">
+        <conditional name="backend">
+            <param name="backend_select" type="select" label="Run AlphaGenome" help="The API runs on Google DeepMind's servers with your API key. A local run uses AlphaGenome model weights you downloaded yourself and uploaded to your history.">
+                <option value="api" selected="true">Through the AlphaGenome API</option>
+                <option value="local">Locally, with model weights from your history</option>
+            </param>
+            <when value="api">
+                <expand macro="model_version_param"/>
+            </when>
+            <when value="local">
+                <param name="checkpoint" type="data" format="tar" label="AlphaGenome model weights" help="A .tar.gz of an AlphaGenome checkpoint from Kaggle or Hugging Face, downloaded after accepting the AlphaGenome model terms. The checkpoint you upload decides the fold (all folds, or one held-out fold)."/>
+                <yield/>
+            </when>
+        </conditional>
+    </xml>
+    <!-- Expanded inside backend_conditional by tools that work in genome coordinates -->
+    <xml name="local_reference_params">
+        <param name="genome" type="select" label="Reference genome" help="Must match the organism: hg38 for human, mm10 for mouse.">
+            <options from_data_table="fasta_indexes">
+                <!-- AlphaGenome only knows hg38 and mm10 coordinates; the script checks the build against the organism -->
+                <filter type="regexp" column="dbkey" value="^(hg38|mm10)$"/>
+                <validator type="no_options" message="No indexed hg38 or mm10 genome is installed. A Galaxy administrator must add one to the fasta_indexes data table (for example with the SAM FASTA index builder data manager)."/>
+            </options>
+        </param>
+        <param name="annotation" type="select" label="AlphaGenome annotation data">
+            <options from_data_table="alphagenome_annotation">
+                <filter type="param_value" ref="organism" column="organism"/>
+                <validator type="no_options" message="No AlphaGenome annotation data is installed for this organism. A Galaxy administrator must install it with the AlphaGenome annotation data manager."/>
+            </options>
+        </param>
+    </xml>
     <xml name="test_fixture_param">
         <param name="test_fixture" type="hidden" value=""/>
     </xml>
@@ -64,17 +97,45 @@
                 --ontology-terms '$ontology_terms'
             #end if
     ]]></token>
-    <token name="@CMD_MODEL_VERSION@"><![CDATA[
-            --model-version '$model_version'
+    <token name="@CMD_BACKEND@"><![CDATA[
+            #if $backend.backend_select == "local"
+                --checkpoint '$backend.checkpoint'
+            #else
+                --model-version '$backend.model_version'
+            #end if
     ]]></token>
-    <token name="@HELP_API_KEY@"><![CDATA[
-**API key**
+    <token name="@CMD_LOCAL_REFERENCE@"><![CDATA[
+            #if $backend.backend_select == "local"
+                --genome-fasta '$backend.genome.fields.path'
+                --annotation-dir '$backend.annotation.fields.path'
+            #end if
+    ]]></token>
+    <token name="@HELP_BACKEND@"><![CDATA[
+**Running AlphaGenome**
 
-These tools call Google DeepMind's AlphaGenome API, which needs a personal API key. Request one
+AlphaGenome is available for non-commercial use only. Either way of running it requires you to
+accept Google DeepMind's terms yourself; Galaxy does not hold a shared key or shared model weights.
+
+*Through the API.* Google DeepMind's servers run the model, using a personal API key. Request one
 at https://deepmind.google.com/science/alphagenome, then add it in Galaxy through the credentials
 prompt on this tool's form, or under **User > Preferences > Manage Your Tools Credentials**. Keys
-are personal and may not be shared. AlphaGenome is available for non-commercial use only; see
-the AlphaGenome terms of use, which also cover publishing its outputs.
+are personal and may not be shared. The API terms of use also cover publishing its outputs.
+
+*Locally, with your own model weights.* The model runs in Galaxy using weights you upload:
+
+1. Accept the AlphaGenome model terms (https://deepmind.google.com/science/alphagenome/model-terms)
+   on Kaggle (https://www.kaggle.com/models/google/alphagenome) or Hugging Face
+   (https://huggingface.co/collections/google/alphagenome).
+2. Download the checkpoint you want (``all_folds``, or one of ``fold_0`` to ``fold_3``). Kaggle
+   offers it as a ``.tar.gz``; a Hugging Face download is a directory, which you can pack with
+   ``tar czf alphagenome-all-folds.tar.gz alphagenome-all-folds/``.
+3. Upload the archive (about 2 GB) to your Galaxy history and select it under *Model weights*.
+
+The weights stay in your history and are only used by your own jobs. Local runs also need an
+indexed hg38 or mm10 genome from the server's built-in reference data, and AlphaGenome's
+GENCODE annotations, which a Galaxy administrator installs with the AlphaGenome annotation data
+manager. They run much faster on a GPU, so Galaxy servers may send
+them to GPU nodes.
     ]]></token>
     <token name="@HELP_SCORE_WINDOWS@"><![CDATA[
 **How scores are aggregated**

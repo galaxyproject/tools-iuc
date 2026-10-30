@@ -9,13 +9,13 @@ characterization of the chromatin/expression landscape.
 import argparse
 import csv
 import logging
-import os
 import sys
 
 import numpy as np
 import pandas as pd
 from alphagenome.data import genome
 from alphagenome.models.v1 import dna_client
+from alphagenome_model import add_model_arguments, create_model, get_api_key
 
 __version__ = "0.10.0"
 
@@ -41,13 +41,6 @@ SEQUENCE_LENGTH_MAP = {
     "512KB": 524_288,
     "1MB": 1_048_576,
 }
-
-
-def create_model(api_key, local_model=False, model_version="ALL_FOLDS"):
-    if local_model:
-        from alphagenome_research.model import dna_model
-        return dna_model.create_from_huggingface(model_version.lower())
-    return dna_client.create(api_key, model_version=dna_client.ModelVersion[model_version])
 
 
 def parse_bed(bed_path, max_intervals):
@@ -168,10 +161,7 @@ def run(args):
         logging.info("Fixture mode: wrote %d rows to %s", len(fixture_data["rows"]), args.output)
         return
 
-    api_key = args.api_key or os.environ.get("ALPHAGENOME_API_KEY")
-    if not api_key and not args.local_model:
-        logging.error("No API key provided. Set ALPHAGENOME_API_KEY or use --api-key")
-        sys.exit(1)
+    api_key = get_api_key(args)
 
     organism = ORGANISM_MAP[args.organism]
     seq_length = SEQUENCE_LENGTH_MAP[args.sequence_length]
@@ -187,8 +177,7 @@ def run(args):
     logging.info("Loaded %d intervals", len(intervals))
 
     logging.info("Connecting to AlphaGenome...")
-    model = create_model(api_key, local_model=args.local_model,
-                         model_version=args.model_version)
+    model = create_model(args, api_key)
     logging.info("Model ready.")
 
     stats = {"total": 0, "predicted": 0, "errors": 0}
@@ -266,10 +255,7 @@ def parse_arguments():
     )
     parser.add_argument("--input", required=True, help="Input BED file")
     parser.add_argument("--output", required=True, help="Output TSV file")
-    parser.add_argument("--api-key", default=None, help="AlphaGenome API key (or set ALPHAGENOME_API_KEY)")
-    parser.add_argument("--model-version", default="ALL_FOLDS",
-                        choices=["ALL_FOLDS", "FOLD_0", "FOLD_1", "FOLD_2", "FOLD_3"],
-                        help="Model version; FOLD_N held that part of the genome out of training")
+    add_model_arguments(parser)
     parser.add_argument(
         "--organism", choices=["human", "mouse"], default="human",
     )
@@ -286,7 +272,6 @@ def parse_arguments():
         "--output-mode", choices=["summary", "binned"], default="summary",
     )
     parser.add_argument("--bin-size", type=int, default=128)
-    parser.add_argument("--local-model", action="store_true")
     parser.add_argument("--test-fixture", default=None,
                         help="Test fixture JSON for CI testing (bypasses API)")
     parser.add_argument("--verbose", action="store_true")

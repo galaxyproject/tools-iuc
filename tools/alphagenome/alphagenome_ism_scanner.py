@@ -11,7 +11,6 @@ import argparse
 import csv
 import json
 import logging
-import os
 import sys
 from types import SimpleNamespace
 
@@ -20,6 +19,7 @@ import pandas as pd
 from alphagenome.data import genome
 from alphagenome.models.v1 import dna_client
 from alphagenome.models.v1.variant_scorers import RECOMMENDED_VARIANT_SCORERS
+from alphagenome_model import add_model_arguments, create_model, get_api_key, is_local
 
 
 def _col_as_list(df, col):
@@ -188,13 +188,6 @@ SEQUENCE_LENGTH_MAP = {
 }
 
 
-def create_model(api_key, local_model=False, model_version="ALL_FOLDS"):
-    if local_model:
-        from alphagenome_research.model import dna_model
-        return dna_model.create_from_huggingface(model_version.lower())
-    return dna_client.create(api_key, model_version=dna_client.ModelVersion[model_version])
-
-
 def parse_bed(bed_path, max_regions, max_region_width):
     regions = []
     with open(bed_path) as f:
@@ -262,10 +255,7 @@ def run(args):
         logging.info("Mock mode: wrote %d rows to %s", row_count, args.output)
         return
 
-    api_key = args.api_key or os.environ.get("ALPHAGENOME_API_KEY")
-    if not api_key and not args.local_model:
-        logging.error("No API key provided. Set ALPHAGENOME_API_KEY or use --api-key")
-        sys.exit(1)
+    api_key = get_api_key(args)
 
     organism = ORGANISM_MAP[args.organism]
     seq_length = SEQUENCE_LENGTH_MAP[args.sequence_length]
@@ -284,8 +274,7 @@ def run(args):
     logging.info("Loaded %d regions", len(regions))
 
     logging.info("Connecting to AlphaGenome...")
-    model = create_model(api_key, local_model=args.local_model,
-                         model_version=args.model_version)
+    model = create_model(args, api_key)
     logging.info("Model ready.")
 
     stats = {"regions": 0, "scored": 0, "errors": 0}
@@ -310,11 +299,13 @@ def run(args):
                 interval = genome.Interval(chrom, start, end).resize(seq_length)
                 ism_interval = genome.Interval(chrom, start, end, strand="+")
 
+                # max_workers parallelises API requests; the local model batches on device instead
+                parallel = {} if is_local(model) else {"max_workers": args.max_workers}
                 results = model.score_ism_variants(
                     interval, ism_interval,
                     variant_scorers=selected_scorers,
                     organism=organism,
-                    max_workers=args.max_workers,
+                    **parallel,
                 )
 
                 # results is list[list[AnnData]] -- outer=variants (3*width), inner=scorers
@@ -344,10 +335,7 @@ def parse_arguments():
     )
     parser.add_argument("--input", required=True, help="Input BED file")
     parser.add_argument("--output", required=True, help="Output TSV file")
-    parser.add_argument("--api-key", default=None, help="AlphaGenome API key (or set ALPHAGENOME_API_KEY)")
-    parser.add_argument("--model-version", default="ALL_FOLDS",
-                        choices=["ALL_FOLDS", "FOLD_0", "FOLD_1", "FOLD_2", "FOLD_3"],
-                        help="Model version; FOLD_N held that part of the genome out of training")
+    add_model_arguments(parser)
     parser.add_argument(
         "--organism", choices=["human", "mouse"], default="human",
     )
@@ -361,7 +349,6 @@ def parse_arguments():
     parser.add_argument("--max-regions", type=int, default=10)
     parser.add_argument("--max-region-width", type=int, default=200)
     parser.add_argument("--max-workers", type=int, default=5)
-    parser.add_argument("--local-model", action="store_true")
     parser.add_argument("--test-fixture", default=None,
                         help="Test fixture JSON for CI testing (bypasses API)")
     parser.add_argument("--mock-ism-results", default=None,
