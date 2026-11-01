@@ -12,6 +12,9 @@ import os
 import sys
 import tarfile
 
+# conda-forge's grpcio aborts on import if jaxlib has already set up absl
+# logging, so make sure it's loaded before the local backend imports jax.
+import grpc  # noqa: F401
 from alphagenome.models.v1 import dna_client
 
 MODEL_VERSIONS = ["ALL_FOLDS", "FOLD_0", "FOLD_1", "FOLD_2", "FOLD_3"]
