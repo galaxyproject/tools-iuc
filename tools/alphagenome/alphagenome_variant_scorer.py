@@ -17,7 +17,7 @@ from alphagenome.models.v1 import dna_client
 from alphagenome.models.v1.variant_scorers import RECOMMENDED_VARIANT_SCORERS, tidy_scores
 from alphagenome_model import add_model_arguments, create_model, get_api_key, prepare_local_inputs
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 ORGANISM_MAP = {
     "human": dna_client.Organism.HOMO_SAPIENS,

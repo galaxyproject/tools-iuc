@@ -173,7 +173,7 @@ def _load_mock_ism_results(path):
     return regions, data.get("scorers", [])
 
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 ORGANISM_MAP = {
     "human": dna_client.Organism.HOMO_SAPIENS,

@@ -16,7 +16,7 @@ from alphagenome.data import genome
 from alphagenome.models.v1 import dna_client
 from alphagenome_model import add_model_arguments, create_model, get_api_key, prepare_local_inputs
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 OUTPUT_TYPE_MAP = {
     "RNA_SEQ": dna_client.OutputType.RNA_SEQ,
