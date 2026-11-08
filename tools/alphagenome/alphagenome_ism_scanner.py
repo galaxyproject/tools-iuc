@@ -227,8 +227,7 @@ def run(args):
     logging.info("Sequence length: %s", args.sequence_length)
     logging.info("Max regions: %d, max region width: %dbp", args.max_regions, args.max_region_width)
 
-    if (args.test_fixture or args.mock_ism_results) and args.checkpoint:
-        prepare_local_inputs(args)
+    checkpoint_dir = prepare_local_inputs(args)
 
     if args.test_fixture:
         import json
@@ -277,7 +276,7 @@ def run(args):
     logging.info("Loaded %d regions", len(regions))
 
     logging.info("Connecting to AlphaGenome...")
-    model = create_model(args, api_key)
+    model = create_model(args, api_key, checkpoint_dir)
     logging.info("Model ready.")
 
     stats = {"regions": 0, "scored": 0, "errors": 0}

@@ -84,11 +84,10 @@ def run(args):
     logging.info("Sequence length: %s", args.sequence_length)
     logging.info("Max variants: %d", args.max_variants)
 
+    checkpoint_dir = prepare_local_inputs(args)
+
     # Fixture mode for CI testing (bypasses API)
     fixture_lookup = None
-    if args.test_fixture and args.checkpoint:
-        prepare_local_inputs(args)
-
     if args.test_fixture:
         import json
         with open(args.test_fixture) as f:
@@ -111,7 +110,7 @@ def run(args):
             ontology_terms = [t.strip() for t in args.ontology_terms.split(",") if t.strip()] or None
 
         logging.info("Connecting to AlphaGenome...")
-        model = create_model(args, api_key)
+        model = create_model(args, api_key, checkpoint_dir)
         logging.info("Model ready.")
 
     vcf_reader = cyvcf2.VCF(args.input)

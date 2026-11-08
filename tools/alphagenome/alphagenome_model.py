@@ -78,9 +78,8 @@ def is_local(model):
     return not isinstance(model, dna_client.DnaClient)
 
 
-def create_model(args, api_key):
-    if args.checkpoint:
-        checkpoint_dir = prepare_local_inputs(args)
+def create_model(args, api_key, checkpoint_dir):
+    if checkpoint_dir:
         return create_local_model(checkpoint_dir, args.genome_fasta, args.annotation_dir, args.organism)
     return dna_client.create(api_key, model_version=dna_client.ModelVersion[args.model_version])
 
@@ -129,8 +128,11 @@ def check_genome(genome_fasta, organism_name):
 def prepare_local_inputs(args):
     """Check the local-run inputs and unpack the weights; returns the checkpoint directory.
 
-    Fixture-mode tests call this too, so CI covers it without a real model.
+    Returns None for API runs. Scripts call this before their fixture branch, so
+    CI covers it without a real model and bad inputs fail before any parsing.
     """
+    if not args.checkpoint:
+        return None
     if args.genome_fasta:
         check_genome(args.genome_fasta, args.organism)
     return extract_checkpoint(args.checkpoint, os.path.abspath("alphagenome_checkpoint"))
