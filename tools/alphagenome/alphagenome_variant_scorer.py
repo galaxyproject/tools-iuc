@@ -154,7 +154,7 @@ def run(args):
                  stats["total"], stats["scored"], stats["errors"], stats["skipped"])
 
     if stats["errors"] > 0 and stats["scored"] == 0:
-        logging.error("All variants failed. Check API key and network connectivity.")
+        logging.error("All variants failed; see the errors above.%s", "" if args.checkpoint else " Check API key and network connectivity.")
         sys.exit(1)
 
 

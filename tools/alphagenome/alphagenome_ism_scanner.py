@@ -327,7 +327,7 @@ def run(args):
                  stats["regions"], stats["scored"], stats["errors"])
 
     if stats["errors"] > 0 and stats["scored"] == 0:
-        logging.error("All regions failed. Check API key and network connectivity.")
+        logging.error("All regions failed; see the errors above.%s", "" if args.checkpoint else " Check API key and network connectivity.")
         sys.exit(1)
 
 

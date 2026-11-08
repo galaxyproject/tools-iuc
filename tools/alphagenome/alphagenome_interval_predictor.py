@@ -245,7 +245,7 @@ def run(args):
     logging.info("Output: %s", args.output)
 
     if stats["errors"] > 0 and stats["predicted"] == 0:
-        logging.error("All intervals failed. Check API key and network connectivity.")
+        logging.error("All intervals failed; see the errors above.%s", "" if args.checkpoint else " Check API key and network connectivity.")
         sys.exit(1)
 
 
