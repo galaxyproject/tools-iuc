@@ -102,7 +102,7 @@ def extract_checkpoint(archive, dest):
     with tarfile.open(archive, "r:*") as tar:
         try:
             tar.extractall(dest, filter="data")
-        except tarfile.LinkOutsideDestinationError as e:
+        except (tarfile.LinkOutsideDestinationError, tarfile.AbsoluteLinkError) as e:
             raise ValueError(
                 f"{e}. A Hugging Face download keeps its files behind symlinks; "
                 "pack it with tar's -h option so the archive holds the files themselves."
