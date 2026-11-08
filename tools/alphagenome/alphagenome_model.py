@@ -161,7 +161,12 @@ def local_organism_settings(genome_fasta, annotation_dir, organism_name):
                 "with the AlphaGenome annotation data manager."
             )
         paths[field] = path
-    return {organism: dna_model.OrganismSettings(**paths)}
+    # The model's heads index per-organism arrays by a fixed organism index
+    # (human 0, mouse 1), so both organisms have to be present, in that order.
+    # Empty settings only load the bundled track metadata.
+    settings = {o: dna_model.OrganismSettings() for o in ORGANISMS.values()}
+    settings[organism] = dna_model.OrganismSettings(**paths)
+    return settings
 
 
 def create_local_model(checkpoint_dir, genome_fasta, annotation_dir, organism_name):
