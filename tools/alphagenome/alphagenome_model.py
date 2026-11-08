@@ -122,8 +122,12 @@ def check_genome(genome_fasta, organism_name):
     fai = genome_fasta + ".fai"
     if not os.path.exists(fai):
         raise FileNotFoundError(f"FASTA index not found: {fai}")
+    lengths = {}
     with open(fai) as fh:
-        lengths = {line.split("\t")[0]: int(line.split("\t")[1]) for line in fh}
+        for line in fh:
+            if line.strip():
+                name, length = line.split("\t")[:2]
+                lengths[name] = int(length)
     expected = CHR1_LENGTH[organism_name]
     if lengths.get("chr1") != expected:
         raise ValueError(
