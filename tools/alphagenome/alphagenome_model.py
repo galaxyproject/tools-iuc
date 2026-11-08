@@ -74,6 +74,13 @@ def get_api_key(args):
     return api_key
 
 
+def parse_ontology_terms(text):
+    """Split a comma-separated ontology filter; None (every track) when it's blank."""
+    # An empty list would select no tracks at all on the local backend.
+    terms = [t.strip() for t in (text or "").split(",") if t.strip()]
+    return terms or None
+
+
 def is_local(model):
     return not isinstance(model, dna_client.DnaClient)
 

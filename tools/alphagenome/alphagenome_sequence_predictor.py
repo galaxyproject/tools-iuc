@@ -14,7 +14,7 @@ import sys
 import numpy as np
 import pandas as pd
 from alphagenome.models.v1 import dna_client
-from alphagenome_model import add_model_arguments, create_model, get_api_key, prepare_local_inputs
+from alphagenome_model import add_model_arguments, create_model, get_api_key, parse_ontology_terms, prepare_local_inputs
 
 __version__ = "0.11.0"
 
@@ -175,10 +175,7 @@ def run(args):
     organism = ORGANISM_MAP[args.organism]
     target_length = SEQUENCE_LENGTH_MAP[args.sequence_length]
     requested_outputs = [OUTPUT_TYPE_MAP[t] for t in args.output_types]
-    # None means every track; an empty list would select none on the local backend.
-    ontology_terms = None
-    if args.ontology_terms:
-        ontology_terms = [t.strip() for t in args.ontology_terms.split(",") if t.strip()] or None
+    ontology_terms = parse_ontology_terms(args.ontology_terms)
 
     sequences = parse_fasta(args.input, args.max_sequences)
     if not sequences:
