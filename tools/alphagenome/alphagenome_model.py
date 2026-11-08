@@ -52,6 +52,11 @@ CHR1_LENGTH = {
 
 CHECKPOINT_MARKER = "_CHECKPOINT_METADATA"
 
+# tarfile's data filter doesn't limit sizes, so cap what an archive may unpack
+# into the job directory. A real checkpoint is a few GB in a few hundred files.
+MAX_CHECKPOINT_BYTES = 20 * 1024**3
+MAX_CHECKPOINT_MEMBERS = 10_000
+
 
 def add_model_arguments(parser):
     parser.add_argument("--api-key", default=None, help="AlphaGenome API key (or set ALPHAGENOME_API_KEY)")
@@ -91,6 +96,23 @@ def create_model(args, api_key, checkpoint_dir):
     return dna_client.create(api_key, model_version=dna_client.ModelVersion[args.model_version])
 
 
+def limited_data_filter():
+    """tarfile's "data" filter, plus the size and file-count caps."""
+    seen = {"bytes": 0, "members": 0}
+
+    def check(member, path):
+        member = tarfile.data_filter(member, path)
+        seen["members"] += 1
+        seen["bytes"] += member.size
+        if seen["members"] > MAX_CHECKPOINT_MEMBERS:
+            raise ValueError(f"The model weights archive holds more than {MAX_CHECKPOINT_MEMBERS:,} files")
+        if seen["bytes"] > MAX_CHECKPOINT_BYTES:
+            raise ValueError(f"The model weights archive unpacks to more than {MAX_CHECKPOINT_BYTES:,} bytes")
+        return member
+
+    return check
+
+
 def extract_checkpoint(archive, dest):
     """Unpack a weights archive and return the directory holding the checkpoint.
 
@@ -101,7 +123,7 @@ def extract_checkpoint(archive, dest):
         raise ValueError("Model weights must be a .tar or .tar.gz archive of an AlphaGenome checkpoint")
     with tarfile.open(archive, "r:*") as tar:
         try:
-            tar.extractall(dest, filter="data")
+            tar.extractall(dest, filter=limited_data_filter())
         except (tarfile.LinkOutsideDestinationError, tarfile.AbsoluteLinkError) as e:
             raise ValueError(
                 f"{e}. A Hugging Face download keeps its files behind symlinks; "
