@@ -1,54 +1,74 @@
 #!/usr/bin/env Rscript
 
-# Parse command line arguments input, column, full and summary output
-args <- commandArgs(trailingOnly = TRUE)
-
-input <- args[1]
-column <- args[2]
-output_full <- args[3]
-output_summary <- args[4]
-
-# Read input data
-df <- read.delim(input, check.names = FALSE, stringsAsFactors = FALSE)
-
-# Resolve target column
-col_idx <- as.integer(column)
-
-if (is.na(col_idx) || col_idx < 1 || col_idx > ncol(df)) {
-  stop("Invalid lipid name column selection.", call. = FALSE)
-}
-
-target_col <- colnames(df)[col_idx]
-
 # Load rgoslin
 suppressPackageStartupMessages({
     library(rgoslin)
 })
 
-lipid_names <- as.character(df[[target_col]])
-lipid_names[is.na(lipid_names)] <- ""
+# Parse command line arguments
+args <- commandArgs(trailingOnly = TRUE)
 
-parsed_results <- rgoslin::parseLipidNames(
-    lipidNames = lipid_names
+input <- args[1]
+column <- as.integer(args[2])
+has_header <- as.logical(args[3])
+grammar <- args[4]
+full_output <- as.logical(args[5])
+output_full <- args[6]
+output_summary <- args[7]
+
+# Read input data: keep every value as text, do not treat quotes
+# specially and only treat empty cells as missing
+df <- read.delim(
+    input,
+    header = has_header,
+    check.names = FALSE,
+    stringsAsFactors = FALSE,
+    quote = "",
+    colClasses = "character",
+    na.strings = ""
 )
 
-# Improve error messages for users
-empty_idx <- is.na(df[[target_col]]) |
-    trimws(as.character(df[[target_col]])) == ""
+# Resolve target column
+if (is.na(column) || column < 1 || column > ncol(df)) {
+    stop("Invalid lipid name column selection.", call. = FALSE)
+}
 
-unparsed_idx <- parsed_results$Grammar == "NOT_PARSEABLE" |
-    is.na(parsed_results$Normalized.Name)
+lipid_names <- df[[column]]
+lipid_names[is.na(lipid_names)] <- ""
 
-# Empty input
+# Parse with all grammars (default) or with the selected grammar only
+if (grammar == "auto") {
+    parsed_results <- parseLipidNames(lipidNames = lipid_names)
+} else {
+    parsed_results <- parseLipidNames(lipidNames = lipid_names, grammar = grammar)
+}
+
+empty_idx <- trimws(lipid_names) == ""
 parsed_results$Message[empty_idx] <- "No lipid name provided."
 
-# Unparseable lipid names
-parsed_results$Message[!empty_idx & unparsed_idx] <-
-    "Unsupported lipid nomenclature."
+# Avoid duplicate column names: rgoslin columns whose name already
+# exists in the input table get the prefix "rgoslin."
+add_results <- function(input_df, results) {
+    clash <- names(results) %in% names(input_df)
+    names(results)[clash] <- paste0("rgoslin.", names(results)[clash])
+    cbind(input_df, results)
+}
+
+write_tsv <- function(x, file) {
+    write.table(
+        x,
+        file = file,
+        sep = "\t",
+        quote = FALSE,
+        row.names = FALSE,
+        na = ""
+    )
+}
 
 # Full output with all generated columns
-full_results <- cbind(df, parsed_results)
-write.table(full_results, file = output_full, sep = "\t", quote = FALSE, row.names = FALSE)
+if (full_output) {
+    write_tsv(add_results(df, parsed_results), output_full)
+}
 
 # Summary output with selected columns
 summary_cols <- c(
@@ -57,12 +77,8 @@ summary_cols <- c(
     "Species.Name", "Molecular.Species.Name",
     "Level", "Total.C", "Total.DB", "Mass", "Sum.Formula"
 )
-keep_cols <- intersect(summary_cols, colnames(parsed_results))
-if (length(keep_cols) > 0) {
-    parsed_summary <- parsed_results[, keep_cols, drop = FALSE]
-} else {
-    parsed_summary <- parsed_results
-}
 
-summary_results <- cbind(df, parsed_summary)
-write.table(summary_results, file = output_summary, sep = "\t", quote = FALSE, row.names = FALSE)
+write_tsv(
+    add_results(df, parsed_results[, summary_cols, drop = FALSE]),
+    output_summary
+)
