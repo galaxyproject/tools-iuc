@@ -1,0 +1,414 @@
+<tool id="mantpy_pp" name="Mantpy Preprocessing" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>extract, normalize, filter, and cluster extracellular matrix patches</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="requirements"/>
+    <expand macro="version_command"/>
+    <command detect_errors="aggressive"><![CDATA[
+        @CMD@
+    ]]></command>
+    <configfiles>
+        <configfile name="script_file" filename="script.py"><![CDATA[
+import tifffile
+@CMD_HELPERS@
+
+adata = read_adata('$input_h5ad')
+
+#if str($operation_cond.operation) == 'extract_ecm_patches':
+    #if $operation_cond.image:
+img = tifffile.imread('$operation_cond.image')
+    #else:
+img = None
+    #end if
+    #if $operation_cond.mask:
+mask = tifffile.imread('$operation_cond.mask')
+    #else:
+mask = None
+    #end if
+mt.pp.extract_ecm_patches(
+    adata,
+    img=img,
+    patch_size=$operation_cond.patch_size,
+    #if str($operation_cond.ecm_k_cond.ecm_k_mode) == 'none':
+    ecm_K=None,
+    #else if str($operation_cond.ecm_k_cond.ecm_k_mode) == 'auto':
+    ecm_K='auto',
+    #else:
+    ecm_K=$operation_cond.ecm_k_cond.ecm_K,
+    #end if
+    features=[x.strip() for x in '$operation_cond.features'.split(',') if x.strip()],
+    background_quantile=$operation_cond.background_quantile,
+    #if str($operation_cond.min_signal_fraction) != '':
+    min_signal_fraction=$operation_cond.min_signal_fraction,
+    #end if
+    threshold_method='$operation_cond.threshold_method',
+    #if str($operation_cond.threshold_value) != '':
+    threshold_value=$operation_cond.threshold_value,
+    #end if
+    mask=mask,
+    #if str($operation_cond.ecm_channel).strip():
+    ecm_channel='$operation_cond.ecm_channel',
+    #end if
+    #if str($operation_cond.layer).strip():
+    layer='$operation_cond.layer',
+    #end if
+    tiled=$operation_cond.tiled,
+    tile_size=$operation_cond.tile_size,
+    tile_overlap=$operation_cond.tile_overlap,
+    inplace=True,
+)
+write_adata(adata, '$output_h5ad')
+write_tsv(_summary_to_df(mt.pp.ecm_patch_summary(adata)), '$output_tsv')
+
+#else if str($operation_cond.operation) == 'normalize':
+mt.pp.normalize(
+    adata,
+    method='$operation_cond.method',
+    raw_layer='$operation_cond.raw_layer',
+    inplace=True,
+)
+write_adata(adata, '$output_h5ad')
+
+#else if str($operation_cond.operation) == 'preprocess_ecm':
+mt.pp.preprocess_ecm(
+    adata,
+    method='$operation_cond.method',
+    disk_radius=$operation_cond.disk_radius,
+    sigmas=($operation_cond.sigma_min, $operation_cond.sigma_max),
+    #if str($operation_cond.channel_indices).strip():
+    channel_indices=[int(x.strip()) for x in '$operation_cond.channel_indices'.split(',') if x.strip()],
+    #end if
+    layer_key='$operation_cond.layer_key',
+)
+write_adata(adata, '$output_h5ad')
+
+#else if str($operation_cond.operation) == 'select_ecm_cluster_count':
+res = mt.pp.select_ecm_cluster_count(
+    {"roi": adata},
+    signal_k_range=range($operation_cond.k_min, $operation_cond.k_max),
+    feature_prefix='$operation_cond.feature_prefix',
+    background='$operation_cond.background',
+    random_state=$operation_cond.random_state,
+    n_seeds=$operation_cond.n_seeds,
+    n_init=$operation_cond.n_init,
+    sample_size=$operation_cond.sample_size,
+)
+write_tsv(_summary_to_df(res), '$output_tsv')
+
+#else if str($operation_cond.operation) == 'select_ecm_leiden_resolution':
+res = mt.pp.select_ecm_leiden_resolution(
+    {"roi": adata},
+    resolutions=[float(x.strip()) for x in '$operation_cond.resolutions'.split(',') if x.strip()],
+    subset='$operation_cond.subset',
+    n_neighbors=$operation_cond.n_neighbors,
+    random_state=$operation_cond.random_state,
+    flavor='$operation_cond.flavor',
+    feature_prefix='$operation_cond.feature_prefix',
+    cluster_key='$operation_cond.cluster_key',
+)
+write_tsv(_summary_to_df(res), '$output_tsv')
+
+#else if str($operation_cond.operation) == 'cluster_ecm_patches':
+mt.pp.cluster_ecm_patches(
+    {"roi": adata},
+    method='$operation_cond.method_cond.method',
+    #if str($operation_cond.method_cond.method) == 'kmeans':
+    n_clusters=$operation_cond.method_cond.n_clusters,
+    n_init=$operation_cond.method_cond.n_init,
+    #else:
+    n_neighbors=$operation_cond.method_cond.n_neighbors,
+    resolution=$operation_cond.method_cond.resolution,
+    flavor='$operation_cond.method_cond.flavor',
+    #end if
+    subset='$operation_cond.subset',
+    feature_prefix='$operation_cond.feature_prefix',
+    random_state=$operation_cond.random_state,
+    cluster_key='$operation_cond.cluster_key',
+    #if str($operation_cond.order_by) != 'none':
+    order_by='$operation_cond.order_by',
+    #end if
+)
+write_adata(adata, '$output_h5ad')
+#end if
+        ]]></configfile>
+    </configfiles>
+    <inputs>
+        <expand macro="param_input_h5ad"/>
+        <conditional name="operation_cond">
+            <param name="operation" type="select" label="Operation">
+                <option value="extract_ecm_patches" selected="true">Extract and cluster ECM patches (extract_ecm_patches)</option>
+                <option value="normalize">Normalize cell marker expression (normalize)</option>
+                <option value="preprocess_ecm">Structural filter on ECM image (preprocess_ecm)</option>
+                <option value="select_ecm_cluster_count">Select ECM cluster count K (select_ecm_cluster_count)</option>
+                <option value="select_ecm_leiden_resolution">Select ECM Leiden resolution (select_ecm_leiden_resolution)</option>
+                <option value="cluster_ecm_patches">Cluster extracted ECM patches (cluster_ecm_patches)</option>
+            </param>
+            <when value="extract_ecm_patches">
+                <param argument="patch_size" type="integer" min="1" value="5" label="Patch size (pixels)" help="Side length of each square ECM tile in pixels"/>
+                <conditional name="ecm_k_cond">
+                    <param name="ecm_k_mode" type="select" label="ECM cluster count (ecm_K)">
+                        <option value="none" selected="true">None (skip clustering; label all patches 0)</option>
+                        <option value="fixed">Fixed number of clusters (K-means)</option>
+                        <option value="auto">Automatic selection via silhouette score (K=2..8)</option>
+                    </param>
+                    <when value="none"/>
+                    <when value="fixed">
+                        <param argument="ecm_K" type="integer" min="2" value="3" label="Number of ECM clusters"/>
+                    </when>
+                    <when value="auto"/>
+                </conditional>
+                <param argument="features" type="select" multiple="true" label="Patch feature extractors">
+                    <option value="mean" selected="true">mean</option>
+                    <option value="std">std</option>
+                    <option value="entropy">entropy</option>
+                    <option value="coherence">coherence</option>
+                    <validator type="no_options" message="Select at least one feature extractor"/>
+                </param>
+                <param argument="background_quantile" type="float" min="0.0" max="1.0" value="0.1" label="Background quantile" help="Fraction of dimmest patches filtered as background"/>
+                <param argument="min_signal_fraction" type="float" min="0.0" max="1.0" optional="true" label="Minimum signal fraction"/>
+                <param argument="threshold_method" type="select" label="Threshold method" help="Used when minimum signal fraction is set">
+                    <option value="li" selected="true">Li</option>
+                    <option value="otsu">Otsu</option>
+                </param>
+                <param argument="threshold_value" type="float" optional="true" label="Explicit threshold value"/>
+                <param name="image" type="data" format="tiff" optional="true" label="External image" help="If omitted, uses the image stored in adata.uns['image_container']"/>
+                <param argument="mask" type="data" format="tiff" optional="true" label="Foreground mask"/>
+                <param argument="ecm_channel" type="text" value="" optional="true" label="Single ECM channel name" help="Required only when passing a 2D single-channel external image">
+                    <expand macro="validator_key_optional"/>
+                </param>
+                <param argument="layer" type="text" value="" optional="true" label="ImageContainer layer" help="Defaults to 'preprocessed' if present, else 'image'">
+                    <expand macro="validator_key_optional"/>
+                </param>
+                <param argument="tiled" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Process image in tiles (for very large images)"/>
+                <param argument="tile_size" type="integer" min="64" value="2048" label="Tile size (pixels)"/>
+                <param argument="tile_overlap" type="integer" min="0" value="0" label="Tile overlap (pixels)"/>
+            </when>
+            <when value="normalize">
+                <param argument="method" type="select" label="Normalization method">
+                    <option value="min-max" selected="true">min-max</option>
+                    <option value="znorm">znorm (z-score)</option>
+                </param>
+                <param argument="raw_layer" type="text" value="raw" label="Raw layer name">
+                    <expand macro="validator_key"/>
+                </param>
+            </when>
+            <when value="preprocess_ecm">
+                <param argument="method" type="select" label="Structural filter method">
+                    <option value="tophat" selected="true">White top-hat (tophat)</option>
+                    <option value="frangi">Frangi vesselness (frangi)</option>
+                    <option value="sato">Sato tubeness (sato)</option>
+                    <option value="none">None (copy raw image)</option>
+                </param>
+                <param argument="disk_radius" type="integer" min="1" value="5" label="Disk radius (tophat)"/>
+                <param name="sigma_min" type="integer" min="1" value="1" label="Minimum sigma (frangi/sato)"/>
+                <param name="sigma_max" type="integer" min="1" value="3" label="Maximum sigma (frangi/sato)"/>
+                <param argument="channel_indices" type="text" value="" optional="true" label="Channel indices (comma-separated, optional)">
+                    <expand macro="validator_csv_ints"/>
+                </param>
+                <param argument="layer_key" type="text" value="preprocessed" label="Output layer key">
+                    <expand macro="validator_key"/>
+                </param>
+            </when>
+            <when value="select_ecm_cluster_count">
+                <param name="k_min" type="integer" min="2" value="2" label="Minimum signal cluster count"/>
+                <param name="k_max" type="integer" min="2" value="7" label="Maximum signal cluster count"/>
+                <expand macro="param_feature_prefix"/>
+                <param argument="background" type="select" label="Background identification rule">
+                    <option value="lowest_mean" selected="true">Lowest mean intensity</option>
+                </param>
+                <expand macro="param_random_state"/>
+                <param argument="n_seeds" type="integer" min="1" value="3" label="Number of stability seeds"/>
+                <param argument="n_init" type="integer" min="1" value="10" label="K-means initializations (n_init)"/>
+                <param argument="sample_size" type="integer" min="100" value="8000" label="Subsample size for scoring"/>
+            </when>
+            <when value="select_ecm_leiden_resolution">
+                <param argument="resolutions" type="text" value="0.2, 0.4, 0.6, 0.8" label="Candidate Leiden resolutions (comma-separated)">
+                    <expand macro="validator_csv_floats"/>
+                </param>
+                <param argument="subset" type="select" label="Patch subset">
+                    <option value="signal" selected="true">Signal patches only (exclude -1)</option>
+                    <option value="all">All patches</option>
+                </param>
+                <param argument="n_neighbors" type="integer" min="2" value="15" label="Number of nearest neighbors"/>
+                <expand macro="param_random_state"/>
+                <param argument="flavor" type="select" label="Leiden backend">
+                    <option value="leidenalg" selected="true">leidenalg</option>
+                    <option value="igraph">igraph</option>
+                </param>
+                <expand macro="param_feature_prefix"/>
+                <param argument="cluster_key" type="text" value="ecm_cluster" label="Cluster column name">
+                    <expand macro="validator_key"/>
+                </param>
+            </when>
+            <when value="cluster_ecm_patches">
+                <conditional name="method_cond">
+                    <param argument="method" type="select" label="Clustering method">
+                        <option value="kmeans" selected="true">K-means</option>
+                        <option value="leiden">Leiden</option>
+                    </param>
+                    <when value="kmeans">
+                        <param argument="n_clusters" type="integer" min="2" value="3" label="Number of clusters"/>
+                        <param argument="n_init" type="integer" min="1" value="10" label="K-means initializations"/>
+                    </when>
+                    <when value="leiden">
+                        <param argument="n_neighbors" type="integer" min="2" value="15" label="Number of nearest neighbors"/>
+                        <param argument="resolution" type="float" min="0.01" value="0.3" label="Leiden resolution"/>
+                        <param argument="flavor" type="select" label="Leiden backend">
+                            <option value="leidenalg" selected="true">leidenalg</option>
+                            <option value="igraph">igraph</option>
+                        </param>
+                    </when>
+                </conditional>
+                <param argument="subset" type="select" label="Patch subset">
+                    <option value="all" selected="true">All patches</option>
+                    <option value="signal">Signal patches only</option>
+                </param>
+                <expand macro="param_feature_prefix"/>
+                <expand macro="param_random_state"/>
+                <param argument="cluster_key" type="text" value="ecm_cluster" label="Cluster column name">
+                    <expand macro="validator_key"/>
+                </param>
+                <param argument="order_by" type="select" label="Relabel cluster IDs by">
+                    <option value="none" selected="true">Keep original order</option>
+                    <option value="size">Cluster size (descending)</option>
+                    <option value="label">Label</option>
+                </param>
+            </when>
+        </conditional>
+    </inputs>
+    <outputs>
+        <data name="output_h5ad" format="h5ad" label="${tool.name} (${operation_cond.operation}) on ${on_string}">
+            <filter>operation_cond['operation'] not in ['select_ecm_cluster_count', 'select_ecm_leiden_resolution']</filter>
+        </data>
+        <data name="output_tsv" format="tabular" label="${tool.name} (${operation_cond.operation} summary) on ${on_string}">
+            <filter>operation_cond['operation'] in ['extract_ecm_patches', 'select_ecm_cluster_count', 'select_ecm_leiden_resolution']</filter>
+        </data>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="2">
+            <param name="input_h5ad" value="toy_adata.h5ad" ftype="h5ad"/>
+            <conditional name="operation_cond">
+                <param name="operation" value="extract_ecm_patches"/>
+                <param name="patch_size" value="8"/>
+                <conditional name="ecm_k_cond">
+                    <param name="ecm_k_mode" value="fixed"/>
+                    <param name="ecm_K" value="3"/>
+                </conditional>
+                <param name="features" value="mean"/>
+            </conditional>
+            <output name="output_h5ad" ftype="h5ad">
+                <assert_contents>
+                    <has_size min="10000"/>
+                </assert_contents>
+            </output>
+            <output name="output_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_text text="metric"/>
+                    <has_text text="n_patches"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="input_h5ad" value="toy_adata.h5ad" ftype="h5ad"/>
+            <conditional name="operation_cond">
+                <param name="operation" value="normalize"/>
+                <param name="method" value="znorm"/>
+            </conditional>
+            <output name="output_h5ad" ftype="h5ad">
+                <assert_contents>
+                    <has_size min="10000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="input_h5ad" value="toy_adata.h5ad" ftype="h5ad"/>
+            <conditional name="operation_cond">
+                <param name="operation" value="preprocess_ecm"/>
+                <param name="method" value="tophat"/>
+                <param name="disk_radius" value="5"/>
+            </conditional>
+            <output name="output_h5ad" ftype="h5ad">
+                <assert_contents>
+                    <has_size min="10000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="input_h5ad" value="toy_patched.h5ad" ftype="h5ad"/>
+            <conditional name="operation_cond">
+                <param name="operation" value="select_ecm_cluster_count"/>
+                <param name="k_min" value="2"/>
+                <param name="k_max" value="4"/>
+                <param name="n_seeds" value="2"/>
+                <param name="n_init" value="5"/>
+            </conditional>
+            <output name="output_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_text text="metric"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="input_h5ad" value="toy_patched.h5ad" ftype="h5ad"/>
+            <conditional name="operation_cond">
+                <param name="operation" value="select_ecm_leiden_resolution"/>
+                <param name="resolutions" value="0.2, 0.5"/>
+                <param name="subset" value="all"/>
+                <param name="n_neighbors" value="10"/>
+            </conditional>
+            <output name="output_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_text text="resolution"/>
+                    <has_text text="n_clusters"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="input_h5ad" value="toy_patched.h5ad" ftype="h5ad"/>
+            <conditional name="operation_cond">
+                <param name="operation" value="cluster_ecm_patches"/>
+                <conditional name="method_cond">
+                    <param name="method" value="kmeans"/>
+                    <param name="n_clusters" value="3"/>
+                </conditional>
+            </conditional>
+            <output name="output_h5ad" ftype="h5ad">
+                <assert_contents>
+                    <has_size min="10000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Expected runtime failure: clustering patches when ecm_patches has not been extracted -->
+        <test expect_failure="true">
+            <param name="input_h5ad" value="toy_adata.h5ad" ftype="h5ad"/>
+            <conditional name="operation_cond">
+                <param name="operation" value="cluster_ecm_patches"/>
+                <conditional name="method_cond">
+                    <param name="method" value="kmeans"/>
+                    <param name="n_clusters" value="3"/>
+                </conditional>
+            </conditional>
+        </test>
+    </tests>
+    <help format="markdown"><![CDATA[
+## What it does
+
+**Mantpy Preprocessing** prepares multiplexed spatial proteomics images and extracts, filters, and clusters extracellular matrix (ECM) patches into discrete ECM states.
+
+## Operations
+
+- **Extract and cluster ECM patches (`extract_ecm_patches`)**: Tiles ECM channels into non-overlapping `patch_size x patch_size` squares, computes per-patch features (`mean`, `std`, `entropy`, `coherence`), removes background patches, and optionally clusters patches with K-means. Also outputs a tabular patch summary (`ecm_patch_summary`).
+- **Normalize cell marker expression (`normalize`)**: Normalizes `adata.X` per feature from the raw layer using `min-max` or `znorm`.
+- **Structural filter on ECM image (`preprocess_ecm`)**: Applies morphological/ridge filtering (`tophat`, `frangi`, `sato`, or `none`) to ECM image channels and stores the result in `adata.uns["image_container"]`.
+- **Select ECM cluster count (`select_ecm_cluster_count`)**: Evaluates a range of signal cluster counts `K` to guide choosing `ecm_K`.
+- **Select ECM Leiden resolution (`select_ecm_leiden_resolution`)**: Scans candidate Leiden resolutions on a shared patch neighbor graph.
+- **Cluster extracted ECM patches (`cluster_ecm_patches`)**: Clusters extracted ECM patches using `kmeans` or `leiden` and updates `ecm_cluster` labels.
+
+## Outputs
+
+- `h5ad`: Updated AnnData object (for `extract_ecm_patches`, `normalize`, `preprocess_ecm`, and `cluster_ecm_patches`).
+- `tabular`: Summary or cluster selection metrics table (for `extract_ecm_patches`, `select_ecm_cluster_count`, and `select_ecm_leiden_resolution`).
+]]></help>
+    <expand macro="citations"/>
+</tool>
