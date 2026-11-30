@@ -1,0 +1,286 @@
+<tool id="mantpy_io" name="Mantpy IO" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>load multiplexed spatial proteomics images and export AnnData or SpatialData</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="requirements"/>
+    <expand macro="version_command"/>
+    <command detect_errors="aggressive"><![CDATA[
+        @CMD@
+    ]]></command>
+    <configfiles>
+        <configfile name="script_file" filename="script.py"><![CDATA[
+import tempfile
+import zipfile
+import tifffile
+@CMD_HELPERS@
+
+#if str($operation_cond.operation) == 'read_imc':
+img = tifffile.imread('$operation_cond.image')
+panel = read_table('$operation_cond.panel')
+    #if $operation_cond.cells:
+cells = read_table('$operation_cond.cells')
+    #else:
+cells = None
+    #end if
+adata = mt.io.read_imc(
+    img,
+    panel=panel,
+    cells=cells,
+    normalize='$operation_cond.normalize',
+    cell_type_col='$operation_cond.cell_type_col',
+    x_col='$operation_cond.x_col',
+    y_col='$operation_cond.y_col',
+    #if str($operation_cond.sample_id).strip():
+    sample_id='$operation_cond.sample_id',
+    #end if
+    #if str($operation_cond.condition).strip():
+    condition='$operation_cond.condition',
+    #end if
+)
+write_adata(adata, '$output_h5ad')
+
+#else if str($operation_cond.operation) == 'read_ecm_image':
+img = tifffile.imread('$operation_cond.image')
+adata = mt.io.read_ecm_image(
+    img,
+    #if str($operation_cond.marker_names).strip():
+    marker_names=[x.strip() for x in '$operation_cond.marker_names'.split(',') if x.strip()],
+    #end if
+    #if str($operation_cond.sample_id).strip():
+    sample_id='$operation_cond.sample_id',
+    #end if
+)
+write_adata(adata, '$output_h5ad')
+
+#else if str($operation_cond.operation) == 'cell_features_from_mask':
+mask = tifffile.imread('$operation_cond.mask')
+img = tifffile.imread('$operation_cond.image')
+n_workers = max(1, int(os.environ.get("GALAXY_SLOTS", "1")))
+adata = mt.io.cell_features_from_mask(
+    mask,
+    img,
+    channel_names=[x.strip() for x in '$operation_cond.channel_names'.split(',') if x.strip()],
+    #if str($operation_cond.ecm_channels).strip():
+    is_ecm=[x.strip() for x in '$operation_cond.ecm_channels'.split(',') if x.strip()],
+    #end if
+    normalize='$operation_cond.normalize',
+    cofactor=$operation_cond.cofactor,
+    clip_percentile=$operation_cond.clip_percentile,
+    max_workers=n_workers,
+    #if str($operation_cond.sample_id).strip():
+    sample_id='$operation_cond.sample_id',
+    #end if
+    #if str($operation_cond.condition).strip():
+    condition='$operation_cond.condition',
+    #end if
+)
+write_adata(adata, '$output_h5ad')
+
+#else if str($operation_cond.operation) == 'ecm_to_anndata':
+adata = read_adata('$operation_cond.input_h5ad')
+ecm = mt.tl.ecm_to_anndata(
+    adata,
+    patches_key='$operation_cond.patches_key',
+    feature_prefix='$operation_cond.feature_prefix',
+    #if str($operation_cond.sample_id).strip():
+    sample_id='$operation_cond.sample_id',
+    #end if
+)
+write_adata(ecm, '$output_h5ad')
+
+#else if str($operation_cond.operation) == 'to_spatialdata':
+adatas = {}
+    #for $i, $entry in enumerate($operation_cond.rois):
+adatas['$entry.roi_name' or 'roi_$i'] = read_adata('$entry.input_h5ad')
+    #end for
+sdata = mt.io.to_spatialdata(adatas)
+with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+    zarr_path = Path(tmpdir) / "spatialdata.zarr"
+    sdata.write(zarr_path)
+    with zipfile.ZipFile('$output_sdata', "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for file_path in sorted(zarr_path.rglob("*")):
+            if file_path.is_file():
+                zf.write(file_path, file_path.relative_to(tmpdir))
+#end if
+        ]]></configfile>
+    </configfiles>
+    <inputs>
+        <conditional name="operation_cond">
+            <param name="operation" type="select" label="Operation">
+                <option value="read_imc" selected="true">Read IMC / CODEX data (read_imc)</option>
+                <option value="read_ecm_image">Read standalone ECM image (read_ecm_image)</option>
+                <option value="cell_features_from_mask">Aggregate cell features from segmentation mask (cell_features_from_mask)</option>
+                <option value="ecm_to_anndata">Export ECM patches to standalone AnnData (ecm_to_anndata)</option>
+                <option value="to_spatialdata">Export ROI(s) to SpatialData archive (to_spatialdata)</option>
+            </param>
+            <when value="read_imc">
+                <param argument="img" name="image" type="data" format="tiff" label="Multiplexed image" help="Multi-channel (C, H, W) TIFF stack"/>
+                <param argument="panel" type="data" format="tabular,csv" label="Channel panel table" help="Table with 'name' and 'ecm' (1 = ECM channel, 0 = cell marker) columns"/>
+                <param argument="cells" type="data" format="tabular,csv" optional="true" label="Cell table" help="Per-cell table. Must contain cell_type_col, x_col, and y_col columns"/>
+                <param argument="normalize" type="select" label="Expression normalization">
+                    <option value="min-max" selected="true">min-max</option>
+                    <option value="znorm">znorm (z-score)</option>
+                    <option value="none">none</option>
+                </param>
+                <param argument="cell_type_col" type="text" value="celltype" label="Cell type column name">
+                    <expand macro="validator_key"/>
+                </param>
+                <param argument="x_col" type="text" value="centroid-1" label="X coordinate column name">
+                    <expand macro="validator_key"/>
+                </param>
+                <param argument="y_col" type="text" value="centroid-0" label="Y coordinate column name">
+                    <expand macro="validator_key"/>
+                </param>
+                <expand macro="param_sample_id"/>
+                <expand macro="param_condition"/>
+            </when>
+            <when value="read_ecm_image">
+                <param argument="img" name="image" type="data" format="tiff" label="ECM image" help="Single-channel (H, W) or multi-channel (C, H, W) ECM image"/>
+                <param argument="marker_names" type="text" value="" optional="true" label="Marker names (comma-separated)" help="Optional names for each image channel">
+                    <expand macro="validator_csv_names"/>
+                </param>
+                <expand macro="param_sample_id"/>
+            </when>
+            <when value="cell_features_from_mask">
+                <param argument="mask" type="data" format="tiff" label="Labelled cell segmentation mask" help="2D integer mask where 0 is background and positive integers are cell IDs"/>
+                <param argument="img" name="image" type="data" format="tiff" label="Multiplexed image" help="Multi-channel (C, H, W) TIFF stack"/>
+                <param argument="channel_names" type="text" value="" label="Channel names (comma-separated)" help="One name per channel in the image stack, in channel order">
+                    <expand macro="validator_csv_names_required"/>
+                </param>
+                <param name="ecm_channels" type="text" value="" optional="true" label="ECM channel names (comma-separated)" help="Subset of channel names representing extracellular matrix markers">
+                    <expand macro="validator_csv_names"/>
+                </param>
+                <param argument="normalize" type="select" label="Normalization">
+                    <option value="arcsinh_clip" selected="true">arcsinh_clip</option>
+                    <option value="none">none</option>
+                </param>
+                <param argument="cofactor" type="float" min="0.0001" value="1.0" label="Arcsinh cofactor"/>
+                <param argument="clip_percentile" type="float" min="50.0" max="100.0" value="99.5" label="Upper clip percentile"/>
+                <expand macro="param_sample_id"/>
+                <expand macro="param_condition"/>
+            </when>
+            <when value="ecm_to_anndata">
+                <expand macro="param_input_h5ad" label="Input Mantpy AnnData (with ECM patches)"/>
+                <expand macro="param_patches_key"/>
+                <expand macro="param_feature_prefix"/>
+                <expand macro="param_sample_id"/>
+            </when>
+            <when value="to_spatialdata">
+                <repeat name="rois" title="Region of interest (ROI)" min="1">
+                    <param name="roi_name" type="text" value="roi_a" label="ROI name">
+                        <expand macro="validator_key"/>
+                    </param>
+                    <expand macro="param_input_h5ad" label="ROI AnnData (H5AD)"/>
+                </repeat>
+            </when>
+        </conditional>
+    </inputs>
+    <outputs>
+        <data name="output_h5ad" format="h5ad" label="${tool.name} (${operation_cond.operation}) on ${on_string}">
+            <filter>operation_cond['operation'] != 'to_spatialdata'</filter>
+        </data>
+        <data name="output_sdata" format="spatialdata.zip" label="${tool.name} (SpatialData) on ${on_string}">
+            <filter>operation_cond['operation'] == 'to_spatialdata'</filter>
+        </data>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="1">
+            <conditional name="operation_cond">
+                <param name="operation" value="read_imc"/>
+                <param name="image" value="toy_image.tiff" ftype="tiff"/>
+                <param name="panel" value="toy_panel.tsv" ftype="tabular"/>
+                <param name="cells" value="toy_cells.tsv" ftype="tabular"/>
+                <param name="sample_id" value="toy"/>
+                <param name="condition" value="ctrl"/>
+            </conditional>
+            <output name="output_h5ad" ftype="h5ad">
+                <assert_contents>
+                    <has_size min="10000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="operation_cond">
+                <param name="operation" value="read_ecm_image"/>
+                <param name="image" value="toy_ecm_channel.tiff" ftype="tiff"/>
+                <param name="marker_names" value="ColIV"/>
+                <param name="sample_id" value="toy_ecm"/>
+            </conditional>
+            <output name="output_h5ad" ftype="h5ad">
+                <assert_contents>
+                    <has_size min="5000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="operation_cond">
+                <param name="operation" value="cell_features_from_mask"/>
+                <param name="mask" value="toy_mask.tiff" ftype="tiff"/>
+                <param name="image" value="toy_image.tiff" ftype="tiff"/>
+                <param name="channel_names" value="ColIV,FN,CD20,EpCAM,DAPI"/>
+                <param name="ecm_channels" value="ColIV,FN"/>
+                <param name="sample_id" value="toy"/>
+            </conditional>
+            <output name="output_h5ad" ftype="h5ad">
+                <assert_contents>
+                    <has_size min="5000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="operation_cond">
+                <param name="operation" value="ecm_to_anndata"/>
+                <param name="input_h5ad" value="toy_patched.h5ad" ftype="h5ad"/>
+                <param name="sample_id" value="toy"/>
+            </conditional>
+            <output name="output_h5ad" ftype="h5ad">
+                <assert_contents>
+                    <has_size min="5000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="operation_cond">
+                <param name="operation" value="to_spatialdata"/>
+                <repeat name="rois">
+                    <param name="roi_name" value="roi_a"/>
+                    <param name="input_h5ad" value="toy_patched.h5ad" ftype="h5ad"/>
+                </repeat>
+            </conditional>
+            <output name="output_sdata" ftype="spatialdata.zip">
+                <assert_contents>
+                    <has_size min="5000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Expected runtime failure: channel_names count does not match image channels -->
+        <test expect_failure="true">
+            <conditional name="operation_cond">
+                <param name="operation" value="cell_features_from_mask"/>
+                <param name="mask" value="toy_mask.tiff" ftype="tiff"/>
+                <param name="image" value="toy_image.tiff" ftype="tiff"/>
+                <param name="channel_names" value="OnlyOneChannel"/>
+            </conditional>
+        </test>
+    </tests>
+    <help format="markdown"><![CDATA[
+## What it does
+
+**Mantpy IO** loads multiplexed spatial proteomics datasets (IMC, CODEX, or standalone ECM images) into `AnnData` (`h5ad`) objects for Mantpy analysis, and exports ECM patch tables to standalone `AnnData` or `SpatialData` archives.
+
+## Operations
+
+- **Read IMC / CODEX data (`read_imc`)**: Combines a multi-channel TIFF image, a panel table (with `name` and `ecm` columns), and an optional cell table into a Mantpy `AnnData` object. Cell coordinates are stored in `obsm["spatial"]` and the image stack in `uns["image_container"]`.
+- **Read standalone ECM image (`read_ecm_image`)**: Loads a single- or multi-channel ECM TIFF image without a cell table or panel.
+- **Aggregate cell features from segmentation mask (`cell_features_from_mask`)**: Computes per-cell mean intensities from a labelled 2D segmentation mask and multi-channel image.
+- **Export ECM patches to standalone AnnData (`ecm_to_anndata`)**: Promotes ECM patches stored in `uns["ecm_patches"]` into a standalone `AnnData` (patches as observations, patch features as variables) compatible with Scanpy and Squidpy.
+- **Export ROI(s) to SpatialData archive (`to_spatialdata`)**: Bundles one or more ROI `AnnData` objects (images, patch centroids, and patch tables) into a `spatialdata.zip` archive.
+
+## Outputs
+
+- `h5ad`: AnnData file for `read_imc`, `read_ecm_image`, `cell_features_from_mask`, and `ecm_to_anndata`.
+- `spatialdata.zip`: Zipped SpatialData Zarr store for `to_spatialdata`.
+]]></help>
+    <expand macro="citations"/>
+</tool>

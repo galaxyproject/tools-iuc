@@ -1,0 +1,247 @@
+<macros>
+    <token name="@TOOL_VERSION@">1.3.0</token>
+    <token name="@VERSION_SUFFIX@">0</token>
+    <token name="@PROFILE@">25.0</token>
+
+    <xml name="requirements">
+        <requirements>
+            <requirement type="package" version="@TOOL_VERSION@">mantpy</requirement>
+        </requirements>
+    </xml>
+
+    <xml name="version_command">
+        <version_command><![CDATA[python -c "import mantpy; print(mantpy.__version__)"]]></version_command>
+    </xml>
+
+    <xml name="citations">
+        <citations>
+            <citation type="doi">10.1101/2025.06.04.657781</citation>
+        </citations>
+    </xml>
+
+    <token name="@CMD@"><![CDATA[
+        cat 'script.py' &&
+        python 'script.py'
+    ]]></token>
+
+    <!-- Shared Python helpers expanded into each tool's configfile -->
+    <token name="@CMD_HELPERS@"><![CDATA[
+import json
+import os
+from pathlib import Path
+
+import anndata as ad
+import matplotlib
+import networkx as nx
+import numpy as np
+import pandas as pd
+
+matplotlib.use("Agg")
+import mantpy as mt
+import matplotlib.pyplot as plt
+
+NX_JSON_SUFFIX = "__nx_json"
+
+
+def _json_default(obj):
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        return float(obj)
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, tuple):
+        return list(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def read_adata(path):
+    adata = ad.read_h5ad(path)
+    nx_keys = [k for k in list(adata.uns.keys()) if k.endswith(NX_JSON_SUFFIX)]
+    for json_key in nx_keys:
+        graph_key = json_key[:-len(NX_JSON_SUFFIX)]
+        raw = adata.uns.pop(json_key)
+        adata.uns[graph_key] = nx.node_link_graph(json.loads(raw))
+    return adata
+
+
+def write_adata(adata, path):
+    if hasattr(ad, "settings") and hasattr(ad.settings, "allow_write_nullable_strings"):
+        ad.settings.allow_write_nullable_strings = True
+    out = adata.copy()
+    for key in list(out.uns.keys()):
+        val = out.uns[key]
+        if isinstance(val, nx.Graph):
+            out.uns[f"{key}{NX_JSON_SUFFIX}"] = json.dumps(
+                nx.node_link_data(val), default=_json_default
+            )
+            del out.uns[key]
+    out.write_h5ad(path, compression="gzip")
+
+
+def read_table(path):
+    return pd.read_csv(path, sep=None, engine="python")
+
+
+def write_tsv(df, path, index=False):
+    df.to_csv(path, sep="\t", index=index, lineterminator="\n")
+
+
+def _summary_to_df(summary):
+    if isinstance(summary, pd.DataFrame):
+        return summary
+    if hasattr(summary, "to_dataframe"):
+        return summary.to_dataframe()
+    if hasattr(summary, "table") and isinstance(summary.table, pd.DataFrame):
+        return summary.table
+    if hasattr(summary, "summary") and isinstance(summary.summary, pd.DataFrame):
+        return summary.summary
+    if hasattr(summary, "scores") and isinstance(summary.scores, pd.DataFrame):
+        return summary.scores
+    if hasattr(summary, "per_sample") and isinstance(summary.per_sample, pd.DataFrame):
+        return summary.per_sample
+    if hasattr(summary, "__dict__"):
+        rows = []
+        for k, v in vars(summary).items():
+            if not k.startswith("_") and not isinstance(v, (pd.DataFrame, np.ndarray, dict)):
+                rows.append({"metric": k, "value": v})
+        if rows:
+            return pd.DataFrame(rows)
+    return pd.DataFrame({"summary": [str(summary)]})
+    ]]></token>
+
+    <!-- Reusable anchored regex validators -->
+    <xml name="validator_key">
+        <validator type="regex" message="Only letters, digits, underscores, dots, and hyphens are allowed">^[A-Za-z0-9_.-]+$</validator>
+    </xml>
+
+    <xml name="validator_key_optional">
+        <validator type="regex" message="Only letters, digits, underscores, dots, and hyphens are allowed">^[A-Za-z0-9_.-]*$</validator>
+    </xml>
+
+    <xml name="validator_csv_names">
+        <validator type="regex" message="Only letters, digits, underscores, dots, hyphens, commas, and spaces are allowed">^[A-Za-z0-9_., -]*$</validator>
+    </xml>
+
+    <xml name="validator_csv_names_required">
+        <validator type="regex" message="Provide comma-separated names using letters, digits, underscores, dots, hyphens, and spaces">^[A-Za-z0-9_., -]+$</validator>
+    </xml>
+
+    <xml name="validator_csv_ints">
+        <validator type="regex" message="Provide comma-separated non-negative integers">^[0-9, ]*$</validator>
+    </xml>
+
+    <xml name="validator_csv_floats">
+        <validator type="regex" message="Provide comma-separated positive numbers">^[0-9., ]+$</validator>
+    </xml>
+
+    <xml name="validator_title">
+        <validator type="regex" message="Title may only contain letters, digits, spaces, and basic punctuation">^[A-Za-z0-9_.,:;() /-]*$</validator>
+    </xml>
+
+    <!-- Common input parameters -->
+    <xml name="param_input_h5ad" token_name="input_h5ad" token_label="Input AnnData">
+        <param name="@NAME@" type="data" format="h5ad" label="@LABEL@"/>
+    </xml>
+
+    <xml name="param_sample_id">
+        <param argument="sample_id" type="text" value="" optional="true" label="Sample ID" help="Identifier recorded in adata.obs['sample_id'] and adata.uns">
+            <expand macro="validator_key_optional"/>
+        </param>
+    </xml>
+
+    <xml name="param_condition">
+        <param argument="condition" type="text" value="" optional="true" label="Condition" help="Experimental condition label recorded in adata.obs['condition']">
+            <expand macro="validator_key_optional"/>
+        </param>
+    </xml>
+
+    <xml name="param_graph_key" token_value="cell_ecm_graph" token_label="Graph key">
+        <param argument="graph_key" type="text" value="@VALUE@" label="@LABEL@" help="Key in adata.uns storing the NetworkX graph">
+            <expand macro="validator_key"/>
+        </param>
+    </xml>
+
+    <xml name="param_cell_attr">
+        <param argument="cell_attr" type="text" value="cell_type" label="Cell type attribute" help="Node attribute holding cell type labels">
+            <expand macro="validator_key"/>
+        </param>
+    </xml>
+
+    <xml name="param_ecm_attr" token_name="ecm_attr">
+        <param argument="@NAME@" type="text" value="ecm_cluster" label="ECM cluster attribute" help="Node attribute holding ECM cluster labels">
+            <expand macro="validator_key"/>
+        </param>
+    </xml>
+
+    <xml name="param_patches_key">
+        <param argument="patches_key" type="text" value="ecm_patches" label="Patches key" help="Key in adata.uns holding the ECM patch table">
+            <expand macro="validator_key"/>
+        </param>
+    </xml>
+
+    <xml name="param_feature_prefix">
+        <param argument="feature_prefix" type="text" value="feat_" label="Feature column prefix" help="Prefix identifying ECM feature columns in the patch table">
+            <expand macro="validator_key"/>
+        </param>
+    </xml>
+
+    <xml name="param_random_state">
+        <param argument="random_state" type="integer" value="0" min="0" label="Random seed"/>
+    </xml>
+
+    <!-- Common graph builder parameters -->
+    <xml name="param_graph_common">
+        <param argument="knn_backend" type="select" label="k-NN backend">
+            <option value="sklearn" selected="true">scikit-learn (BallTree)</option>
+            <option value="scipy">SciPy (cKDTree)</option>
+        </param>
+        <param argument="edge_weight" type="select" label="Edge weight">
+            <option value="inv_distance" selected="true">Inverse distance (1 / d)</option>
+            <option value="distance">Distance (d)</option>
+            <option value="uniform">Uniform (1.0)</option>
+        </param>
+        <param argument="edge_features" type="select" multiple="true" optional="true" label="Edge features" help="Optional per-edge directional feature vectors">
+            <option value="log_distance">log_distance</option>
+            <option value="norm_angle">norm_angle</option>
+            <option value="distance">distance</option>
+        </param>
+        <param argument="delaunay_jitter" type="float" min="0.0" optional="true" label="Delaunay jitter" help="Optional small coordinate jitter for degenerate Delaunay point sets"/>
+        <param argument="delaunay_seed" type="integer" value="0" min="0" label="Delaunay jitter seed"/>
+    </xml>
+
+    <xml name="param_grid_connectivity" token_name="grid_connectivity">
+        <param argument="@NAME@" type="select" label="Grid connectivity">
+            <option value="8" selected="true">8-connected (orthogonal + diagonal)</option>
+            <option value="4">4-connected (orthogonal only)</option>
+        </param>
+    </xml>
+
+    <!-- Common plotting parameters -->
+    <xml name="param_cmap" token_name="cmap" token_label="Colormap" token_sel_rdbu="true" token_sel_magma="false" token_sel_inferno="false">
+        <param argument="@NAME@" type="select" label="@LABEL@">
+            <option value="RdBu_r" selected="@SEL_RDBU@">RdBu_r</option>
+            <option value="magma" selected="@SEL_MAGMA@">magma</option>
+            <option value="inferno" selected="@SEL_INFERNO@">inferno</option>
+            <option value="viridis">viridis</option>
+            <option value="plasma">plasma</option>
+            <option value="coolwarm">coolwarm</option>
+            <option value="Blues">Blues</option>
+            <option value="Reds">Reds</option>
+        </param>
+    </xml>
+
+    <xml name="param_plot_title">
+        <param argument="title" type="text" value="" optional="true" label="Plot title">
+            <expand macro="validator_title"/>
+        </param>
+    </xml>
+
+    <xml name="param_graph_plot_style" token_edge_alpha="0.3">
+        <param argument="edge_alpha" type="float" min="0.0" max="1.0" value="@EDGE_ALPHA@" label="Edge transparency (alpha)"/>
+        <param argument="edge_width" type="float" min="0.1" value="2.0" label="Edge line width"/>
+        <param argument="ax_off" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Hide axes"/>
+    </xml>
+</macros>
