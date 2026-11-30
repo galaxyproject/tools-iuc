@@ -1,0 +1,410 @@
+<tool id="mantpy_tl" name="Mantpy Analysis" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>run spatial cell-ECM enrichment, marker contrast, interaction, and co-occurrence analyses</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="requirements"/>
+    <expand macro="version_command"/>
+    <command detect_errors="aggressive"><![CDATA[
+        @CMD@
+    ]]></command>
+    <configfiles>
+        <configfile name="script_file" filename="script.py"><![CDATA[
+@CMD_HELPERS@
+
+adata = read_adata('$input_h5ad')
+
+#if str($operation_cond.operation) == 'cell_ecm_enrichment':
+df = mt.tl.cell_ecm_enrichment(
+    adata,
+    cell_type='$operation_cond.cell_type',
+    #if str($operation_cond.K_ecm) != '':
+    K_ecm=$operation_cond.K_ecm,
+    #end if
+    n_perm=$operation_cond.n_perm,
+    alpha_fdr=$operation_cond.alpha_fdr,
+    graph_key='$operation_cond.graph_key',
+    cell_attr='$operation_cond.cell_attr',
+    ecm_attr='$operation_cond.ecm_attr',
+    random_state=$operation_cond.random_state,
+    key_added='$operation_cond.key_added',
+    inplace=True,
+)
+write_tsv(df, '$output_tsv')
+write_adata(adata, '$output_h5ad')
+
+#else if str($operation_cond.operation) == 'cell_ecm_enrichment_matrix':
+df = mt.tl.cell_ecm_enrichment_matrix(
+    adata,
+    K_ecm=$operation_cond.K_ecm,
+    #if str($operation_cond.cell_types).strip():
+    cell_types=[x.strip() for x in '$operation_cond.cell_types'.split(',') if x.strip()],
+    #end if
+    n_perm=$operation_cond.n_perm,
+    alpha_fdr=$operation_cond.alpha_fdr,
+    graph_key='$operation_cond.graph_key',
+    cell_attr='$operation_cond.cell_attr',
+    ecm_attr='$operation_cond.ecm_attr',
+    random_state=$operation_cond.random_state,
+)
+write_tsv(df, '$output_tsv')
+
+#else if str($operation_cond.operation) == 'cell_ecm_marker_contrast':
+res = mt.tl.cell_ecm_marker_contrast(
+    adata,
+    cell_type='$operation_cond.cell_type',
+    #if str($operation_cond.cluster) != '':
+    cluster=$operation_cond.cluster,
+    #end if
+    #if str($operation_cond.ecm_names).strip():
+    ecm_names=[x.strip() for x in '$operation_cond.ecm_names'.split(',') if x.strip()],
+    #end if
+    weighting='$operation_cond.weighting',
+    graph_key='$operation_cond.graph_key',
+    cell_attr='$operation_cond.cell_attr',
+    ecm_attr='$operation_cond.ecm_attr',
+    patches_key='$operation_cond.patches_key',
+)
+write_tsv(_summary_to_df(res), '$output_tsv')
+
+#else if str($operation_cond.operation) == 'cell_ecm_contact':
+res = mt.tl.cell_ecm_contact(
+    adata,
+    graph_key='$operation_cond.graph_key',
+    node_type_key='$operation_cond.node_type_key',
+    cell_label='$operation_cond.cell_label',
+    ecm_label='$operation_cond.ecm_label',
+    degree_key='$operation_cond.degree_key',
+    contact_key='$operation_cond.contact_key',
+    threshold=$operation_cond.threshold,
+    inplace=True,
+)
+write_adata(adata, '$output_h5ad')
+write_tsv(_summary_to_df(res), '$output_tsv')
+
+#else if str($operation_cond.operation) == 'interaction_test':
+n_jobs = max(1, int(os.environ.get("GALAXY_SLOTS", "1")))
+mt.tl.interaction_test(
+    adata,
+    graph_key='$operation_cond.graph_key',
+    n_iter=$operation_cond.n_iter,
+    p=$operation_cond.p,
+    n_jobs=n_jobs,
+    #if str($operation_cond.seed) != '':
+    seed=$operation_cond.seed,
+    #end if
+    key_added='$operation_cond.key_added',
+    inplace=True,
+)
+df = adata.uns['$operation_cond.key_added']
+if not isinstance(df, pd.DataFrame):
+    df = pd.DataFrame(df)
+write_tsv(df, '$output_tsv', index=True)
+write_adata(adata, '$output_h5ad')
+
+#else if str($operation_cond.operation) == 'neighbourhood_clustering':
+mt.tl.neighbourhood_clustering(
+    adata,
+    graph_key='$operation_cond.graph_key',
+    n_clusters=$operation_cond.n_clusters,
+    include_ecm=$operation_cond.include_ecm,
+    key_added='$operation_cond.key_added',
+    inplace=True,
+)
+write_adata(adata, '$output_h5ad')
+
+#else if str($operation_cond.operation) == 'cluster_cooccurrence':
+mat = mt.tl.cluster_cooccurrence(
+    [adata],
+    n_clusters=$operation_cond.n_clusters,
+    cluster_attr='$operation_cond.cluster_attr',
+    graph_key='$operation_cond.graph_key',
+    ignore_negative_labels=$operation_cond.ignore_negative_labels,
+)
+labels = [f"cluster_{i}" for i in range(mat.shape[0])]
+write_tsv(pd.DataFrame(mat, index=labels, columns=labels), '$output_tsv', index=True)
+
+#else if str($operation_cond.operation) == 'ecm_patch_table':
+sample_id = '$operation_cond.sample_id'.strip() or 'sample_0'
+df = mt.tl.ecm_patch_table(
+    {sample_id: adata},
+    cluster_col='$operation_cond.cluster_col',
+    patches_key='$operation_cond.patches_key',
+    feature_prefix='$operation_cond.feature_prefix',
+    drop_background=$operation_cond.drop_background,
+)
+write_tsv(df, '$output_tsv')
+#end if
+        ]]></configfile>
+    </configfiles>
+    <inputs>
+        <expand macro="param_input_h5ad" label="Input Mantpy AnnData (with graphs)"/>
+        <conditional name="operation_cond">
+            <param name="operation" type="select" label="Operation">
+                <option value="cell_ecm_enrichment" selected="true">Cell-ECM enrichment for one cell type (cell_ecm_enrichment)</option>
+                <option value="cell_ecm_enrichment_matrix">Cohort-wide cell-type x ECM-cluster enrichment matrix (cell_ecm_enrichment_matrix)</option>
+                <option value="cell_ecm_marker_contrast">ECM marker contrast on contacted patches (cell_ecm_marker_contrast)</option>
+                <option value="cell_ecm_contact">Cell-to-ECM cross-degree and contact on sparse joint graph (cell_ecm_contact)</option>
+                <option value="interaction_test">Cell-ECM interaction permutation test (interaction_test)</option>
+                <option value="neighbourhood_clustering">Interaction neighbourhood clustering / IDIN (neighbourhood_clustering)</option>
+                <option value="cluster_cooccurrence">ECM cluster-cluster co-occurrence matrix (cluster_cooccurrence)</option>
+                <option value="ecm_patch_table">Export ECM patches as tabular table (ecm_patch_table)</option>
+            </param>
+            <when value="cell_ecm_enrichment">
+                <param argument="cell_type" type="text" value="" label="Focal cell type" help="Cell type label to test for ECM cluster enrichment">
+                    <expand macro="validator_key"/>
+                </param>
+                <param argument="K_ecm" type="integer" min="2" optional="true" label="Number of ECM clusters"/>
+                <param argument="n_perm" type="integer" min="10" value="5000" label="Number of permutations" help="Lower values run faster but have coarser p-value resolution"/>
+                <param argument="alpha_fdr" type="float" min="0.0" max="1.0" value="0.05" label="BH-FDR significance threshold"/>
+                <expand macro="param_graph_key"/>
+                <expand macro="param_cell_attr"/>
+                <expand macro="param_ecm_attr"/>
+                <expand macro="param_random_state"/>
+                <param argument="key_added" type="text" value="cell_ecm_enrichment" label="Output uns key">
+                    <expand macro="validator_key"/>
+                </param>
+            </when>
+            <when value="cell_ecm_enrichment_matrix">
+                <param argument="K_ecm" type="integer" min="2" value="3" label="Number of ECM clusters"/>
+                <param argument="cell_types" type="text" value="" optional="true" label="Cell types to include (comma-separated)" help="Leave empty to test all cell types">
+                    <expand macro="validator_csv_names"/>
+                </param>
+                <param argument="n_perm" type="integer" min="10" value="5000" label="Number of permutations"/>
+                <param argument="alpha_fdr" type="float" min="0.0" max="1.0" value="0.05" label="BH-FDR significance threshold"/>
+                <expand macro="param_graph_key"/>
+                <expand macro="param_cell_attr"/>
+                <expand macro="param_ecm_attr"/>
+                <expand macro="param_random_state"/>
+            </when>
+            <when value="cell_ecm_marker_contrast">
+                <param argument="cell_type" type="text" value="" label="Focal cell type">
+                    <expand macro="validator_key"/>
+                </param>
+                <param argument="cluster" type="integer" min="0" optional="true" label="Restrict to ECM cluster ID"/>
+                <param argument="ecm_names" type="text" value="" optional="true" label="ECM marker names (comma-separated)">
+                    <expand macro="validator_csv_names"/>
+                </param>
+                <param argument="weighting" type="select" label="Patch weighting">
+                    <option value="unique_patch" selected="true">Unique patch</option>
+                    <option value="edge_count">Edge count</option>
+                </param>
+                <expand macro="param_graph_key"/>
+                <expand macro="param_cell_attr"/>
+                <expand macro="param_ecm_attr"/>
+                <expand macro="param_patches_key"/>
+            </when>
+            <when value="cell_ecm_contact">
+                <param argument="graph_key" type="text" value="cell_ecm_connectivities" label="Sparse connectivity key in adata.obsp">
+                    <expand macro="validator_key"/>
+                </param>
+                <param argument="node_type_key" type="text" value="node_type" label="Node type column in adata.obs">
+                    <expand macro="validator_key"/>
+                </param>
+                <param argument="cell_label" type="text" value="cell" label="Cell node type label">
+                    <expand macro="validator_key"/>
+                </param>
+                <param argument="ecm_label" type="text" value="ecm" label="ECM node type label">
+                    <expand macro="validator_key"/>
+                </param>
+                <param argument="degree_key" type="text" value="ecm_degree" label="Output degree column name">
+                    <expand macro="validator_key"/>
+                </param>
+                <param argument="contact_key" type="text" value="ecm_contact" label="Output binary contact column name">
+                    <expand macro="validator_key"/>
+                </param>
+                <param argument="threshold" type="integer" min="0" value="0" label="Minimum cross-degree for contact"/>
+            </when>
+            <when value="interaction_test">
+                <expand macro="param_graph_key"/>
+                <param argument="n_iter" type="integer" min="10" value="1000" label="Number of permutation iterations"/>
+                <param argument="p" type="float" min="0.0" max="1.0" value="0.05" label="Significance p-value threshold"/>
+                <param argument="seed" type="integer" min="0" optional="true" label="Random seed"/>
+                <param argument="key_added" type="text" value="interaction_test" label="Output uns key">
+                    <expand macro="validator_key"/>
+                </param>
+            </when>
+            <when value="neighbourhood_clustering">
+                <expand macro="param_graph_key"/>
+                <param argument="n_clusters" type="integer" min="2" value="4" label="Number of neighbourhood clusters"/>
+                <param argument="include_ecm" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Include ECM neighbors in neighbourhood signature"/>
+                <param argument="key_added" type="text" value="neighbourhood_clusters" label="Output obs key">
+                    <expand macro="validator_key"/>
+                </param>
+            </when>
+            <when value="cluster_cooccurrence">
+                <param argument="n_clusters" type="integer" min="2" value="3" label="Number of ECM clusters"/>
+                <expand macro="param_ecm_attr" name="cluster_attr"/>
+                <expand macro="param_graph_key" value="ecm_graph"/>
+                <param argument="ignore_negative_labels" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Ignore negative (background) cluster labels"/>
+            </when>
+            <when value="ecm_patch_table">
+                <expand macro="param_sample_id"/>
+                <param argument="cluster_col" type="text" value="ecm_cluster" label="Cluster column name">
+                    <expand macro="validator_key"/>
+                </param>
+                <expand macro="param_patches_key"/>
+                <expand macro="param_feature_prefix"/>
+                <param argument="drop_background" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Drop background patches (-1)"/>
+            </when>
+        </conditional>
+    </inputs>
+    <outputs>
+        <data name="output_tsv" format="tabular" label="${tool.name} (${operation_cond.operation}) on ${on_string}">
+            <filter>operation_cond['operation'] != 'neighbourhood_clustering'</filter>
+        </data>
+        <data name="output_h5ad" format="h5ad" label="${tool.name} (${operation_cond.operation} AnnData) on ${on_string}">
+            <filter>operation_cond['operation'] in ['cell_ecm_enrichment', 'cell_ecm_contact', 'interaction_test', 'neighbourhood_clustering']</filter>
+        </data>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="2">
+            <param name="input_h5ad" value="toy_analyzed.h5ad" ftype="h5ad"/>
+            <conditional name="operation_cond">
+                <param name="operation" value="cell_ecm_enrichment"/>
+                <param name="cell_type" value="B"/>
+                <param name="n_perm" value="50"/>
+            </conditional>
+            <output name="output_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_text text="log2_enr"/>
+                    <has_text text="p_fdr"/>
+                </assert_contents>
+            </output>
+            <output name="output_h5ad" ftype="h5ad">
+                <assert_contents>
+                    <has_size min="20000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="input_h5ad" value="toy_analyzed.h5ad" ftype="h5ad"/>
+            <conditional name="operation_cond">
+                <param name="operation" value="cell_ecm_enrichment_matrix"/>
+                <param name="K_ecm" value="3"/>
+                <param name="n_perm" value="50"/>
+            </conditional>
+            <output name="output_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_text text="cell_type"/>
+                    <has_text text="log2_enr"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="input_h5ad" value="toy_analyzed.h5ad" ftype="h5ad"/>
+            <conditional name="operation_cond">
+                <param name="operation" value="cell_ecm_marker_contrast"/>
+                <param name="cell_type" value="B"/>
+            </conditional>
+            <output name="output_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_text text="feat_0"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <param name="input_h5ad" value="toy_sparse_joint.h5ad" ftype="h5ad"/>
+            <conditional name="operation_cond">
+                <param name="operation" value="cell_ecm_contact"/>
+            </conditional>
+            <output name="output_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_text text="metric"/>
+                </assert_contents>
+            </output>
+            <output name="output_h5ad" ftype="h5ad">
+                <assert_contents>
+                    <has_size min="10000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <param name="input_h5ad" value="toy_analyzed.h5ad" ftype="h5ad"/>
+            <conditional name="operation_cond">
+                <param name="operation" value="interaction_test"/>
+                <param name="n_iter" value="50"/>
+                <param name="seed" value="0"/>
+            </conditional>
+            <output name="output_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines min="2"/>
+                </assert_contents>
+            </output>
+            <output name="output_h5ad" ftype="h5ad">
+                <assert_contents>
+                    <has_size min="20000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="input_h5ad" value="toy_analyzed.h5ad" ftype="h5ad"/>
+            <conditional name="operation_cond">
+                <param name="operation" value="neighbourhood_clustering"/>
+                <param name="n_clusters" value="3"/>
+            </conditional>
+            <output name="output_h5ad" ftype="h5ad">
+                <assert_contents>
+                    <has_size min="20000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="input_h5ad" value="toy_analyzed.h5ad" ftype="h5ad"/>
+            <conditional name="operation_cond">
+                <param name="operation" value="cluster_cooccurrence"/>
+                <param name="n_clusters" value="3"/>
+            </conditional>
+            <output name="output_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_text text="cluster_0"/>
+                    <has_text text="cluster_1"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="input_h5ad" value="toy_analyzed.h5ad" ftype="h5ad"/>
+            <conditional name="operation_cond">
+                <param name="operation" value="ecm_patch_table"/>
+                <param name="sample_id" value="toy"/>
+            </conditional>
+            <output name="output_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_text text="sample_id"/>
+                    <has_text text="ecm_cluster"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Expected runtime failure: non-existent graph key -->
+        <test expect_failure="true">
+            <param name="input_h5ad" value="toy_analyzed.h5ad" ftype="h5ad"/>
+            <conditional name="operation_cond">
+                <param name="operation" value="cell_ecm_enrichment"/>
+                <param name="cell_type" value="B"/>
+                <param name="graph_key" value="nonexistent_graph"/>
+            </conditional>
+        </test>
+    </tests>
+    <help format="markdown"><![CDATA[
+## What it does
+
+**Mantpy Analysis** quantifies cell-ECM spatial relationships, interaction significance, neighbourhood niches, and ECM cluster co-occurrence on built Mantpy graphs.
+
+## Operations
+
+- **Cell-ECM enrichment (`cell_ecm_enrichment`)**: Permutation test for `log2(observed / expected)` ECM-cluster enrichment around a focal cell type. Outputs a tabular results table and stores results in `adata.uns` for plotting.
+- **Enrichment matrix (`cell_ecm_enrichment_matrix`)**: Computes the full cell-type by ECM-cluster enrichment table across all (or selected) cell types.
+- **ECM marker contrast (`cell_ecm_marker_contrast`)**: Compares ECM marker levels in patches contacting vs. not contacting a focal cell type.
+- **Cell-to-ECM contact (`cell_ecm_contact`)**: Computes per-cell ECM cross-degree and binary contact on a sparse joint graph created by `compose_cell_ecm_graph`.
+- **Interaction test (`interaction_test`)**: Permutation test for significant cell-ECM interactions across all cell types and ECM clusters.
+- **Neighbourhood clustering (`neighbourhood_clustering`)**: Clusters cells by their cell and ECM interaction neighbourhood (IDIN).
+- **Cluster co-occurrence (`cluster_cooccurrence`)**: Computes the `log2(observed / expected)` ECM cluster-cluster spatial co-occurrence matrix.
+- **ECM patch table (`ecm_patch_table`)**: Exports the ECM patch coordinates, cluster labels, and features as a tabular dataset.
+
+## Outputs
+
+- `tabular`: Statistical results, contrast, co-occurrence, or patch table (all operations except `neighbourhood_clustering`).
+- `h5ad`: Updated AnnData object (for `cell_ecm_enrichment`, `cell_ecm_contact`, `interaction_test`, and `neighbourhood_clustering`).
+]]></help>
+    <expand macro="citations"/>
+</tool>
