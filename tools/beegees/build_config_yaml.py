@@ -163,6 +163,10 @@ def parse_args():
     p.add_argument('--tv-min-pident', type=int, default=80)
     p.add_argument('--tv-min-length', type=int, default=100)
 
+    # Reporting
+    p.add_argument('--taxdump-dir', default='',
+                   help='Directory with NCBI nodes.dmp and names.dmp; empty = download during the run')
+
     # Snakemake profile sized to the Galaxy job allocation
     p.add_argument('--profile-dir', default='',
                    help='Write a Snakemake profile here (config.yaml) using --cores and --mem-mb')
@@ -237,7 +241,34 @@ def build_config(args):
             'genbank': args.gf_genbank,
         }
 
+    taxdump_dir = resolve_taxdump_dir(args.taxdump_dir)
+    if taxdump_dir:
+        cfg['taxdump_dir'] = taxdump_dir
+
     return cfg
+
+
+TAXDUMP_FILES = ('nodes.dmp', 'names.dmp')
+
+
+def resolve_taxdump_dir(taxdump_dir):
+    """Return the pre-installed NCBI taxdump directory, or None to let the pipeline download it.
+
+    The download_taxdump rule lists nodes.dmp and names.dmp as outputs, so Snakemake skips it
+    (and writes nothing) when both already exist in taxdump_dir.
+    """
+    if not taxdump_dir:
+        print('[build_config_yaml] NCBI taxonomy: none selected, '
+              'the pipeline will download taxdump from NCBI during the run')
+        return None
+    missing = [f for f in TAXDUMP_FILES if not os.path.isfile(os.path.join(taxdump_dir, f))]
+    if missing:
+        print(f"[build_config_yaml] WARNING: NCBI taxonomy at {taxdump_dir} lacks {', '.join(missing)}, "
+              'the pipeline will download taxdump from NCBI during the run', file=sys.stderr)
+        return None
+    taxdump_dir = os.path.abspath(taxdump_dir)
+    print(f'[build_config_yaml] NCBI taxonomy: using pre-installed taxdump in {taxdump_dir}')
+    return taxdump_dir
 
 
 # Memory ceiling of the bundled "local" profile, kept when Galaxy does not report one
