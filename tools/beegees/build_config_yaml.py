@@ -163,6 +163,14 @@ def parse_args():
     p.add_argument('--tv-min-pident', type=int, default=80)
     p.add_argument('--tv-min-length', type=int, default=100)
 
+    # Snakemake profile sized to the Galaxy job allocation
+    p.add_argument('--profile-dir', default='',
+                   help='Write a Snakemake profile here (config.yaml) using --cores and --mem-mb')
+    p.add_argument('--cores', type=int, default=1,
+                   help='CPU budget for the whole run, normally $GALAXY_SLOTS')
+    p.add_argument('--mem-mb', type=int, default=0,
+                   help='Memory budget in MB, normally $GALAXY_MEMORY_MB; 0 = not set by Galaxy')
+
     return p.parse_args()
 
 
@@ -232,16 +240,45 @@ def build_config(args):
     return cfg
 
 
+# Memory ceiling of the bundled "local" profile, kept when Galaxy does not report one
+LOCAL_PROFILE_MEM_MB = 92000
+
+
+def build_profile(args):
+    """Snakemake profile mirroring the bundled "local" one, but sized to the Galaxy job.
+
+    Snakemake clamps each rule's threads to --cores and each rule's mem_mb to the
+    global mem_mb, so the per-rule defaults above can stay as they are.
+    """
+    mem_mb = args.mem_mb if args.mem_mb > 0 else LOCAL_PROFILE_MEM_MB
+    return {
+        'cores': max(args.cores, 1),
+        'resources': [f'mem_mb={mem_mb}'],
+        'latency-wait': 60,
+        'rerun-incomplete': True,
+        'restart-times': 3,
+    }
+
+
+def write_yaml(path, data, what):
+    try:
+        with open(path, 'w') as f:
+            yaml.dump(data, f, default_flow_style=False, sort_keys=False)
+    except OSError as e:
+        err(what, f'Could not write {path}: {e}')
+
+
 def main():
     args = parse_args()
     validate(args)
-    cfg = build_config(args)
-    try:
-        with open(args.output, 'w') as f:
-            yaml.dump(cfg, f, default_flow_style=False, sort_keys=False)
-    except OSError as e:
-        err('output', f'Could not write {args.output}: {e}')
+    write_yaml(args.output, build_config(args), 'output')
     print(f'[build_config_yaml] wrote config to {args.output}')
+    if args.profile_dir:
+        os.makedirs(args.profile_dir, exist_ok=True)
+        profile = build_profile(args)
+        write_yaml(os.path.join(args.profile_dir, 'config.yaml'), profile, 'profile')
+        print(f"[build_config_yaml] wrote Snakemake profile to {args.profile_dir} "
+              f"(cores={profile['cores']}, {profile['resources'][0]})")
 
 
 if __name__ == '__main__':
