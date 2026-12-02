@@ -242,7 +242,7 @@ class _SmApiWhisperer:
 
         # make sure a JSON directory exists
         os.mkdir(os.path.join(output_dir, "JSON"))
-        if response_object["status"] == "COMPLETED":
+        if response_object["status"].upper() == "COMPLETED":
             for model in response_object["models"]:
                 _store_model_json(model, output_dir)
                 if fetch_modelcif:
@@ -338,13 +338,10 @@ def _defastarise_sequences(sequences):
     targets = []
     for seq in sequences:
         seq = seq.split(" ")
-        if len(seq) > 1:
-            if seq[0].strip().startswith((">", "__gt__")):
-                targets.append("".join(seq[1:]))
-            else:
-                targets.append("".join(seq))
+        if seq[0].strip().startswith((">", "__gt__")):
+            targets.append("".join(seq[1:]))
         else:
-            targets.extend(seq)
+            targets.append("".join(seq))
 
     return ["".join(seq.split()) for seq in targets]
 
@@ -713,7 +710,7 @@ def _main():
     response = whsprr.wait()
     # A job without models is still COMPLETED, FAILED means the modelling
     # pipeline crashed on the server.
-    if response["status"] == "FAILED":
+    if response["status"].upper() == "FAILED":
         print(
             "SWISS-MODEL modelling job failed for project "
             + f"'{whsprr.project_id}'. This is an error on the SWISS-MODEL "
