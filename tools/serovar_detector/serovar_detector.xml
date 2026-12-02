@@ -1,0 +1,436 @@
+<tool id="serovar_detector" name="Serovar Detector" version="1.1.7+galaxy6" profile="22.01">
+    <description>identify Actinobacillus pleuropneumoniae serovars from reads and assemblies</description>
+
+    <!-- Galaxy installs a single environment from these requirements.
+         -c prevents Snakemake from installing separate rule environments. -->
+    <requirements>
+        <requirement type="package" version="1.1.7">serovar_detector</requirement>
+        <requirement type="package" version="9.27.1">snakemake-minimal</requirement>
+        <requirement type="package" version="1.6.18">kma</requirement>
+        <requirement type="package" version="2.17.0">blast</requirement>
+        <requirement type="package" version="3.1.1">pandas</requirement>
+        <requirement type="package" version="0.40.8">peppy</requirement>
+        <requirement type="package" version="2.5.4">numpy</requirement>
+        <requirement type="package" version="6.0.3">pyyaml</requirement>
+        <requirement type="package" version="4.5.3">r-base</requirement>
+        <requirement type="package" version="0.4.3">r-logger</requirement>
+        <requirement type="package" version="2.3.12">r-yaml</requirement>
+        <requirement type="package" version="1.6.0">r-stringr</requirement>
+        <requirement type="package" version="2.2.0">r-readr</requirement>
+        <requirement type="package" version="1.3.2">r-tidyr</requirement>
+        <requirement type="package" version="1.2.1">r-dplyr</requirement>
+        <requirement type="package" version="3.3.1">r-tibble</requirement>
+        <requirement type="package" version="1.2.2">r-purrr</requirement>
+    </requirements>
+
+    <version_command><![CDATA[
+serovar_detector --version
+    ]]></version_command>
+
+    <command detect_errors="exit_code"><![CDATA[
+bash "$serovar_runner_script"
+]]></command>
+    <configfiles>
+        <configfile name="serovar_runner_script"><![CDATA[
+#import re
+## Preflight is intentionally outside the log redirect: Galaxy stderr must
+## identify an absent executable even when the job cannot produce a log.
+set +e
+printf 'Serovar Detector 1.1.7 Galaxy preflight; CONDA_PREFIX=%s\n' "\${CONDA_PREFIX:-unset}" >&2
+for prog in python serovar_detector snakemake kma blastn Rscript gzip; do
+    if command -v "\$prog" >/dev/null 2>&1; then
+        printf 'FOUND %s: %s\n' "\$prog" "\$(command -v "\$prog")" >&2
+    else
+        printf 'ERROR: missing executable %s; check Galaxy dependency resolution\n' "\$prog" >&2
+        exit 127
+    fi
+done
+(
+    set -eu
+    export PYTHONNOUSERSITE=1
+    echo '=== Serovar Detector 1.1.7 / Galaxy wrapper 6 ==='
+    echo "Working directory: \$PWD"
+    echo "GALAXY_SLOTS=\${GALAXY_SLOTS:-1}"
+    echo "CONDA_PREFIX=\${CONDA_PREFIX:-unset}"
+
+    mkdir -p inputs/reference inputs/reads inputs/assemblies results package_copy
+    export TMPDIR="\$PWD/results/tmp"
+    export TMP="\$TMPDIR"
+    export TEMP="\$TMPDIR"
+    mkdir -p "\$TMPDIR"
+
+    echo '--- validating software and packages ---'
+    serovar_detector --version
+    python -c "import importlib.metadata as m; v=m.version('serovar_detector'); assert v=='1.1.7', 'Expected 1.1.7; got '+v; import pandas, peppy, numpy, yaml; print('Python packages OK')"
+    Rscript -e "p <- c('logger','yaml','stringr','readr','tidyr','dplyr','tibble','purrr'); missing <- p[!vapply(p, requireNamespace, quietly=TRUE, FUN.VALUE=logical(1))]; if(length(missing)) stop(paste('Missing R packages:', paste(missing, collapse=', '))); cat('R packages OK\n')"
+
+    ## Upstream 1.1.7 Snakemake rules write db indexes under the package db/.
+    ## Copy the package so each Galaxy job gets a private, writable db path.
+    python -c "from pathlib import Path; import serovar_detector, shutil; src=Path(serovar_detector.__file__).resolve().parent; dst=Path('package_copy/serovar_detector'); shutil.copytree(src, dst, dirs_exist_ok=True); assert (dst/'workflow/Snakefile').is_file(); assert (dst/'db/Actinobacillus_pleuropneumoniae.fasta').is_file(); print('Local package copy:', dst.resolve())"
+    export PYTHONPATH="\$PWD/package_copy\${PYTHONPATH:+:\$PYTHONPATH}"
+
+    ## argparse in 1.1.7 leaves explicitly provided -T as text. Convert
+    ## only in the job-local package copy; never change the installed package.
+    python -c "from pathlib import Path; p=Path('package_copy/serovar_detector/cli.py'); s=p.read_text(); old='threshold = args.threshold'; assert s.count(old)==1, 'Unexpected upstream threshold code: inspect cli.py'; p.write_text(s.replace(old, 'threshold = float(args.threshold)', 1)); print('Applied local numeric-threshold correction')"
+    python -c "from pathlib import Path; import serovar_detector; p=Path(serovar_detector.__file__).resolve(); assert 'package_copy' in p.parts, 'Not importing the job-local package'; print('Using package:', p)"
+
+    ## A new reference filename avoids copy_database's source=destination
+    ## conflict. The upstream workflow builds job-local KMA indexes from it.
+#if $custom_database
+    cp '$custom_database' inputs/reference/galaxy_reference.fasta
+#else
+    cp package_copy/serovar_detector/db/Actinobacillus_pleuropneumoniae.fasta inputs/reference/galaxy_reference.fasta
+#end if
+    test -s inputs/reference/galaxy_reference.fasta
+    DB_FASTA="\$PWD/inputs/reference/galaxy_reference.fasta"
+
+
+    ## Preserve original identifier associations across input types.
+    mkdir -p inputs/sample_ids
+
+    register_sample() {
+        local key="\$1"
+        local raw_id="\$2"
+        local id_file="inputs/sample_ids/sample_\$key"
+
+        if [ -z "\$key" ]; then
+            echo 'ERROR: Empty sample identifier' >&2
+            exit 1
+        fi
+
+        if [ -f "\$id_file" ]; then
+            if [ "\$(cat "\$id_file")" != "\$raw_id" ]; then
+                echo "ERROR: Sample identifier collision after sanitization: \$key" >&2
+                exit 1
+            fi
+        else
+            printf '%s\n' "\$raw_id" > "\$id_file"
+        fi
+    }
+
+    echo '--- staging reads and assemblies ---'
+#if str($input_source.input_type) in ('reads', 'both')
+    #if str($input_source.r1.ext).endswith('gz')
+    ln -s '$input_source.r1' inputs/reads/galaxy_R1.fastq.gz
+    #else
+    gzip -c '$input_source.r1' > inputs/reads/galaxy_R1.fastq.gz
+    #end if
+    #if str($input_source.r2.ext).endswith('gz')
+    ln -s '$input_source.r2' inputs/reads/galaxy_R2.fastq.gz
+    #else
+    gzip -c '$input_source.r2' > inputs/reads/galaxy_R2.fastq.gz
+    #end if
+#elif str($input_source.input_type) == 'paired'
+    #if str($input_source.paired_reads.forward.ext).endswith('gz')
+    ln -s '$input_source.paired_reads.forward' inputs/reads/galaxy_R1.fastq.gz
+    #else
+    gzip -c '$input_source.paired_reads.forward' > inputs/reads/galaxy_R1.fastq.gz
+    #end if
+    #if str($input_source.paired_reads.reverse.ext).endswith('gz')
+    ln -s '$input_source.paired_reads.reverse' inputs/reads/galaxy_R2.fastq.gz
+    #else
+    gzip -c '$input_source.paired_reads.reverse' > inputs/reads/galaxy_R2.fastq.gz
+    #end if
+#end if
+
+#if str($input_source.input_type) in ('reads_batch', 'mixed_batch')
+    #for $pair in $input_source.reads_batch
+        #set $sn = re.sub('[^A-Za-z0-9_.-]', '_', str($pair.element_identifier))
+        #set $raw_hex = str($pair.element_identifier).encode('utf-8').hex()
+    register_sample '${sn}' '${raw_hex}'
+    test ! -e 'inputs/reads/${sn}_R1.fastq.gz'
+    test ! -e 'inputs/reads/${sn}_R2.fastq.gz'
+        #if str($pair.forward.ext).endswith('gz')
+    ln -s '$pair.forward' 'inputs/reads/${sn}_R1.fastq.gz'
+        #else
+    gzip -c '$pair.forward' > 'inputs/reads/${sn}_R1.fastq.gz'
+        #end if
+        #if str($pair.reverse.ext).endswith('gz')
+    ln -s '$pair.reverse' 'inputs/reads/${sn}_R2.fastq.gz'
+        #else
+    gzip -c '$pair.reverse' > 'inputs/reads/${sn}_R2.fastq.gz'
+        #end if
+    #end for
+#end if
+
+#if str($input_source.input_type) in ('assembly', 'both')
+    ln -s '$input_source.assembly' inputs/assemblies/galaxy.fasta
+#elif str($input_source.input_type) in ('assembly_batch', 'mixed_batch')
+    #for $assembly in $input_source.assemblies_batch
+        #set $sn = re.sub('[^A-Za-z0-9_.-]', '_', str($assembly.element_identifier))
+        #set $raw_hex = str($assembly.element_identifier).encode('utf-8').hex()
+    register_sample '${sn}' '${raw_hex}'
+    test ! -e 'inputs/assemblies/${sn}.fasta'
+    ln -s '$assembly' 'inputs/assemblies/${sn}.fasta'
+    #end for
+#end if
+
+    echo '--- staged input files ---'
+    ls -lh inputs/reference/galaxy_reference.fasta
+    ls -lh inputs/reads/ inputs/assemblies/
+
+    echo '--- run Serovar Detector ---'
+    FLAGS=''
+#if $keep_tmp
+    FLAGS="\$FLAGS -k"
+#end if
+#if $debug
+    FLAGS="\$FLAGS -d"
+#end if
+#if $force
+    FLAGS="\$FLAGS -F"
+#end if
+#if $dry_run
+    FLAGS="\$FLAGS -n"
+#end if
+    serovar_detector \
+#if str($input_source.input_type) in ('reads', 'paired', 'reads_batch', 'both', 'mixed_batch')
+        -r inputs/reads \
+#end if
+#if str($input_source.input_type) in ('assembly', 'assembly_batch', 'both', 'mixed_batch')
+        -a inputs/assemblies \
+#end if
+        -o results \
+        -D "\$DB_FASTA" \
+        -T '$threshold' \
+        -t "\${GALAXY_SLOTS:-1}" \
+        -c \$FLAGS
+
+    if ! grep -Fxq 'All Done!' run.log; then
+        echo 'ERROR: Upstream workflow did not report successful completion' >&2
+        exit 1
+    fi
+
+    echo '--- result verification ---'
+    find results -maxdepth 3 -type f -print
+#if not $dry_run
+    test -s results/serovars.tsv || { echo 'ERROR: results/serovars.tsv missing or empty' >&2; exit 1; }
+    python -c "from pathlib import Path; p=Path('results/serovars.tsv'); first=p.open().readline().strip(); assert first == 'No serovars' or 'Sample' in first, 'Unexpected serovar TSV header: '+first; print('Result checked:', p.stat().st_size, 'bytes')"
+#else
+    echo 'Dry-run finished; serovars.tsv is intentionally not generated.'
+#end if
+) > run.log 2>&1
+RC=\$?
+if [ -f run.log ]; then
+    cp run.log '$run_log' || { cat run.log >&2; exit 1; }
+fi
+if [ "\$RC" -ne 0 ]; then
+    echo 'ERROR: Serovar Detector failed; last 120 lines of run.log:' >&2
+    tail -n 120 run.log >&2
+    exit "\$RC"
+fi
+#if not $dry_run
+cp results/serovars.tsv '$serovars'
+#end if
+    ]]></configfile>
+    </configfiles>
+
+    <inputs>
+        <conditional name="input_source">
+            <param name="input_type" type="select" label="Input type">
+                <option value="reads" selected="true">Two paired-end FASTQ datasets</option>
+                <option value="paired">One Galaxy paired FASTQ collection</option>
+                <option value="reads_batch">Galaxy list:paired FASTQ collection (multiple isolates)</option>
+                <option value="assembly">One genome assembly FASTA</option>
+                <option value="assembly_batch">Galaxy list of assemblies</option>
+                <option value="both">Paired reads and assembly from one isolate</option>
+                <option value="mixed_batch">List:paired reads and list of assemblies</option>
+            </param>
+            <when value="reads">
+                <param name="r1" type="data" format="fastqsanger,fastqsanger.gz,fastq,fastq.gz" label="Forward FASTQ (R1)" />
+                <param name="r2" type="data" format="fastqsanger,fastqsanger.gz,fastq,fastq.gz" label="Reverse FASTQ (R2)" />
+            </when>
+            <when value="paired">
+                <param name="paired_reads" type="data_collection" collection_type="paired" format="fastqsanger,fastqsanger.gz,fastq,fastq.gz" label="Paired FASTQ collection" />
+            </when>
+            <when value="reads_batch">
+                <param name="reads_batch" type="data_collection" collection_type="list:paired" format="fastqsanger,fastqsanger.gz,fastq,fastq.gz" label="List of paired FASTQs" />
+            </when>
+            <when value="assembly">
+                <param name="assembly" type="data" format="fasta" label="Genome assembly (FASTA)" />
+            </when>
+            <when value="assembly_batch">
+                <param name="assemblies_batch" type="data_collection" collection_type="list" format="fasta" label="List of FASTA assemblies" />
+            </when>
+            <when value="both">
+                <param name="r1" type="data" format="fastqsanger,fastqsanger.gz,fastq,fastq.gz" label="Forward FASTQ (R1)" />
+                <param name="r2" type="data" format="fastqsanger,fastqsanger.gz,fastq,fastq.gz" label="Reverse FASTQ (R2)" />
+                <param name="assembly" type="data" format="fasta" label="Matching assembly FASTA" />
+            </when>
+            <when value="mixed_batch">
+                <param name="reads_batch" type="data_collection" collection_type="list:paired" format="fastqsanger,fastqsanger.gz,fastq,fastq.gz" label="List of paired FASTQs" />
+                <param name="assemblies_batch" type="data_collection" collection_type="list" format="fasta" label="List of FASTA assemblies" />
+            </when>
+        </conditional>
+        <param name="threshold" type="integer" value="98" min="0" max="100"
+               label="Identity and coverage threshold (%)"
+               help="Default 98. Threshold values are converted numerically in a job-local copy of upstream 1.1.7." />
+        <param name="custom_database" type="data" format="fasta" optional="true"
+               label="Custom capsule-gene reference FASTA"
+               help="Optional. Leave empty to use the database FASTA bundled in the package. Identifier conventions must match serovar_profiles.yaml." />
+        <param name="keep_tmp" type="boolean" checked="false" truevalue="true" falsevalue="false"
+               label="Keep temporary files (-k)" />
+        <param name="debug" type="boolean" checked="false" truevalue="true" falsevalue="false"
+               label="Debug logging (-d)" />
+        <param name="force" type="boolean" checked="false" truevalue="true" falsevalue="false"
+               label="Force rerun (-F)" help="Usually unnecessary for a fresh Galaxy job." />
+        <param name="dry_run" type="boolean" checked="false" truevalue="true" falsevalue="false"
+               label="Dry run only (-n)" help="Produces the run log but no serovar table." />
+    </inputs>
+
+    <outputs>
+        <data name="serovars" format="tabular" label="${tool.name} on ${on_string}: serovars.tsv">
+            <filter>not dry_run</filter>
+        </data>
+        <data name="run_log" format="txt" label="${tool.name} on ${on_string}: run log" />
+    </outputs>
+
+    <tests>
+        <!-- Smoke test verifies packaging, input discovery and Snakefile DAG only.
+             A known-positive biological regression dataset is still required. -->
+        <test expect_num_outputs="1">
+            <conditional name="input_source">
+                <param name="input_type" value="assembly" />
+                <param name="assembly" value="synthetic_negative.fasta" ftype="fasta" />
+            </conditional>
+            <param name="dry_run" value="true" />
+            <output name="run_log">
+                <assert_contents>
+                    <has_text text="Dry-run finished; serovars.tsv is intentionally not generated." />
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Full pipeline execution smoke test.
+             Biological prediction accuracy is not established. -->
+        <test expect_num_outputs="2">
+            <conditional name="input_source">
+                <param name="input_type" value="assembly" />
+                <param name="assembly"
+                       value="synthetic_negative.fasta"
+                       ftype="fasta" />
+            </conditional>
+            <param name="dry_run" value="false" />
+            <output name="serovars">
+                <assert_contents>
+                    <has_text_matching expression="^No serovars\s*$" />
+                </assert_contents>
+            </output>
+            <output name="run_log">
+                <assert_contents>
+                    <has_text text="Result checked:" />
+                </assert_contents>
+            </output>
+        </test>
+
+        <!-- Positive reference-derived regression test. -->
+        <test expect_num_outputs="2">
+            <conditional name="input_source">
+                <param name="input_type" value="assembly" />
+                <param name="assembly"
+                       value="serovar1_positive.fasta"
+                       ftype="fasta" />
+            </conditional>
+            <param name="threshold" value="98" />
+            <param name="dry_run" value="false" />
+            <output name="serovars">
+                <assert_contents>
+                    <has_text_matching expression="(?m)^galaxy\tBlastn\tS1\t4 of 4\t" />
+                    <has_text text="cps1A, cps1B, cps1C, cps1D" />
+                </assert_contents>
+            </output>
+            <output name="run_log">
+                <assert_contents>
+                    <has_text text="Result checked:" />
+                </assert_contents>
+            </output>
+        </test>
+    <test expect_num_outputs="2">
+            <conditional name="input_source">
+                <param name="input_type" value="assembly_batch" />
+                <param name="assemblies_batch">
+                    <collection type="list">
+                        <element name="positive"
+                                 value="serovar1_positive.fasta"
+                                 ftype="fasta" />
+                        <element name="negative"
+                                 value="synthetic_negative.fasta"
+                                 ftype="fasta" />
+                    </collection>
+                </param>
+            </conditional>
+            <param name="threshold" value="98" />
+            <output name="serovars">
+                <assert_contents>
+                    <has_text_matching expression="(?m)^positive\tBlastn\tS1\t4 of 4\t" />
+                    <has_text text="cps1A, cps1B, cps1C, cps1D" />
+                </assert_contents>
+            </output>
+            <output name="run_log">
+                <assert_contents>
+                    <has_text text="Result checked:" />
+                </assert_contents>
+            </output>
+        </test>
+<test expect_num_outputs="2">
+            <conditional name="input_source">
+                <param name="input_type" value="assembly" />
+                <param name="assembly"
+                       value="serovar1_positive.fasta"
+                       ftype="fasta" />
+            </conditional>
+            <param name="threshold" value="99" />
+            <output name="serovars">
+                <assert_contents>
+                    <has_text_matching expression="(?m)^galaxy\tBlastn\tS1\t4 of 4\t" />
+                    <has_text text="cps1A, cps1B, cps1C, cps1D" />
+                </assert_contents>
+            </output>
+            <output name="run_log">
+                <assert_contents>
+                    <has_text text="Result checked:" />
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+
+    <help><![CDATA[
+**Serovar Detector 1.1.7** identifies *Actinobacillus pleuropneumoniae*
+serovars from paired reads (KMA) and/or assembled genomes (BLASTn).
+
+**Installation.** Galaxy resolves the requirements above through its Conda
+resolver when configured to install tool dependencies. No hard-coded local
+Micromamba path is needed. The wrapper runs the pipeline with -c, so all
+Snakemake rules use this environment rather than creating sub-environments.
+
+**Database.** A 146 KB capsule-gene reference FASTA is bundled with the
+Serovar Detector package. The wrapper copies the installed Python package
+into the per-job work directory, and the upstream Snakefile copies the
+reference FASTA and creates a KMA index inside that job-local copy. This
+avoids writes to a shared or read-only Conda installation. A custom FASTA
+is optional, provided it has the expected capsule-gene identifiers.
+
+**Input formats.** Uncompressed and gzipped FASTQs can be selected; the
+wrapper normalizes them to gzipped reads. For batches, Galaxy collection
+identifiers become isolate names. Assemblies must be uncompressed FASTA.
+
+**Options.** Threshold -T, keep temporary files -k, debug -d, force -F and
+dry-run -n are exposed. CPU threads -t use Galaxy's GALAXY_SLOTS. Output
+-o and no nested Conda -c are managed by the wrapper.
+
+**Outputs.** A tabular serovars.tsv and a text run log. Dry run produces
+only a run log. A result containing the literal text 'No serovars' is an
+upstream valid no-hit outcome, not evidence of a positive identification.
+
+**Important.** Upstream 1.1.7 parses explicit -T values as text. For correct
+numeric thresholds, the wrapper replaces that assignment in its *job-local*
+copy of cli.py only. The Conda installation is never patched.
+
+The included automated smoke test uses -n and does not establish biological
+accuracy. Validate a known-positive read pair and assembly before ToolShed
+publication and installation on usegalaxy.eu.
+    ]]></help>
+
+    <citations>
+        <citation type="doi">10.1099/mgen.0.001434</citation>
+    </citations>
+</tool>
