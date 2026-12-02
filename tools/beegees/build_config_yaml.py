@@ -20,6 +20,15 @@ def err(stage, msg):
     sys.exit(1)
 
 
+# Injected by Galaxy from the user's "ncbi" credential; deliberately not a command-line
+# argument, so the key never appears in the job's command line or parameters
+NCBI_API_KEY_ENV = 'NCBI_API_KEY'
+
+
+def ncbi_api_key():
+    return os.environ.get(NCBI_API_KEY_ENV, '').strip()
+
+
 def stage_blast_prefix(prefix, stage_dir='blast_db'):
     """Link a pre-built BLAST database, given as a name prefix, into stage_dir and return a path that exists."""
     files = glob.glob(glob.escape(prefix) + '.*')
@@ -51,8 +60,10 @@ def validate(args):
     else:
         if not args.gf_email:
             err('gene-fetch', '--gf-email is required when ref_mode is "gene_fetch"')
-        if not args.gf_api_key:
-            err('gene-fetch', '--gf-api-key is required when ref_mode is "gene_fetch"')
+        if not ncbi_api_key():
+            err('gene-fetch', f'No NCBI API key found ({NCBI_API_KEY_ENV} is not set). '
+                'Add your key in Galaxy under User > Preferences > Manage credentials '
+                '(NCBI API Key), then rerun. Manual references do not need a key.')
 
     # ── Stage 3: fastp adapters — both or neither ──
     if bool(args.fastp_adapter_r1) != bool(args.fastp_adapter_r2):
@@ -120,7 +131,6 @@ def parse_args():
 
     # gene-fetch (only used when --ref-mode=gene_fetch)
     p.add_argument('--gf-email', default='')
-    p.add_argument('--gf-api-key', default='')
     p.add_argument('--gf-gene', default='coi')
     p.add_argument('--gf-type', default='both')
     p.add_argument('--gf-minimum-length', default='500')
@@ -233,7 +243,7 @@ def build_config(args):
     if args.ref_mode == 'gene_fetch':
         cfg['gene_fetch'] = {
             'email': args.gf_email,
-            'api_key': args.gf_api_key,
+            'api_key': ncbi_api_key(),
             'gene': args.gf_gene,
             'type': args.gf_type,
             'minimum_length': args.gf_minimum_length,
