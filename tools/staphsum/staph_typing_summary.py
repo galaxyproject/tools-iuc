@@ -5,14 +5,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+import re
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-import re
-import sys
 from typing import Callable
 from xml.sax.saxutils import escape
-from zipfile import ZipFile, ZIP_DEFLATED
+from zipfile import ZIP_DEFLATED, ZipFile
 
 STAPHSUM_VERSION = "0.4.1"
 MAX_EXCEL_CELL = 32767
@@ -1612,4 +1612,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-
