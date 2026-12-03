@@ -217,6 +217,132 @@ adata.layers['$target_key'] = source_adata.X
 adata = adata.to_memory()
 adata.raw = adata
 
+#else if $manipulate.function == 'map_categories'
+import pandas as pd
+adata = adata.to_memory()
+df = adata.obs if '$manipulate.var_obs' == 'obs' else adata.var
+src_key = '$manipulate.key'
+if src_key not in df.columns:
+    raise KeyError(f"Column '{src_key}' not found in adata.$manipulate.var_obs")
+mapping = {}
+    #if $manipulate.mapping_source.source == 'inline':
+        #for $m in $manipulate.mapping_source.mappings:
+for k in [x.strip() for x in '$m.from_values'.split(',') if x.strip()]:
+    mapping[k] = '$m.to_value'
+        #end for
+    #else:
+header_arg = 0 if $manipulate.mapping_source.has_header else None
+map_df = pd.read_csv('$manipulate.mapping_source.mapping_file', sep='\t', header=header_arg, dtype=str)
+for k, v in zip(map_df.iloc[:, 0], map_df.iloc[:, 1]):
+    mapping[str(k).strip()] = str(v).strip()
+    #end if
+src_series = df[src_key].astype(str)
+    #if $manipulate.unmapped == 'keep':
+mapped = src_series.map(lambda v: mapping.get(v, v))
+    #else:
+mapped = src_series.map(mapping)
+    #end if
+    #if $manipulate.as_category:
+mapped = pd.Categorical(mapped)
+    #end if
+    #if str($manipulate.target_key) != '':
+target_key = '$manipulate.target_key'
+    #else:
+target_key = src_key
+    #end if
+df[target_key] = mapped
+print("Mapped categories:", sorted(pd.Series(mapped).dropna().astype(str).unique().tolist()))
+
+#else if $manipulate.function == 'swap_layer_X'
+adata = adata.to_memory()
+layer_key = '$manipulate.direction_cond.layer_key'
+    #if $manipulate.direction_cond.direction == 'X_to_layer':
+adata.layers[layer_key] = adata.X.copy()
+print(f"Saved adata.X to adata.layers['{layer_key}']")
+    #else if $manipulate.direction_cond.direction == 'layer_to_X':
+if layer_key not in adata.layers:
+    raise KeyError(f"Layer '{layer_key}' not found in adata.layers")
+        #if str($manipulate.direction_cond.backup_layer) != '':
+backup_key = '$manipulate.direction_cond.backup_layer'
+adata.layers[backup_key] = adata.X.copy()
+print(f"Backed up adata.X to adata.layers['{backup_key}']")
+        #end if
+adata.X = adata.layers[layer_key].copy()
+print(f"Promoted adata.layers['{layer_key}'] to adata.X")
+    #else if $manipulate.direction_cond.direction == 'swap':
+if layer_key not in adata.layers:
+    raise KeyError(f"Layer '{layer_key}' not found in adata.layers")
+tmp = adata.X.copy()
+adata.X = adata.layers[layer_key].copy()
+adata.layers[layer_key] = tmp
+print(f"Swapped adata.X and adata.layers['{layer_key}']")
+    #end if
+
+#else if $manipulate.function == 'obs_to_obsm'
+import numpy as np
+import pandas as pd
+adata = adata.to_memory()
+cols = [c.strip() for c in '$manipulate.obs_columns'.split(',') if c.strip()]
+missing = [c for c in cols if c not in adata.obs.columns]
+if missing:
+    raise KeyError(f"Columns not found in adata.obs: {missing}")
+arr = adata.obs[cols].apply(pd.to_numeric, errors='raise').to_numpy(dtype=np.float64)
+obsm_key = '$manipulate.obsm_key'
+adata.obsm[obsm_key] = arr
+    #if $manipulate.remove_obs_columns:
+adata.obs = adata.obs.drop(columns=cols)
+    #end if
+print(f"Created obsm['{obsm_key}'] with shape {arr.shape} from obs columns {cols}")
+
+#else if $manipulate.function == 'set_var_names'
+adata = adata.to_memory()
+var_col = '$manipulate.var_column'
+if var_col not in adata.var.columns:
+    raise KeyError(f"Column '{var_col}' not found in adata.var")
+    #if str($manipulate.save_old_index) != '':
+adata.var['$manipulate.save_old_index'] = adata.var_names.astype(str)
+    #end if
+adata.var_names = adata.var[var_col].astype(str)
+    #if $manipulate.drop_column:
+adata.var = adata.var.drop(columns=[var_col])
+    #end if
+    #if $manipulate.make_unique:
+adata.var_names_make_unique()
+    #end if
+print("New var_names[:5]:", list(adata.var_names[:5]))
+
+#else if $manipulate.function == 'obs_to_onehot_adata'
+import numpy as np
+import pandas as pd
+adata = adata.to_memory()
+obs_key = '$manipulate.obs_key'
+if obs_key not in adata.obs.columns:
+    raise KeyError(f"Column '{obs_key}' not found in adata.obs")
+    #if str($manipulate.prefix) != '':
+dummies = pd.get_dummies(adata.obs[obs_key], prefix='$manipulate.prefix', dtype=np.float32)
+    #else:
+dummies = pd.get_dummies(adata.obs[obs_key], dtype=np.float32)
+    #end if
+new_adata = ad.AnnData(
+    X=dummies.to_numpy(dtype=np.float32),
+    obs=adata.obs.copy(),
+    var=pd.DataFrame(index=dummies.columns.astype(str)),
+)
+    #if $manipulate.keep_obsm:
+for k, v in adata.obsm.items():
+    new_adata.obsm[k] = v
+    #end if
+    #if $manipulate.keep_obsp:
+for k, v in adata.obsp.items():
+    new_adata.obsp[k] = v
+    #end if
+    #if $manipulate.keep_uns:
+for k, v in adata.uns.items():
+    new_adata.uns[k] = v
+    #end if
+adata = new_adata
+print("One-hot encoded var_names:", list(adata.var_names))
+
 #end if
 
 #if $manipulate.function != 'split_on_obs'
@@ -251,6 +377,11 @@ print(adata)
                 <option value="copy_layers">Copy layers from a different anndata object</option>
                 <option value="copy_X">Copy data matrix (.X) from a different anndata object</option>
                 <option value="save_raw">Freeze the current state into the 'raw' attribute</option>
+                <option value="map_categories">Map (merge) categories in obs or var using a mapping (many-to-one)</option>
+                <option value="swap_layer_X">Promote or swap a layer with the main matrix (.X) in-place</option>
+                <option value="obs_to_obsm">Build an obsm array (e.g. spatial coordinates) from obs columns</option>
+                <option value="set_var_names">Set var_names (gene index) from a column in var</option>
+                <option value="obs_to_onehot_adata">One-hot encode an obs column into a new AnnData object</option>
             </param>
             <when value="concat">
                 <param name="other_adatas" type="data" format="h5ad" multiple="true" label="Annotated data matrix to add"/>
@@ -410,6 +541,100 @@ print(adata)
                 <param name="target_key" type="text" optional="true" label="Give a target layer name or leave empty to overwrite .X" help="Warning! give a new key name to avoid rewriting. Leave empty to copy to the .X of the current anndata">
                     <expand macro="sanitize_query"/>
                 </param>
+            </when>
+            <when value="map_categories">
+                <param name="var_obs" type="select" label="Annotation table">
+                    <option value="obs" selected="true">Observations (obs)</option>
+                    <option value="var">Variables (var)</option>
+                </param>
+                <param name="key" type="text" value="" optional="false" label="Source column name">
+                    <expand macro="sanitize_query"/>
+                </param>
+                <param name="target_key" type="text" value="" optional="true" label="Target column name" help="Leave empty to overwrite the source column.">
+                    <expand macro="sanitize_query"/>
+                </param>
+                <conditional name="mapping_source">
+                    <param name="source" type="select" label="Mapping input method">
+                        <option value="inline" selected="true">Specify mappings manually</option>
+                        <option value="table">Upload two-column TSV mapping file</option>
+                    </param>
+                    <when value="inline">
+                        <repeat name="mappings" title="Category mapping" min="1">
+                            <param name="from_values" type="text" value="" optional="false" label="Source value(s) (comma-separated)" help="One or more original category labels to merge (e.g. '1, 8, 9').">
+                                <expand macro="sanitize_query"/>
+                            </param>
+                            <param name="to_value" type="text" value="" optional="false" label="Target label" help="New label assigned to the specified source value(s) (e.g. 'Excitatory neurons').">
+                                <expand macro="sanitize_query"/>
+                            </param>
+                        </repeat>
+                    </when>
+                    <when value="table">
+                        <param name="mapping_file" type="data" format="tabular" label="Two-column TSV mapping file" help="Column 1: source category value; Column 2: target label."/>
+                        <param name="has_header" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Mapping file has a header row?"/>
+                    </when>
+                </conditional>
+                <param name="unmapped" type="select" label="Handling of unmapped values">
+                    <option value="keep" selected="true">Keep original value</option>
+                    <option value="na">Set to missing (NaN)</option>
+                </param>
+                <param name="as_category" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Store mapped column as categorical?"/>
+            </when>
+            <when value="swap_layer_X">
+                <conditional name="direction_cond">
+                    <param name="direction" type="select" label="Operation">
+                        <option value="layer_to_X" selected="true">Promote layer to .X (adata.X = adata.layers[layer])</option>
+                        <option value="X_to_layer">Save .X to a layer (adata.layers[layer] = adata.X)</option>
+                        <option value="swap">Swap .X and a layer (adata.X &lt;-&gt; adata.layers[layer])</option>
+                    </param>
+                    <when value="layer_to_X">
+                        <param name="layer_key" type="text" value="" optional="false" label="Layer name in adata.layers">
+                            <expand macro="sanitize_query"/>
+                        </param>
+                        <param name="backup_layer" type="text" value="" optional="true" label="Optional backup layer name for current .X" help="If provided, saves current adata.X into adata.layers[backup_layer] before overwriting .X.">
+                            <expand macro="sanitize_query"/>
+                        </param>
+                    </when>
+                    <when value="X_to_layer">
+                        <param name="layer_key" type="text" value="" optional="false" label="Target layer name in adata.layers">
+                            <expand macro="sanitize_query"/>
+                        </param>
+                    </when>
+                    <when value="swap">
+                        <param name="layer_key" type="text" value="" optional="false" label="Layer name in adata.layers to swap with .X">
+                            <expand macro="sanitize_query"/>
+                        </param>
+                    </when>
+                </conditional>
+            </when>
+            <when value="obs_to_obsm">
+                <param name="obs_columns" type="text" value="x_centroid, y_centroid" optional="false" label="Comma-separated numeric columns in adata.obs" help="Columns stacked into a 2D numeric array in adata.obsm (e.g. 'x_centroid, y_centroid').">
+                    <expand macro="sanitize_query"/>
+                </param>
+                <param name="obsm_key" type="text" value="spatial" optional="false" label="Target key in adata.obsm">
+                    <expand macro="sanitize_query"/>
+                </param>
+                <param name="remove_obs_columns" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Remove source columns from adata.obs after copying?"/>
+            </when>
+            <when value="set_var_names">
+                <param name="var_column" type="text" value="" optional="false" label="Column in adata.var to use as var_names">
+                    <expand macro="sanitize_query"/>
+                </param>
+                <param name="save_old_index" type="text" value="" optional="true" label="Save previous var_names into this adata.var column" help="Leave empty to discard previous var_names, or provide a column name (e.g. 'orig_var_names').">
+                    <expand macro="sanitize_query"/>
+                </param>
+                <param name="drop_column" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Drop source column from adata.var after setting index?"/>
+                <param name="make_unique" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Make var_names unique (var_names_make_unique)?"/>
+            </when>
+            <when value="obs_to_onehot_adata">
+                <param name="obs_key" type="text" value="" optional="false" label="Column in adata.obs to one-hot encode" help="Creates a new AnnData where .X is the 0/1 indicator matrix with one variable per unique category (e.g. for MISTy cell-type views).">
+                    <expand macro="sanitize_query"/>
+                </param>
+                <param name="prefix" type="text" value="" optional="true" label="Optional prefix for encoded variable names">
+                    <expand macro="sanitize_query"/>
+                </param>
+                <param name="keep_obsm" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Copy obsm (e.g. spatial coordinates) to output AnnData?"/>
+                <param name="keep_obsp" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Copy obsp (e.g. spatial graphs) to output AnnData?"/>
+                <param name="keep_uns" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Copy uns to output AnnData?"/>
             </when>
         </conditional>
     </inputs>
@@ -980,6 +1205,158 @@ print(adata)
                 </assert_contents>
             </output>
         </test>
+        <test expect_num_outputs="1">
+            <!-- test 23 map_categories (many-to-one) -->
+            <param name="input" value="krumsiek11.h5ad"/>
+            <conditional name="manipulate">
+                <param name="function" value="map_categories"/>
+                <param name="var_obs" value="obs"/>
+                <param name="key" value="cell_type"/>
+                <param name="target_key" value="lineage"/>
+                <conditional name="mapping_source">
+                    <param name="source" value="inline"/>
+                    <repeat name="mappings">
+                        <param name="from_values" value="Ery, Mk"/>
+                        <param name="to_value" value="Ery/Mk lineage"/>
+                    </repeat>
+                    <repeat name="mappings">
+                        <param name="from_values" value="Mo"/>
+                        <param name="to_value" value="Myeloid+"/>
+                    </repeat>
+                </conditional>
+                <param name="unmapped" value="keep"/>
+                <param name="as_category" value="true"/>
+            </conditional>
+            <assert_stderr>
+                <not_has_text text="deprecated"/>
+            </assert_stderr>
+            <assert_stdout>
+                <has_text text="Mapped categories: ['Ery/Mk lineage', 'Myeloid+', 'progenitor']"/>
+                <has_text_matching expression="500 × 11"/>
+            </assert_stdout>
+            <output name="anndata" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="obs/cell_type,obs/lineage"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <!-- test 24 swap_layer_X (layer_to_X with backup) -->
+            <param name="input" value="tl.umap.h5ad"/>
+            <conditional name="manipulate">
+                <param name="function" value="swap_layer_X"/>
+                <conditional name="direction_cond">
+                    <param name="direction" value="layer_to_X"/>
+                    <param name="layer_key" value="count"/>
+                    <param name="backup_layer" value="prev_X"/>
+                </conditional>
+            </conditional>
+            <assert_stderr>
+                <not_has_text text="deprecated"/>
+            </assert_stderr>
+            <assert_stdout>
+                <has_text text="Backed up adata.X to adata.layers['prev_X']"/>
+                <has_text text="Promoted adata.layers['count'] to adata.X"/>
+                <has_text_matching expression="100 × 800"/>
+            </assert_stdout>
+            <output name="anndata" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="layers/count,layers/prev_X"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <!-- test 25 swap_layer_X (swap) -->
+            <param name="input" value="tl.umap.h5ad"/>
+            <conditional name="manipulate">
+                <param name="function" value="swap_layer_X"/>
+                <conditional name="direction_cond">
+                    <param name="direction" value="swap"/>
+                    <param name="layer_key" value="count"/>
+                </conditional>
+            </conditional>
+            <assert_stderr>
+                <not_has_text text="deprecated"/>
+            </assert_stderr>
+            <assert_stdout>
+                <has_text text="Swapped adata.X and adata.layers['count']"/>
+                <has_text_matching expression="100 × 800"/>
+            </assert_stdout>
+            <output name="anndata" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="layers/count,obsm/X_umap"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <!-- test 26 obs_to_obsm -->
+            <param name="input" value="obs_coords.h5ad"/>
+            <conditional name="manipulate">
+                <param name="function" value="obs_to_obsm"/>
+                <param name="obs_columns" value="x_centroid, y_centroid"/>
+                <param name="obsm_key" value="spatial"/>
+                <param name="remove_obs_columns" value="false"/>
+            </conditional>
+            <assert_stderr>
+                <not_has_text text="deprecated"/>
+            </assert_stderr>
+            <assert_stdout>
+                <has_text text="Created obsm['spatial'] with shape (10, 2) from obs columns ['x_centroid', 'y_centroid']"/>
+                <has_text_matching expression="10 × 4"/>
+            </assert_stdout>
+            <output name="anndata" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="obsm/spatial,obs/x_centroid,obs/y_centroid"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <!-- test 27 set_var_names -->
+            <param name="input" value="flag_new_key.h5ad"/>
+            <conditional name="manipulate">
+                <param name="function" value="set_var_names"/>
+                <param name="var_column" value="gene_ids"/>
+                <param name="save_old_index" value="gene_symbols"/>
+                <param name="drop_column" value="true"/>
+                <param name="make_unique" value="true"/>
+            </conditional>
+            <assert_stderr>
+                <not_has_text text="deprecated"/>
+            </assert_stderr>
+            <assert_stdout>
+                <has_text text="ENSG00000237613"/>
+                <has_text_matching expression="199 × 199"/>
+            </assert_stdout>
+            <output name="anndata" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="var/gene_symbols,var/feature_types,var/test"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <!-- test 28 obs_to_onehot_adata -->
+            <param name="input" value="tl.umap.h5ad"/>
+            <conditional name="manipulate">
+                <param name="function" value="obs_to_onehot_adata"/>
+                <param name="obs_key" value="paul15_clusters"/>
+                <param name="keep_obsm" value="true"/>
+                <param name="keep_obsp" value="true"/>
+                <param name="keep_uns" value="false"/>
+            </conditional>
+            <assert_stderr>
+                <not_has_text text="deprecated"/>
+            </assert_stderr>
+            <assert_stdout>
+                <has_text text="One-hot encoded var_names:"/>
+                <has_text text="1Ery"/>
+                <has_text_matching expression="100 × 16"/>
+            </assert_stdout>
+            <output name="anndata" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="obs/paul15_clusters,obsm/X_umap,obsm/X_pca,obsp/connectivities"/>
+                </assert_contents>
+            </output>
+        </test>
     </tests>
     <help><![CDATA[
 **What it does**
@@ -1005,6 +1382,26 @@ The possible manipulations are:
 - Rename categories of annotation `key` in `obs`, `var` and `uns` (`rename_categories method <https://anndata.scverse.org/en/stable/generated/anndata.AnnData.rename_categories.html>`__)
 
     Besides calling `self.obs[key].cat.categories = categories` - similar for `var` - this also renames categories in unstructured annotation that uses the categorical annotation `key`
+
+- Map (merge) categories in `obs` or `var` (`map_categories`)
+
+    Supports many-to-one label merging (e.g. combining multiple Leiden clusters into a shared cell type) via manual mappings or a two-column TSV file.
+
+- Promote or swap a layer with `.X` in-place (`swap_layer_X`)
+
+    Save `.X` into a layer, promote a layer into `.X` (with optional backup of `.X`), or swap `.X` and a layer.
+
+- Build an `obsm` array from numeric `obs` columns (`obs_to_obsm`)
+
+    Stacks selected numeric columns from `adata.obs` into a 2D array in `adata.obsm` (e.g., `obsm['spatial']` from `x_centroid, y_centroid`).
+
+- Set `var_names` from a column in `var` (`set_var_names`)
+
+    Replaces `adata.var_names` using a `var` column, optionally preserving the old index as a column and calling `var_names_make_unique()`.
+
+- One-hot encode an `obs` column into a new AnnData object (`obs_to_onehot_adata`)
+
+    Creates a 0/1 indicator AnnData with one variable per category (preserving `obs` and optionally `obsm`/`obsp`/`uns`), useful for spatial cell-type composition views (e.g., LIANA+ MISTy).
 
 - Remove keys from obs or var annotations
 
