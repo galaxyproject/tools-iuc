@@ -14,16 +14,7 @@
     <expand macro="requirements"/>
     <version_command>gff3-validate --version</version_command>
     <command detect_errors="aggressive"><![CDATA[
-#import re
-## Name the input after the dataset so that reports show a meaningful file name.
-#set $name = re.sub(r'[^\w\-.]', '_', str($input.element_identifier))
-#if $name.strip('.') == '' or $name == '-':
-    #set $name = 'input.gff3'
-#end if
-## Keep the meaningful basename away from job files and option parsing.
-## A staging failure is a job failure, not validator exit 1 (invalid input).
-input_dir=\$(mktemp -d './gff3-input.XXXXXXXX') || exit \$?;
-ln -s -- '$input' "\$input_dir/$name" || exit \$?;
+ln -s -- '$input' input.gff3 || exit \$?;
 
 #set $options = ''
 #if $biology.run == 'yes':
@@ -37,18 +28,15 @@ ln -s -- '$input' "\$input_dir/$name" || exit \$?;
 #end if
 #set $options += ' --max-findings ' + str($max_findings)
 
-## gff3-validate exits 0 when the file has no errors, 1 when it has errors
-## and 2 when the run is incomplete (unreadable input or genome). Exit status 1 is
-## a successful validation, so it is mapped to 0; any other status stops the
-## job with that status.
+## Exit 1 means a completed validation with findings; propagate other failures.
 accept_invalid() { status=\$?; [ "\$status" -eq 1 ] || exit "\$status"; } &&
-gff3-validate $options --format text -- "\$input_dir/$name" || accept_invalid &&
-gff3-validate $options --format html -- "\$input_dir/$name" > '$report_html' || accept_invalid
+gff3-validate $options --format text -- input.gff3 || accept_invalid &&
+gff3-validate $options --format html -- input.gff3 > '$report_html' || accept_invalid
 #if 'json' in $extra_reports:
-    && gff3-validate $options --format json -- "\$input_dir/$name" > '$report_json' || accept_invalid
+    && gff3-validate $options --format json -- input.gff3 > '$report_json' || accept_invalid
 #end if
 #if 'sarif' in $extra_reports:
-    && gff3-validate $options --format sarif -- "\$input_dir/$name" > '$report_sarif' || accept_invalid
+    && gff3-validate $options --format sarif -- input.gff3 > '$report_sarif' || accept_invalid
 #end if
     ]]></command>
     <inputs>
@@ -122,7 +110,7 @@ gff3-validate $options --format html -- "\$input_dir/$name" > '$report_html' || 
             <output name="report_html" ftype="html">
                 <assert_contents>
                     <has_text text="GFF3 validation report"/>
-                    <has_text text="canonical-gene.gff3"/>
+                    <has_text text="input.gff3"/>
                 </assert_contents>
             </output>
             <output name="report_json" ftype="json">
@@ -256,153 +244,41 @@ gff3-validate $options --format html -- "\$input_dir/$name" > '$report_html' || 
                 <has_text text="duplicate sequence name"/>
             </assert_stderr>
         </test>
-        <!-- A dataset named '-' must be read as a file, not stdin. -->
-        <test expect_num_outputs="2">
-            <param name="input" value="-" ftype="gff3"/>
-            <param name="extra_reports" value="json"/>
-            <output name="report_html" ftype="html">
-                <assert_contents>
-                    <has_text text="input.gff3"/>
-                    <has_text text="GFF-STR-001"/>
-                </assert_contents>
-            </output>
-            <output name="report_json" ftype="json">
-                <assert_contents>
-                    <has_text text="&quot;valid&quot;: false"/>
-                    <has_text text="&quot;GFF-STR-001&quot;"/>
-                </assert_contents>
-            </output>
-        </test>
-        <!-- Dataset names must not be interpreted as options or collide with job files. -->
-        <test expect_num_outputs="2">
-            <param name="input" value="-bad.gff3" ftype="gff3"/>
-            <param name="extra_reports" value="json"/>
-            <output name="report_html" ftype="html">
-                <assert_contents>
-                    <has_text text="-bad.gff3"/>
-                    <has_text text="GFF-STR-001"/>
-                </assert_contents>
-            </output>
-            <output name="report_json" ftype="json">
-                <assert_contents>
-                    <has_text text="&quot;valid&quot;: false"/>
-                    <has_text text="&quot;GFF-STR-001&quot;"/>
-                </assert_contents>
-            </output>
-        </test>
-        <test expect_num_outputs="2">
-            <param name="input" value="--help" ftype="gff3"/>
-            <param name="extra_reports" value="json"/>
-            <output name="report_html" ftype="html">
-                <assert_contents>
-                    <has_text text="--help"/>
-                    <has_text text="GFF-STR-001"/>
-                </assert_contents>
-            </output>
-            <output name="report_json" ftype="json">
-                <assert_contents>
-                    <has_text text="&quot;valid&quot;: false"/>
-                    <has_text text="&quot;GFF-STR-001&quot;"/>
-                </assert_contents>
-            </output>
-        </test>
-        <test expect_num_outputs="2">
-            <param name="input" value="tool_script.sh" ftype="gff3"/>
-            <param name="extra_reports" value="json"/>
-            <output name="report_html" ftype="html">
-                <assert_contents>
-                    <has_text text="tool_script.sh"/>
-                    <has_text text="GFF-STR-001"/>
-                </assert_contents>
-            </output>
-            <output name="report_json" ftype="json">
-                <assert_contents>
-                    <has_text text="&quot;valid&quot;: false"/>
-                    <has_text text="&quot;GFF-STR-001&quot;"/>
-                </assert_contents>
-            </output>
-        </test>
     </tests>
     <help><![CDATA[
-.. class:: infomark
-
 **What it does**
 
-`gff3-validator`_ checks a GFF3 annotation file against the `GFF3 specification 1.26`_
-and explains every problem in plain language, with the rule id, the line and a
-suggested fix. It never changes the file.
-
-Checks:
-
-- **Syntax** (``GFF-SYN-*``): the ``##gff-version 3`` line, nine tab-separated
-  columns, percent-encoding, seqid characters, coordinates, score, strand and phase.
-- **Attributes** (``GFF-ATT-*``): tag=value pairs, reserved tags such as ``ID``,
-  ``Parent``, ``Target``, ``Gap`` and ``Dbxref``.
-- **Directives** (``GFF-DIR-*``): ``##sequence-region``, ``###``, ``##FASTA`` and others.
-- **Structure** (``GFF-STR-*``): unique IDs, resolvable ``Parent`` and
-  ``Derives_from`` references, cycles, features within their sequence region.
-- **Biology** (``BIO-*``, only with a genome): seqids and bounds against the
-  genome, CDS phases, CDS within exons, start, stop and internal stop codons
-  under the chosen translation table, strand consistency.
-- **FAIR-bioHeaders header** (``HDR-*``): whether a FAIR-bioHeaders (FHGFF3)
-  provenance header is present; it can be required or skipped.
-
-This wrapper targets the published **gff3-validator 0.1.0** package. Repository
-profiles are unavailable in that release and are not offered here. The reports
-name checks that are planned or skipped; an otherwise valid result does not
-mean that every catalogue or Sequence Ontology rule ran. Later source changes,
-including the lone-CR reader correction, are not part of this package.
-
-Each finding has a level:
-
-- **error**: the file is invalid;
-- **warning**: probably a mistake; the file stays valid;
-- **notes**: a note; the file stays valid.
-
-Every rule is described, with a bad example and a fix, in the `rule catalogue`_.
-The same validator also runs `in the browser`_, where files never leave the computer.
-
------
+gff3-validator checks GFF3 syntax, attributes, directives and feature structure
+against the `GFF3 specification`_. Findings include a rule identifier, line number
+and suggested fix. It does not modify the input.
 
 **Input**
 
 - A GFF3 file, plain or gzip/BGZF-compressed.
-- Optionally, the genome FASTA the annotation was made on (plain or
-  gzip/BGZF), for the biology checks, and the NCBI translation table (default
-  1, the standard code; use 11 for bacteria, archaea and plastids).
+- Optionally, a genome FASTA for sequence bounds, CDS phase, start/stop codon
+  and strand checks. The translation table defaults to the standard code (1).
+- FAIR-bioHeaders header presence can be checked automatically, required or skipped.
 
 **Output**
 
-- An HTML report (always).
-- Optionally the same report as JSON and as SARIF 2.1.0 (both with the
-  ``json`` datatype).
-- A text summary in the job's standard output.
+An HTML report and a text summary in the job's standard output. JSON and SARIF
+2.1.0 reports are optional; both use Galaxy's JSON datatype.
 
-**Job status**
-
-A file with errors is a successful validation: the job finishes and the
-reports say the file is **INVALID**. The job fails only when validation could
-not be completed, for example when the input or the genome cannot be read or
-the genome cannot be indexed (duplicate sequence names, lines of different
-lengths inside a record); the reason is in the job's standard error.
+A completed validation is a successful job even when the report marks the file
+**INVALID**. The job fails if validation cannot finish, for example because a
+file cannot be read or the genome cannot be indexed.
 
 **Limitations**
 
-This is an early release (0.1.0) and the rule catalogue is a draft under
-review with the Sequence Ontology group:
+This wrapper uses gff3-validator 0.1.0. Not every catalogue or Sequence Ontology
+check is implemented; reports identify planned and skipped checks. Header checks
+cover presence only, not metadata validity. Repository profiles are unavailable
+in this release. Errors make a file invalid; warnings and notes do not.
 
-- Sequence Ontology checks use the SO release bundled with the validator
-  (named in every report) and follow answers proposed to, but not yet given
-  by, the SO group, so most are warnings; Derives_from types are not checked.
-- A few core rules are planned and not yet checked; the report lists them.
-- FAIR-bioHeaders header contents are not validated yet; only the presence
-  of a header is checked.
-- Rule ids, levels and report formats may change before 1.0.
+See the `upstream documentation`_ for the rule catalogue and implementation details.
 
-.. _gff3-validator: https://github.com/FAIR-bioHeaders/gff3-validator
-.. _GFF3 specification 1.26: https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md
-.. _rule catalogue: https://github.com/FAIR-bioHeaders/gff3-validator/blob/main/docs/rules.md
-.. _in the browser: https://fhref.org/gff3-validator/
+.. _GFF3 specification: https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md
+.. _upstream documentation: https://github.com/FAIR-bioHeaders/gff3-validator
     ]]></help>
     <expand macro="citations"/>
 </tool>
