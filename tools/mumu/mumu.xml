@@ -4,9 +4,14 @@
         <import>macros.xml</import>
     </macros>
     <expand macro="requirements"/>
+    <required_files>
+        <include path="check_otu_table.awk"/>
+        <include path="check_match_list.awk"/>
+    </required_files>
     <version_command>mumu --version | head -n 1</version_command>
     <!-- mumu 1.1.4 runs on one thread: a threads value other than 1 prints the warning "mumu is not yet multithreaded" and gives the same results. GALAXY_SLOTS is passed so that later multithreaded versions use the slots. -->
-    <!-- The awk scripts check the inputs and write clean copies. mumu does not warn when it reads a value wrongly (1e+05 is read as 1, 0.9 as 0, text as 0), so the scripts convert integers in scientific notation and stop with a clear message for other problems. -->
+    <!-- The awk scripts check the inputs and write clean copies. mumu does not warn when it reads a value wrongly (1e+05 is read as 1, 0.9 as 0, text as 0), so the scripts convert integers in scientific notation and stop with a clear message for other problems. Reported upstream as frederic-mahe/mumu#13. -->
+    <!-- detect_errors="exit_code": the checks exit 1 after their "Error in ..." message and mumu exits non-zero on its own errors, while both write notes and warnings to standard error (for example mumu's "not yet multithreaded"), which aggressive could misread as errors. -->
     <command detect_errors="exit_code"><![CDATA[
 gawk -f '$__tool_directory__/check_otu_table.awk' '$otu_table' > otu_table.tsv &&
 gawk -f '$__tool_directory__/check_match_list.awk' '$match_list' > match_list.tsv &&
@@ -112,11 +117,11 @@ mumu
                 </assert_contents>
             </output>
         </test>
-        <!-- integers in scientific notation or with a zero decimal part, and a match list with a header line: converted and skipped, same result as test 1 -->
+        <!-- the table of test 1 with every count multiplied by 1000 and written as R writes it (1e+05), plus 1.5e+05, 50000.0 and +50000; and a match list with a header line: converted and skipped, the same merges as test 1 -->
         <test expect_num_outputs="2">
             <param name="otu_table" value="otu_table_scientific.tsv"/>
             <param name="match_list" value="match_list_header.tsv"/>
-            <output name="new_otu_table" file="mumu_default_table.tsv" ftype="tabular"/>
+            <output name="new_otu_table" file="mumu_scientific_table.tsv" ftype="tabular"/>
             <output name="log" ftype="tabular">
                 <assert_contents>
                     <has_text text="accepted" n="3"/>
@@ -124,7 +129,7 @@ mumu
                 </assert_contents>
             </output>
             <assert_stderr>
-                <has_text text="were changed to integers"/>
+                <has_text text="23 values written in scientific notation"/>
                 <has_text text="the first line was taken as a header and skipped"/>
             </assert_stderr>
         </test>
@@ -151,6 +156,40 @@ mumu
             <param name="match_list" value="match_list.tsv"/>
             <assert_stderr>
                 <has_text text="as R's write.table writes it"/>
+            </assert_stderr>
+        </test>
+        <!-- lines that end with a tab: stops with an error, not the hint for R headers -->
+        <test expect_failure="true">
+            <param name="otu_table" value="otu_table_trailing_tab.tsv"/>
+            <param name="match_list" value="match_list.tsv"/>
+            <assert_stderr>
+                <has_text text="this line ends with a tab"/>
+                <not_has_text text="as R's write.table writes it"/>
+            </assert_stderr>
+        </test>
+        <!-- a missing value (NA): stops with an error -->
+        <test expect_failure="true">
+            <param name="otu_table" value="otu_table_na.tsv"/>
+            <param name="match_list" value="match_list.tsv"/>
+            <assert_stderr>
+                <has_text text="column 6 (S05) holds NA, a missing value"/>
+            </assert_stderr>
+        </test>
+        <!-- names in quotes, as R's write.table writes them by default: stops with an error -->
+        <test expect_failure="true">
+            <param name="otu_table" value="otu_table_quoted.tsv"/>
+            <param name="match_list" value="match_list.tsv"/>
+            <assert_stderr>
+                <has_text text="quote = FALSE"/>
+            </assert_stderr>
+        </test>
+        <!-- a comma as the decimal mark on the first line: an error, not a skipped header -->
+        <test expect_failure="true">
+            <param name="otu_table" value="otu_table.tsv"/>
+            <param name="match_list" value="match_list_comma.tsv"/>
+            <assert_stderr>
+                <has_text text="with a comma as the decimal mark"/>
+                <not_has_text text="taken as a header"/>
             </assert_stderr>
         </test>
         <!-- similarities as fractions: stops with an error -->
@@ -211,13 +250,19 @@ Set **Use LULU merging strategy (legacy)** to Yes to use the LULU strategy. With
 
 **Input checks**
 
-mumu does not warn when it reads a value wrongly: it reads 1e+05 as 1, 0.9 as 0 and text as 0. So this tool checks both inputs before mumu runs:
+mumu does not warn when it reads a value wrongly: it reads 1e+05 as 1, 0.9 as 0 and text as 0. This was reported upstream (frederic-mahe/mumu#13), so until mumu checks its inputs, this tool checks them before mumu runs. The usual causes, and what the tool does:
 
-- The form only accepts a match list with three columns and an OTU table with at least two.
-- Integers written in scientific notation (1e+05) or with a zero decimal part (12.0) are changed to plain integers.
-- Windows line endings and empty lines are removed.
-- The tool stops with a message that names the line and column if the table has decimals, negative numbers, empty cells, text, or lines with a different number of columns from the first line.
-- The tool stops with a message if a match list line does not have three columns, a similarity is not a number from 0 to 100, or all similarities are 1 or less (fractions instead of percentages, which would merge nothing).
+- A table of proportions or relative abundances (0.25, 1e-04): stops, naming the line and column. mumu needs read counts.
+- A sequence or taxonomy column left in the table: stops. Remove it with the Cut tool.
+- A match list with more than three columns (BLASTN standard output has 12) or with similarities as fractions (0.97, as MMseqs2 writes them): the form only accepts three columns, and the tool stops if all similarities are 1 or less.
+- Missing values (NA): stops, because mumu would read them as 0. Give 0 where an OTU had no reads.
+- Windows line endings and spaces around values: removed. mumu would read these cells as 0.
+- Round counts of 100000 or more, which R writes as 1e+05, and counts written as 12.0 or +12: changed to plain integers. To avoid this, in R run options(scipen = 999) before writing the table, or use format(x, scientific = FALSE) or readr::write_tsv.
+- Names in quotes, as R's write.table writes them by default: stops, because quoted OTU names would not match the match list. Export again with quote = FALSE.
+- Lines that end with a tab: stops, because the tab adds an empty column, which mumu would read as a sample of zeros.
+- Other problems also stop the tool with a message that names the line and column: negative numbers, empty cells, commas in numbers, lines with a different number of columns from the first line (with a hint when the first line has no name for the OTU column, as R's write.table writes it), and similarities that are not numbers from 0 to 100.
+- A first match list line whose third column has no digits (or is id, identity, similarity or pident) is taken as a header and skipped.
+- The tool does not check the OTU names themselves beyond empty or quoted names: mumu stops on duplicated names.
 
 Changes and skipped header lines are reported in the job information (standard error).
 

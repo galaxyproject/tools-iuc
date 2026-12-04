@@ -2,7 +2,8 @@
 #
 # This script:
 #   - removes Windows line endings and skips empty lines;
-#   - skips a header line (a first line whose third column is not a number);
+#   - skips a header line: a first line whose third column has no digits, or
+#     is a usual column name (id, identity, similarity, pident);
 #   - stops with an error for lines that do not have three columns, for
 #     similarities that are not numbers from 0 to 100, and for match lists
 #     where all similarities are 1 or less (fractions instead of percentages,
@@ -32,9 +33,12 @@ function fail(message) {
     value = $3
     gsub(/^ +| +$/, "", value)
     if (value !~ number_pattern) {
-        if (lines == 0 && !skipped_header) {
+        if (lines == 0 && !skipped_header && (value !~ /[0-9]/ || tolower(value) ~ /^(id|identity|similarity|pident|percent_identity)$/)) {
             skipped_header = 1
             next
+        }
+        if (value ~ /^[0-9]+,[0-9]+$/) {
+            fail(sprintf("the similarity in column 3 is '%s', with a comma as the decimal mark. Use a point, for example 97.5.", value))
         }
         fail(sprintf("the similarity in column 3 is '%s', which is not a number.", substr(value, 1, 40)))
     }
