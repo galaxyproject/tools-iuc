@@ -16,6 +16,7 @@ jobs:
     if: |
       (github.event_name == 'issue_comment' &&
        github.event.issue.pull_request != null &&
+       github.event.issue.state == 'open' &&
        contains(github.event.comment.body, 'please review')) ||
       (github.event_name == 'workflow_run' &&
        github.event.workflow_run.event == 'pull_request_review')
@@ -63,46 +64,7 @@ jobs:
               return;
             }
 
-            // 2. Check for unresolved review threads
-            const query = `
-              query($owner: String!, $repo: String!, $pull_number: Int!, $cursor: String) {
-                repository(owner: $owner, name: $repo) {
-                  pullRequest(number: $pull_number) {
-                    reviewThreads(first: 100, after: $cursor) {
-                      nodes { isResolved }
-                      pageInfo { hasNextPage endCursor }
-                    }
-                  }
-                }
-              }
-            `;
-
-            let cursor = null;
-            let hasUnresolved = false;
-            let hasNextPage = false;
-            do {
-              const result = await github.graphql(query, { owner, repo, pull_number, cursor });
-              const { nodes, pageInfo } = result.repository.pullRequest.reviewThreads;
-              if (nodes.some(t => !t.isResolved)) {
-                hasUnresolved = true;
-                break;
-              }
-              cursor = pageInfo.endCursor;
-              hasNextPage = pageInfo.hasNextPage;
-            } while (hasNextPage);
-
-            if (hasUnresolved) {
-              await github.rest.issues.createComment({
-                owner,
-                repo,
-                issue_number: pull_number,
-                body: `💬 There are unresolved review comments on this PR. Please resolve them before requesting a review.`
-              });
-              console.log("Unresolved review comments exist. Skipping.");
-              return;
-            }
-
-            // 3. Check CI - exclude this workflow's own run
+            // 2. Check CI - exclude this workflow's own run
             const { data: checkRunsData } = await github.rest.checks.listForRef({
               owner,
               repo,
@@ -160,7 +122,7 @@ jobs:
               return;
             }
 
-            // 4. All good - add the label
+            // 3. All good - add the label
             const alreadyLabeled = pr.labels.some(l => l.name === 'ready-for-review');
             console.log("All checks passed. Adding 'ready-for-review' label.");
             await github.rest.issues.addLabels({
@@ -172,24 +134,54 @@ jobs:
             core.setOutput('status', 'Needs Review');
             core.setOutput('pr-node-id', pr.node_id);
 
-            // 5. Ping everyone who reviewed before (not the author, commenter or bots),
-            // once per review round: repeating "please review" must not re-ping.
+            // 4. Ping the earlier reviewers (not the author, commenter or bots) whose latest verdict
+            // isn't an approval, once per review round: repeating the request must not re-ping.
             if (alreadyLabeled) return;
             try {
               const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number });
               const skip = [pr.user.login, context.payload.comment.user.login];
-              const reviewers = [...new Set(reviews
-                .filter(r => r.user && r.user.type !== 'Bot' && !skip.includes(r.user.login))
-                .map(r => r.user.login))];
-              if (reviewers.length > 0) {
-                // Must not contain the trigger phrase, or this comment re-runs the workflow.
-                await github.rest.issues.createComment({
-                  owner,
-                  repo,
-                  issue_number: pull_number,
-                  body: `🔔 ${reviewers.map(u => '@' + u).join(' ')}: the contributor has addressed the earlier feedback and asked for another look.`
-                });
+              const verdict = {};
+              for (const r of reviews) {
+                if (!r.user || r.user.type === 'Bot' || skip.includes(r.user.login) || r.state === 'PENDING') continue;
+                // A later plain comment doesn't undo an approval or a change request.
+                if (!(r.user.login in verdict) || r.state !== 'COMMENTED') verdict[r.user.login] = r.state;
               }
+              const reviewers = Object.keys(verdict).filter(u => verdict[u] !== 'APPROVED');
+              if (reviewers.length === 0) return;
+
+              // Open threads don't block the request (merging doesn't need them resolved), but the reviewers are told.
+              const query = `
+                query($owner: String!, $repo: String!, $pull_number: Int!, $cursor: String) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $pull_number) {
+                      reviewThreads(first: 100, after: $cursor) {
+                        nodes { isResolved }
+                        pageInfo { hasNextPage endCursor }
+                      }
+                    }
+                  }
+                }
+              `;
+              let cursor = null;
+              let hasNextPage = false;
+              let openThreads = 0;
+              do {
+                const result = await github.graphql(query, { owner, repo, pull_number, cursor });
+                const { nodes, pageInfo } = result.repository.pullRequest.reviewThreads;
+                openThreads += nodes.filter(t => !t.isResolved).length;
+                cursor = pageInfo.endCursor;
+                hasNextPage = pageInfo.hasNextPage;
+              } while (hasNextPage);
+              const open = openThreads === 0 ? '' :
+                ` ${openThreads} review conversation${openThreads === 1 ? ' is' : 's are'} still open.`;
+
+              // Must not contain the trigger phrase, or this comment re-runs the workflow.
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: pull_number,
+                body: `🔔 ${reviewers.map(u => '@' + u).join(' ')}: the contributor has addressed the earlier feedback and asked for another look.${open}`
+              });
             } catch (e) {
               // The label is already on; a failed ping must not skip the board update.
               core.warning(`Could not ping previous reviewers: ${e.message}`);
