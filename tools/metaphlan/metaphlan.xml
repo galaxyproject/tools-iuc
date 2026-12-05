@@ -13,6 +13,7 @@
                     <option value="f">Families only</option>
                     <option value="g">Genera only</option>
                     <option value="s">Species only</option>
+                    <option value="t">Strain-level genome bins only (SGBs and EGBs)</option>
                 </param>
                 <when value="a">
                     <param name="split_levels" type="boolean" truevalue="true" falsevalue="false" checked="false" label="Generate a report for each taxonomic level?" help="It will be in addition to the default output"/>
@@ -24,12 +25,17 @@
                 <when value="f"/>
                 <when value="g"/>
                 <when value="s"/>
+                <when value="t"/>
             </conditional>
         </xml>
         <token name="@FILE_FORMATS@">fastq,fastq.gz,fastq.bz2,fasta,fasta.gz</token>
     </macros>
     <expand macro="edam_ontology"/>
     <expand macro="requirements"/>
+    <required_files>
+        <include path="customizemetadata.py"/>
+        <include path="formatoutput.py"/>
+    </required_files>
     <version_command>metaphlan -v</version_command>
     <command detect_errors="aggressive"><![CDATA[
 #if $inputs.in.selector == "raw"
@@ -122,12 +128,18 @@
 
 #if $inputs.db.db_selector == "history"
 mkdir 'ref_db' &&
-bowtie2-build --large-index '$inputs.db.bowtie2db' 'ref_db/custom_db' &&
+cp '$inputs.db.bowtie2db' 'ref_db/custom_db.fna' &&
+bowtie2-build --large-index 'ref_db/custom_db.fna' 'ref_db/custom_db' &&
 python
     '$__tool_directory__/customizemetadata.py'
     transform_json_to_pkl
     --json '$inputs.db.mpa_pkl'
     --pkl 'ref_db/custom_db.pkl' &&
+#if $inputs.in.selector != "mapout"
+    #if $inputs.in.read_type.selector == "long"
+metaphlan --install --long_reads --db_dir 'ref_db' --index 'custom_db' &&
+    #end if
+#end if
 #end if
 
 metaphlan
@@ -135,16 +147,27 @@ metaphlan
     $file_path
     --input_type '$ext'
     --read_min_len $inputs.in.read_min_len
-    --bt2_ps '$inputs.in.mapping.bt2_ps'
-    --min_mapq_val $inputs.in.mapping.min_mapq_val
-    #if $ext == "sam"
-        --nreads \$(cat '$file_path' | grep -c -v '^@')
+    #if $inputs.in.read_type.selector == "long"
+        --long_reads
+        --max_gcsd $inputs.in.read_type.mapping.max_gcsd
+    #else if $inputs.in.read_type.selector == "split"
+        --split_reads
+        --split_readlen $inputs.in.read_type.split_readlen
     #end if
+    #if $inputs.in.read_type.selector != "long"
+        --bt2_ps '$inputs.in.read_type.mapping.bt2_ps'
+    #end if
+    --min_mapq_val $inputs.in.read_type.mapping.min_mapq_val
 #else
     '$inputs.in.in'
     --input_type '$inputs.in.selector'
     #if $inputs.in.selector == "sam"
-        --nreads \$(cat '$inputs.in.in' | grep -c -v '^@')
+        #if $inputs.in.read_type.selector == "long"
+            --long_reads
+            --nbases $inputs.in.read_type.nbases
+        #else
+            --nreads \$(cat '$inputs.in.in' | grep -c -v '^@')
+        #end if
     #end if
 #end if
 #if $inputs.db.db_selector == "cached"
@@ -153,7 +176,9 @@ metaphlan
     #if $inputs.db.viral_analysis.profile_vsc
         $inputs.db.viral_analysis.profile_vsc
         --vsc_out '$vcs_breath_coverage'
-        --vsc_breadth $inputs.db.viral_analysis.vsc_breadth
+        #if str($inputs.db.viral_analysis.vsc_breadth) != ''
+            --vsc_breadth $inputs.db.viral_analysis.vsc_breadth
+        #end if
     #end if
 #else
     --db_dir 'ref_db/'
@@ -175,6 +200,9 @@ metaphlan
 
     --stat $analysis.stat
     --stat_q $analysis.stat_q
+#if str($analysis.stat_q_egb) != ''
+    --stat_q_egb $analysis.stat_q_egb
+#end if
     --perc_nonzero $analysis.perc_nonzero
 #if $analysis.ignore_markers
     --ignore_markers '$analysis.ignore_markers'
@@ -269,18 +297,55 @@ python '$__tool_directory__/formatoutput.py'
                         </when>
                     </conditional>
                     <param argument="--read_min_len" type="integer" value="70" label="Minimum length of the reads to be considered when parsing the input file"/>
-                    <section name="mapping" title="Mapping" expanded="true">
-                        <param argument="--bt2_ps" type="select" label="Presets options for BowTie2" help="Applied only with FASTA files">
-                            <option value="sensitive">Sensitive</option>
-                            <option value="very-sensitive" selected="true">Very sensitive</option>
-                            <option value="sensitive-local">Sensitive local</option>
-                            <option value="very-sensitive-local">Very sensitive local</option>
+                    <conditional name="read_type">
+                        <param name="selector" type="select" label="Type of the sequencing reads">
+                            <option value="short" selected="true">Short reads, mapped with Bowtie2</option>
+                            <option value="long">Long reads, mapped with Minimap2</option>
+                            <option value="split">Long reads split into short reads, mapped with Bowtie2</option>
                         </param>
-                        <param argument="--min_mapq_val" type="integer" value="5" label="Minimum mapping quality value (MAPQ)"/>
-                    </section>
+                        <when value="short">
+                            <section name="mapping" title="Mapping" expanded="true">
+                                <param argument="--bt2_ps" type="select" label="Presets options for BowTie2" help="Applied only with FASTA files">
+                                    <option value="sensitive">Sensitive</option>
+                                    <option value="very-sensitive" selected="true">Very sensitive</option>
+                                    <option value="sensitive-local">Sensitive local</option>
+                                    <option value="very-sensitive-local">Very sensitive local</option>
+                                </param>
+                                <param argument="--min_mapq_val" type="integer" value="5" label="Minimum mapping quality value (MAPQ)"/>
+                            </section>
+                        </when>
+                        <when value="long">
+                            <section name="mapping" title="Mapping" expanded="true">
+                                <param argument="--max_gcsd" type="float" min="0" max="1" value="0.1" label="Maximum gap-compressed sequence divergence" help="Minimap2 hits with a larger gap-compressed sequence divergence are discarded"/>
+                                <param argument="--min_mapq_val" type="integer" value="50" label="Minimum mapping quality value (MAPQ)" help="The MetaPhlAn default is 50 for long reads"/>
+                            </section>
+                        </when>
+                        <when value="split">
+                            <param argument="--split_readlen" type="integer" min="1" value="150" label="Length of the splits" help="Long reads are split into fragments of this length and profiled as short reads"/>
+                            <section name="mapping" title="Mapping" expanded="true">
+                                <param argument="--bt2_ps" type="select" label="Presets options for BowTie2" help="Applied only with FASTA files">
+                                    <option value="sensitive">Sensitive</option>
+                                    <option value="very-sensitive" selected="true">Very sensitive</option>
+                                    <option value="sensitive-local">Sensitive local</option>
+                                    <option value="very-sensitive-local">Very sensitive local</option>
+                                </param>
+                                <param argument="--min_mapq_val" type="integer" value="5" label="Minimum mapping quality value (MAPQ)"/>
+                            </section>
+                        </when>
+                    </conditional>
                 </when>
                 <when value="sam">
-                    <param name="in" type="data" format="sam" label="Externally BowTie2-mapped SAM file" help="BowTie2 needs to be used first to map microbiota reads"/>
+                    <param name="in" type="data" format="sam" label="Externally mapped SAM file" help="MetaPhlAn expects the reads to have been mapped against its own marker database: use Bowtie2 for short reads, Minimap2 for long reads"/>
+                    <conditional name="read_type">
+                        <param name="selector" type="select" label="Type of the sequencing reads">
+                            <option value="short" selected="true">Short reads, mapped with Bowtie2</option>
+                            <option value="long">Long reads, mapped with Minimap2</option>
+                        </param>
+                        <when value="short"/>
+                        <when value="long">
+                            <param argument="--nbases" type="integer" min="1" label="Total number of bases in the metagenome" help="Required when profiling long reads from a SAM file, as the read count alone is not informative"/>
+                        </when>
+                    </conditional>
                 </when>
                 <when value="mapout">
                     <param name="in" type="data" format="tabular" label="Intermediary mapping file of the microbiota generated by a previous MetaPhlAn run" help="File needs to be generated with MetaPhlAn versions &gt;3.0"/>
@@ -304,7 +369,7 @@ python '$__tool_directory__/formatoutput.py'
                             <option value="" selected="true">No</option>
                         </param>
                         <when value="--profile_vsc">
-                            <param argument="--vsc_breadth" type="float" min="0" max="1" value="0.75" label="Minimum Breadth of Coverage" help="Minimum coverage (fraction) for a Viral Group to be reported."/>
+                            <param argument="--vsc_breadth" type="float" min="0" max="1" optional="true" label="Minimum Breadth of Coverage" help="Minimum coverage (fraction) for a Viral Group to be reported. No value: the MetaPhlAn default is used, 0.75 for short reads and 0.5 for long reads"/>
                         </when>
                         <when value=""/>
                     </conditional>
@@ -356,19 +421,20 @@ python '$__tool_directory__/formatoutput.py'
                 <option value="med">med: Median of length-normalized marker counts</option>
             </param>
             <param argument="--stat_q" type="float" value="0.2" label="Quantile value for the robust average"/>
+            <param argument="--stat_q_egb" type="float" min="0" max="1" optional="true" label="Quantile value for the robust average of EGBs" help="Only applied to eukaryotic clades reported as EGBs. No value: the --stat_q value is used"/>
             <param argument="--perc_nonzero" type="float" value="0.33" label="Percentage of markers with a non zero relative abundance for misidentify a species"/>
             <param argument="--ignore_markers" type="data" format="txt,tabular" optional="true" label="File containing a list of markers to ignore" help="One marker per line"/>
             <param argument="--avoid_disqm" type="boolean" truevalue="--avoid_disqm" falsevalue="" checked="true" label="Deactivate the procedure of disambiguating the quasi-markers based on the marker abundance pattern found in the sample?" help="It is generally recommended to keep the disambiguation procedure in order to minimize false positives"/>
         </section>
         <conditional name="subsample">
-            <param name="selector" type="select" label="Subsample" help="Subsampling only works for fastq input">
+            <param name="selector" type="select" label="Subsample" help="Subsampling only works for fastq input; for long reads the value is the number of bases to be considered, and paired subsampling is not available">
                 <option value="no">No</option>
                 <option value="single">Yes: specify number of reads</option>
                 <option value="paired">Yes: specify number of paired reads</option>
             </param>
             <when value="no"/>
             <when value="single">
-                <param argument="--subsampling" type="integer" min="1" value="" label="Sumbsample reads" help="Specify the number of reads to be considered"/>
+                <param argument="--subsampling" type="integer" min="1" value="" label="Subsample reads" help="Specify the number of reads to be considered (number of bases for long reads)"/>
                 <expand macro="subsample_common"/>
             </when>
             <when value="paired">
@@ -392,7 +458,7 @@ python '$__tool_directory__/formatoutput.py'
         <data name="output_file" format="tabular" label="${tool.name} on ${on_string}: Predicted taxon relative abundances">
             <filter>not out['biom_format_output']</filter>
         </data>
-        <data name="mapout" format="tabular" label="${tool.name} on ${on_string}: Bowtie2 output">
+        <data name="mapout" format="tabular" label="${tool.name} on ${on_string}: mapping output">
             <filter>inputs['in']['selector'] == "raw"</filter>
         </data>
         <data name="sam_output_file" format="sam" label="${tool.name} on ${on_string}: SAM file">
@@ -431,10 +497,13 @@ python '$__tool_directory__/formatoutput.py'
                         <param name="in" value="no_taxon_input.fasta"/>
                     </conditional>
                     <param name="read_min_len" value="70"/>
-                    <section name="mapping">
-                        <param name="bt2_ps" value="sensitive"/>
-                        <param name="min_mapq_val" value="5"/>
-                    </section>
+                    <conditional name="read_type">
+                        <param name="selector" value="short"/>
+                        <section name="mapping">
+                            <param name="bt2_ps" value="sensitive"/>
+                            <param name="min_mapq_val" value="5"/>
+                        </section>
+                    </conditional>
                 </conditional>
                 <conditional name="db">
                     <param name="db_selector" value="cached"/>
@@ -571,10 +640,13 @@ python '$__tool_directory__/formatoutput.py'
                         <param name="in" value="SRS014464-Anterior_nares.fasta.gz"/>
                     </conditional>
                     <param name="read_min_len" value="70"/>
-                    <section name="mapping">
-                        <param name="bt2_ps" value="sensitive"/>
-                        <param name="min_mapq_val" value="5"/>
-                    </section>
+                    <conditional name="read_type">
+                        <param name="selector" value="short"/>
+                        <section name="mapping">
+                            <param name="bt2_ps" value="sensitive"/>
+                            <param name="min_mapq_val" value="5"/>
+                        </section>
+                    </conditional>
                 </conditional>
                 <conditional name="db">
                     <param name="db_selector" value="cached"/>
@@ -716,10 +788,13 @@ python '$__tool_directory__/formatoutput.py'
                         <param name="in" value="SRS014464-Anterior_nares.fasta.gz,SRS014464-Anterior_nares.fasta.gz"/>
                     </conditional>
                     <param name="read_min_len" value="70"/>
-                    <section name="mapping">
-                        <param name="bt2_ps" value="sensitive"/>
-                        <param name="min_mapq_val" value="5"/>
-                    </section>
+                    <conditional name="read_type">
+                        <param name="selector" value="short"/>
+                        <section name="mapping">
+                            <param name="bt2_ps" value="sensitive"/>
+                            <param name="min_mapq_val" value="5"/>
+                        </section>
+                    </conditional>
                 </conditional>
                 <conditional name="db">
                     <param name="db_selector" value="history"/>
@@ -786,10 +861,13 @@ python '$__tool_directory__/formatoutput.py'
                         <param name="in_r" value="SRS014464-Anterior_nares.fastq.gz"/>
                     </conditional>
                     <param name="read_min_len" value="70"/>
-                    <section name="mapping">
-                        <param name="bt2_ps" value="sensitive"/>
-                        <param name="min_mapq_val" value="5"/>
-                    </section>
+                    <conditional name="read_type">
+                        <param name="selector" value="short"/>
+                        <section name="mapping">
+                            <param name="bt2_ps" value="sensitive"/>
+                            <param name="min_mapq_val" value="5"/>
+                        </section>
+                    </conditional>
                 </conditional>
                 <conditional name="db">
                     <param name="db_selector" value="cached"/>
@@ -876,10 +954,13 @@ python '$__tool_directory__/formatoutput.py'
                         </param>
                     </conditional>
                     <param name="read_min_len" value="70"/>
-                    <section name="mapping">
-                        <param name="bt2_ps" value="sensitive"/>
-                        <param name="min_mapq_val" value="5"/>
-                    </section>
+                    <conditional name="read_type">
+                        <param name="selector" value="short"/>
+                        <section name="mapping">
+                            <param name="bt2_ps" value="sensitive"/>
+                            <param name="min_mapq_val" value="5"/>
+                        </section>
+                    </conditional>
                 </conditional>
                 <conditional name="db">
                     <param name="db_selector" value="cached"/>
@@ -960,16 +1041,19 @@ python '$__tool_directory__/formatoutput.py'
                         <param name="selector" value="paired_collection"/>
                         <param name="in">
                             <collection type="paired" name="pair">
-                                <element name="forward" value="SRS014464-Anterior_nares_mini.fastq"/>
-                                <element name="reverse" value="SRS014464-Anterior_nares_mini.fastq"/>
+                                <element name="forward" value="SRS014464-Anterior_nares_mini.fastq.gz"/>
+                                <element name="reverse" value="SRS014464-Anterior_nares_mini.fastq.gz"/>
                             </collection>
                         </param>
                     </conditional>
                     <param name="read_min_len" value="70"/>
-                    <section name="mapping">
-                        <param name="bt2_ps" value="sensitive"/>
-                        <param name="min_mapq_val" value="5"/>
-                    </section>
+                    <conditional name="read_type">
+                        <param name="selector" value="short"/>
+                        <section name="mapping">
+                            <param name="bt2_ps" value="sensitive"/>
+                            <param name="min_mapq_val" value="5"/>
+                        </section>
+                    </conditional>
                 </conditional>
                 <conditional name="db">
                     <param name="db_selector" value="cached"/>
@@ -1128,13 +1212,16 @@ python '$__tool_directory__/formatoutput.py'
                     <param name="selector" value="raw"/>
                     <conditional name="raw_in">
                         <param name="selector" value="single"/>
-                        <param name="in" value="SRS014464-Anterior_nares.fasta"/>
+                        <param name="in" value="SRS014464-Anterior_nares.fasta.gz"/>
                     </conditional>
                     <param name="read_min_len" value="70"/>
-                    <section name="mapping">
-                        <param name="bt2_ps" value="sensitive"/>
-                        <param name="min_mapq_val" value="5"/>
-                    </section>
+                    <conditional name="read_type">
+                        <param name="selector" value="short"/>
+                        <section name="mapping">
+                            <param name="bt2_ps" value="sensitive"/>
+                            <param name="min_mapq_val" value="5"/>
+                        </section>
+                    </conditional>
                 </conditional>
                 <conditional name="db">
                     <param name="db_selector" value="cached"/>
@@ -1260,6 +1347,270 @@ python '$__tool_directory__/formatoutput.py'
                 <has_text text="Downloading" negate="true"/>
             </assert_stderr>
         </test>
+        <!-- Strain-level genome bin level only and an EGB specific quantile -->
+        <test expect_num_outputs="3">
+            <section name="inputs">
+                <conditional name="in">
+                    <param name="selector" value="raw"/>
+                    <conditional name="raw_in">
+                        <param name="selector" value="single"/>
+                        <param name="in" value="SRS014464-Anterior_nares.fasta.gz"/>
+                    </conditional>
+                    <param name="read_min_len" value="70"/>
+                    <conditional name="read_type">
+                        <param name="selector" value="short"/>
+                        <section name="mapping">
+                            <param name="bt2_ps" value="sensitive"/>
+                            <param name="min_mapq_val" value="5"/>
+                        </section>
+                    </conditional>
+                </conditional>
+                <conditional name="db">
+                    <param name="db_selector" value="cached"/>
+                    <param name="cached_db" value="test-db-20210409"/>
+                </conditional>
+            </section>
+            <section name="analysis">
+                <conditional name="analysis_type">
+                    <param name="t" value="rel_ab"/>
+                    <conditional name="tax_lev">
+                        <param name="tax_lev" value="t"/>
+                    </conditional>
+                </conditional>
+                <param name="stat" value="avg_g"/>
+                <param name="stat_q" value="0.2"/>
+                <param name="stat_q_egb" value="0.1"/>
+                <param name="perc_nonzero" value="0.33"/>
+                <param name="avoid_disqm" value="true"/>
+            </section>
+            <section name="out">
+                <param name="sample_id_key" value="SampleID"/>
+                <param name="sample_id" value="Metaphlan_Analysis"/>
+                <param name="use_group_representative" value="false"/>
+                <param name="CAMI_format_output" value="false"/>
+                <param name="skip_unclassified_estimation" value="false"/>
+                <param name="krona_output" value="false"/>
+            </section>
+            <output name="output_file" ftype="tabular">
+                <assert_contents>
+                    <has_text text="clade_name"/>
+                    <has_text text="s__Moraxella_equi|t__GCA_002027555"/>
+                    <has_text text="s__Corynebacterium_accolens|t__GCA_000146485"/>
+                </assert_contents>
+            </output>
+            <assert_command>
+                <has_text text="--tax_lev 't'"/>
+                <has_text text="--stat_q_egb 0.1"/>
+            </assert_command>
+        </test>
+        <!-- Long reads profiled with Minimap2 -->
+        <test expect_num_outputs="3">
+            <section name="inputs">
+                <conditional name="in">
+                    <param name="selector" value="raw"/>
+                    <conditional name="raw_in">
+                        <param name="selector" value="single"/>
+                        <param name="in" value="long_reads.fasta"/>
+                    </conditional>
+                    <param name="read_min_len" value="70"/>
+                    <conditional name="read_type">
+                        <param name="selector" value="long"/>
+                        <section name="mapping">
+                            <param name="max_gcsd" value="0.1"/>
+                            <param name="min_mapq_val" value="50"/>
+                        </section>
+                    </conditional>
+                </conditional>
+                <conditional name="db">
+                    <param name="db_selector" value="cached"/>
+                    <param name="cached_db" value="test-db-20210409"/>
+                </conditional>
+            </section>
+            <section name="analysis">
+                <conditional name="analysis_type">
+                    <param name="t" value="rel_ab"/>
+                    <conditional name="tax_lev">
+                        <param name="tax_lev" value="s"/>
+                    </conditional>
+                </conditional>
+                <param name="stat" value="avg_g"/>
+                <param name="stat_q" value="0.2"/>
+                <param name="perc_nonzero" value="0.33"/>
+                <param name="avoid_disqm" value="true"/>
+            </section>
+            <output name="output_file" ftype="tabular">
+                <assert_contents>
+                    <!-- no has_size: the header holds the command line with paths that differ between Galaxy instances -->
+                    <has_n_lines n="14"/>
+                    <has_line line="#8307 bases processed"/>
+                    <has_text text="clade_name"/>
+                    <has_text text="s__Globicatella_sanguinis"/>
+                    <has_text text="s__Corynebacterium_accolens"/>
+                    <has_text text="s__Prevotella_timonensis"/>
+                </assert_contents>
+            </output>
+            <output name="mapout" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="9"/>
+                    <has_text text="long_read_1"/>
+                    <has_text text="nbases"/>
+                </assert_contents>
+            </output>
+            <output name="sam_output_file" ftype="sam">
+                <assert_contents>
+                    <has_n_lines n="102"/>
+                    <has_text text="index:test-db"/>
+                </assert_contents>
+            </output>
+            <assert_command>
+                <has_text text="--long_reads"/>
+                <has_text text="--max_gcsd 0.1"/>
+                <has_text text="--min_mapq_val 50"/>
+                <has_text text="--bt2_ps" negate="true"/>
+            </assert_command>
+        </test>
+        <!-- Long reads split into short reads and profiled with Bowtie2 -->
+        <test expect_num_outputs="3">
+            <section name="inputs">
+                <conditional name="in">
+                    <param name="selector" value="raw"/>
+                    <conditional name="raw_in">
+                        <param name="selector" value="single"/>
+                        <param name="in" value="long_reads.fasta"/>
+                    </conditional>
+                    <param name="read_min_len" value="70"/>
+                    <conditional name="read_type">
+                        <param name="selector" value="split"/>
+                        <param name="split_readlen" value="150"/>
+                        <section name="mapping">
+                            <param name="bt2_ps" value="sensitive"/>
+                            <param name="min_mapq_val" value="5"/>
+                        </section>
+                    </conditional>
+                </conditional>
+                <conditional name="db">
+                    <param name="db_selector" value="cached"/>
+                    <param name="cached_db" value="test-db-20210409"/>
+                </conditional>
+            </section>
+            <section name="analysis">
+                <conditional name="analysis_type">
+                    <param name="t" value="rel_ab"/>
+                    <conditional name="tax_lev">
+                        <param name="tax_lev" value="s"/>
+                    </conditional>
+                </conditional>
+                <param name="stat" value="avg_g"/>
+                <param name="stat_q" value="0.2"/>
+                <param name="perc_nonzero" value="0.33"/>
+                <param name="avoid_disqm" value="true"/>
+            </section>
+            <output name="output_file" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="14"/>
+                    <has_line line="#69 reads processed"/>
+                    <has_text text="s__Globicatella_sanguinis"/>
+                    <has_text text="s__Corynebacterium_accolens"/>
+                </assert_contents>
+            </output>
+            <assert_command>
+                <has_text text="--split_reads"/>
+                <has_text text="--split_readlen 150"/>
+                <has_text text="--bt2_ps 'sensitive'"/>
+                <has_text text="--long_reads" negate="true"/>
+            </assert_command>
+        </test>
+        <!-- Long reads provided as a Minimap2 SAM file, which needs the number of bases -->
+        <test expect_num_outputs="1">
+            <section name="inputs">
+                <conditional name="in">
+                    <param name="selector" value="sam"/>
+                    <param name="in" value="long_reads.sam"/>
+                    <conditional name="read_type">
+                        <param name="selector" value="long"/>
+                        <param name="nbases" value="8307"/>
+                    </conditional>
+                </conditional>
+                <conditional name="db">
+                    <param name="db_selector" value="cached"/>
+                    <param name="cached_db" value="test-db-20210409"/>
+                </conditional>
+            </section>
+            <section name="analysis">
+                <conditional name="analysis_type">
+                    <param name="t" value="rel_ab"/>
+                    <conditional name="tax_lev">
+                        <param name="tax_lev" value="s"/>
+                    </conditional>
+                </conditional>
+                <param name="stat" value="avg_g"/>
+                <param name="stat_q" value="0.2"/>
+                <param name="perc_nonzero" value="0.33"/>
+                <param name="avoid_disqm" value="true"/>
+            </section>
+            <output name="output_file" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="14"/>
+                    <has_line line="#8307 bases processed"/>
+                    <has_text text="s__Globicatella_sanguinis"/>
+                    <has_text text="s__Cutibacterium_acnes"/>
+                </assert_contents>
+            </output>
+            <assert_command>
+                <has_text text="--long_reads"/>
+                <has_text text="--nbases 8307"/>
+                <has_text text="--nreads" negate="true"/>
+            </assert_command>
+        </test>
+        <!-- Long reads with a database from the history, for which the Minimap2 index is built on the fly -->
+        <test expect_num_outputs="3">
+            <section name="inputs">
+                <conditional name="in">
+                    <param name="selector" value="raw"/>
+                    <conditional name="raw_in">
+                        <param name="selector" value="single"/>
+                        <param name="in" value="long_reads.fasta"/>
+                    </conditional>
+                    <param name="read_min_len" value="70"/>
+                    <conditional name="read_type">
+                        <param name="selector" value="long"/>
+                        <section name="mapping">
+                            <param name="max_gcsd" value="0.1"/>
+                            <param name="min_mapq_val" value="50"/>
+                        </section>
+                    </conditional>
+                </conditional>
+                <conditional name="db">
+                    <param name="db_selector" value="history"/>
+                    <param name="bowtie2db" value="test-db.fasta"/>
+                    <param name="mpa_pkl" value="test-db.json"/>
+                </conditional>
+            </section>
+            <section name="analysis">
+                <conditional name="analysis_type">
+                    <param name="t" value="rel_ab"/>
+                    <conditional name="tax_lev">
+                        <param name="tax_lev" value="s"/>
+                    </conditional>
+                </conditional>
+                <param name="stat" value="avg_g"/>
+                <param name="stat_q" value="0.2"/>
+                <param name="perc_nonzero" value="0.33"/>
+                <param name="avoid_disqm" value="true"/>
+            </section>
+            <output name="output_file" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="14"/>
+                    <has_line line="#8307 bases processed"/>
+                    <has_text text="s__Globicatella_sanguinis"/>
+                    <has_text text="s__Corynebacterium_accolens"/>
+                </assert_contents>
+            </output>
+            <assert_command>
+                <has_text text="--install --long_reads"/>
+                <has_text text="--long_reads --max_gcsd"/>
+            </assert_command>
+        </test>
         <!-- Check a non-default analysis mode 
              and viral analysis -->
         <test expect_num_outputs="5">
@@ -1276,6 +1627,7 @@ python '$__tool_directory__/formatoutput.py'
                     <param name="cached_db" value="mpa_vJan21_TOY_CHOCOPhlAnSGB"/>
                     <conditional name="viral_analysis">
                         <param name="profile_vsc" value="--profile_vsc"/>
+                        <param name="vsc_breadth" value="0.75"/>
                     </conditional>
                 </conditional>
             </section>
@@ -1364,7 +1716,9 @@ Inputs
 Metaphlan takes as input either:
 
 - one or several sequence files in Fasta, FastQ (whether compressed or not)
-- a BowTie2 produced SAM file
+- a SAM file of reads already mapped against the MetaPhlAn marker database (Bowtie2 for short
+  reads, Minimap2 for long reads; for a SAM file of long reads the number of bases in the
+  metagenome has to be given)
 - an intermediary mapping file of the microbiota generated by a previous MetaPhlAn run
 
 It also needs the reference database, which can be locally installed or customized using the dedicated tools.
@@ -1375,6 +1729,32 @@ Outputs
 The main output is a tab-separated file with the predicted taxon relative abundances.
 
 It also generates a BIOM file and some intermediate files (SAM and mapout) if sequence files are given as inputs.
+
+Strain-level genome bins
+========================
+
+With the MetaPhlAn 4 databases bacteria and archaea are reported as species-level genome bins (``t__SGB``)
+and, since MetaPhlAn 4.3, eukaryotes as eukaryotic genome bins (``t__EGB``). Select
+``Strain-level genome bins only (SGBs and EGBs)`` as taxonomic level to obtain only this level of the profile.
+Use ``--stat_q_egb`` to set a quantile of the robust average that applies to EGBs only.
+
+Long reads
+==========
+
+Long reads are profiled with Minimap2 instead of Bowtie2 (``--long_reads``). Hits are filtered on the
+gap-compressed sequence divergence (``--max_gcsd``) and abundances are computed from the number of marker
+bases covered by each read rather than from read counts, so ``--subsampling`` means a number of bases in
+this mode and paired-end subsampling is not available.
+
+The Minimap2 index is built once for the default Minimap2 presets, when the database is installed with the
+MetaPhlAn database downloader tool. A database installed by an older data manager has no such index, and
+long-read jobs stop with the command needed to build it.
+
+Long reads can also be split into fragments of ``--split_readlen`` bases and profiled as short reads with
+Bowtie2 (``--split_reads``); this needs no Minimap2 index and is a fallback for databases that have none.
+
+For a database provided from the history, the Minimap2 index is built on the fly (with the default
+Minimap2 presets) when long reads are selected.
 
 
 More help and use cases
