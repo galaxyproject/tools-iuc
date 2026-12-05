@@ -1,11 +1,11 @@
-<tool id="ensembl_vep" name="Predict variant effects" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@">
+<tool id="ensembl_vep" name="Predict variant effects" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="26.1">
     <description>with VEP</description>
     <macros>
         <!-- @DB_VERSION@ and @TOOL_VERSION@
         need to be kept in sync -->
         <token name="@DB_VERSION@">116</token>
-        <token name="@TOOL_VERSION@">@DB_VERSION@.2</token>
-        <token name="@VERSION_SUFFIX@">1</token>
+        <token name="@TOOL_VERSION@">@DB_VERSION@.3</token>
+        <token name="@VERSION_SUFFIX@">0</token>
         <xml name="vcf_input">
             <param type="data" name="input1" label="VCF input file" format="vcf">
                 <validator type="unspecified_build" />
@@ -14,6 +14,11 @@
         </xml>
         <xml name="vcf_input_validation">
             <validator type="dataset_metadata_in_data_table" table_name="vep_versioned_annotation_cache" metadata_name="dbkey" metadata_column="1" message="No annotation caches are available for the specified build" />
+        </xml>
+        <xml name="pick_order_param">
+            <param argument="--pick_order" type="text" optional="true" value="" label="Custom pick priority order" help="Comma-separated list defining the priority order for picking (leave blank for VEP default: mane_select,mane_plus_clinical,canonical,appris,tsl,biotype,ccds,rank,length,ensembl,refseq).">
+                <validator type="regex" message="Use comma-separated pick criteria names with no spaces (e.g. canonical,tsl,rank,length).">^$|^[a-z_]+(,[a-z_]+)*$</validator>
+            </param>
         </xml>
     </macros>
     <requirements>
@@ -25,7 +30,7 @@
         #if $annotation_cache.source == "custom":
             #set $custom_ext = $annotation_cache.custom_annotation.ext[:3]
             set -o pipefail &&
-            grep -v "#" '${annotation_cache.custom_annotation}' |
+            grep -v '^#' '${annotation_cache.custom_annotation}' |
             LC_ALL=C sort -k1,1 -k4,4n -k5,5n -t$'\t' |
             bgzip -c > 'custom_annotation.${custom_ext}.gz' &&
             tabix -p gff 'custom_annotation.${custom_ext}.gz' &&
@@ -58,11 +63,15 @@
         #if $out_opt.polyphen != "None": --polyphen $out_opt.polyphen
         #if $out_opt.nearest != "None": --nearest $out_opt.nearest
         #if int($out_opt.distance_custom.distance_1) > -1:
-            --distance $out_opt.distance_custom.distance_1#if int($out_opt.distance_custom.distance_2) > -1: ,$out_opt.distance_custom.distance_2
+            #if int($out_opt.distance_custom.distance_2) > -1:
+                --distance '${out_opt.distance_custom.distance_1},${out_opt.distance_custom.distance_2}'
+            #else:
+                --distance '${out_opt.distance_custom.distance_1}'
+            #end if
         #end if
         #if $out_opt.cell_type != "": --cell_type '$out_opt.cell_type'
-        #if $out_opt.individual != "": --individual $out_opt.individual
-        --vcf_info_field $out_opt.vcf_info_type.vcf_info_field
+        #if $out_opt.individual != "": --individual '$out_opt.individual'
+        --vcf_info_field '$out_opt.vcf_info_type.vcf_info_field'
         --terms $out_opt.terms
         #if $out_opt.out_opt_checkboxes != "None": ${' '.join(str($out_opt.out_opt_checkboxes).split(","))}
         #if $out_opt.shift_var.shift_selector != "None":
@@ -73,8 +82,46 @@
         #end if
         #if $ident.input_synonyms: --synonyms '${ident.input_synonyms}'
         #if $ident.ident_checkboxes != "None": ${' '.join(str($ident.ident_checkboxes).split(","))}
-        #if $colo_var.colo_var_checkboxes != "None": ${' '.join(str($colo_var.colo_var_checkboxes).split(","))}
+        #if $colo_var.check_existing.check_existing_selector == "yes":
+            --check_existing
+            $colo_var.check_existing.no_check_alleles
+            $colo_var.check_existing.exclude_null_alleles
+            $colo_var.check_existing.failed
+            #if $colo_var.check_existing.clin_sig_allele == "0":
+                --clin_sig_allele 0
+            #end if
+            $colo_var.check_existing.clinvar_somatic_classification
+            $colo_var.check_existing.pubmed
+            $colo_var.check_existing.var_synonyms
+            $colo_var.check_existing.allele_freqs.af
+            $colo_var.check_existing.allele_freqs.af_1kg
+            $colo_var.check_existing.allele_freqs.af_gnomade
+            $colo_var.check_existing.allele_freqs.af_gnomadg
+            $colo_var.check_existing.allele_freqs.max_af
+        #end if
         #if $fil_qc.fil_qc_checkboxes != "None": ${' '.join(str($fil_qc.fil_qc_checkboxes).split(","))}
+        #if $fil_qc.freq_filtering.freq_mode == "common":
+            --filter_common
+        #else if $fil_qc.freq_filtering.freq_mode == "custom":
+            --check_frequency
+            --freq_filter '$fil_qc.freq_filtering.freq_filter'
+            --freq_gt_lt '$fil_qc.freq_filtering.freq_gt_lt'
+            --freq_freq $fil_qc.freq_filtering.freq_freq
+            --freq_pop '$fil_qc.freq_filtering.freq_pop'
+        #end if
+        #if $fil_qc.picking.pick_mode != "none":
+            $fil_qc.picking.pick_mode
+            #if str($fil_qc.picking.pick_order).strip():
+                --pick_order '$fil_qc.picking.pick_order'
+            #end if
+        #end if
+        #if $fil_qc.gencode_subset != "none":
+            $fil_qc.gencode_subset
+        #end if
+        $fil_qc.exclude_predicted
+        #if str($fil_qc.transcript_filter).strip():
+            --transcript_filter '$fil_qc.transcript_filter'
+        #end if
         $plugins.carol
         $plugins.condel
         #if $plugins.exacpli_file: --plugin ExACpLI,'${plugins.exacpli_file}'
@@ -243,26 +290,143 @@
             </param>
         </section>
         <section name="colo_var" title="Co-located variants">
-            <param name="colo_var_checkboxes" type="select" optional="true" display="checkboxes" multiple="true" label="Co-located variants flags">
-                <option value="--check_existing">Check for the existence of known variants that are co-located with the input (--check_existing)</option>
-                <option value="--clin_sig_allele 0">Report all known clinical significance values at the given locus (instead of allele-specific) (--clin_sig_allele 0)</option>
-                <option value="--exclude_null_alleles">Do not include variants with unknown alleles when checking for co-located variants (--exclude_null_alleles)</option>
-                <option value="--no_check_alleles">When checking for existing variants, compare using coordinates only (--no_check_alleles)</option>
-                <option value="--af">Add the global allele frequency (AF) from 1000 Genomes Phase 3 data for any known co-located variant to the output (--af)</option>
-                <option value="--max_af">Report the highest allele frequency observed in any population from 1000 genomes, ESP or gnomAD (--max_af)</option>
-                <option value="--af_1kg">Add allele frequency from continental populations (AFR,AMR,EAS,EUR,SAS) of 1000 Genomes Phase 3 to the output (--af_1kg)</option>
-                <option value="--af_esp">Include allele frequency from NHLBI-ESP populations (--af_esp)</option>
-                <option value="--af_gnomad">Include allele frequency from Genome Aggregation Database (gnomAD) exome populations (--af_gnomad)</option>
-                <option value="--af_exac">Include allele frequency from ExAC project populations (--af_exac)</option>
-                <option value="--pubmed">Report Pubmed IDs for publications that cite existing variant (--pubmed)</option>
-                <option value="--var_synonyms">Report known synonyms for co-located variants (--var_synonyms)</option>
-                <option value="--failed 1">Do not exclude variants that have been flagged as failed when checking for co-located variants (--failed 1)</option>
-            </param>
+            <conditional name="check_existing">
+                <param argument="--check_existing" name="check_existing_selector" type="select" label="Check for co-located known variants" help="Check for known variants overlapping input coordinates and report Existing_variation, CLIN_SIG, SOMATIC, and PHENO. Requires a variation-enabled VEP cache.">
+                    <option value="no" selected="true">No</option>
+                    <option value="yes">Yes</option>
+                </param>
+                <when value="no" />
+                <when value="yes">
+                    <param argument="--no_check_alleles" type="boolean" truevalue="--no_check_alleles" falsevalue="" checked="false" label="Compare by coordinates only" help="By default, VEP only reports a co-located variant if none of the input alleles are novel (taking strand into account). Enable to compare using coordinates alone." />
+                    <param argument="--exclude_null_alleles" type="boolean" truevalue="--exclude_null_alleles" falsevalue="" checked="false" label="Exclude variants with unknown (null) alleles" help="Exclude co-located variants whose alleles are not publicly available (such as some HGMD and COSMIC records)." />
+                    <param argument="--failed" type="boolean" truevalue="--failed 1" falsevalue="" checked="false" label="Include failed variants" help="By default, co-located variants flagged as failed QC are excluded. Enable to include them (--failed 1)." />
+                    <param argument="--clin_sig_allele" type="select" label="Clinical significance allele matching" help="Report allele-specific ClinVar clinical significance or all known values recorded at the locus (CLIN_SIG).">
+                        <option value="1" selected="true">Allele-specific annotations only (1, default)</option>
+                        <option value="0">All known clinical significance values at locus (0)</option>
+                    </param>
+                    <param argument="--clinvar_somatic_classification" type="boolean" truevalue="--clinvar_somatic_classification" falsevalue="" checked="false" label="Report ClinVar somatic classification" help="Report ClinVar somatic clinical classification for co-located variants (CLINVAR_SOMATIC_CLASSIFICATION)." />
+                    <param argument="--pubmed" type="boolean" truevalue="--pubmed" falsevalue="" checked="false" label="Report PubMed IDs" help="Add PubMed IDs for publications citing co-located variants (PUBMED)." />
+                    <param argument="--var_synonyms" type="boolean" truevalue="--var_synonyms" falsevalue="" checked="false" label="Report variant synonyms" help="Add known synonyms and their sources for co-located variants (VAR_SYNONYMS)." />
+                    <section name="allele_freqs" expanded="false" title="Population allele frequencies">
+                        <param argument="--af" type="boolean" truevalue="--af" falsevalue="" checked="false" label="1000 Genomes global allele frequency" help="Add global allele frequency (AF) from 1000 Genomes Phase 3 for the input allele." />
+                        <param argument="--af_1kg" type="boolean" truevalue="--af_1kg" falsevalue="" checked="false" label="1000 Genomes continental allele frequencies" help="Add 1000 Genomes Phase 3 allele frequencies for AFR, AMR, EAS, EUR, and SAS populations." />
+                        <param argument="--af_gnomade" type="boolean" truevalue="--af_gnomade" falsevalue="" checked="false" label="gnomAD exome allele frequencies" help="Add allele frequencies from gnomAD exomes (gnomADe_AF and subpopulation fields)." />
+                        <param argument="--af_gnomadg" type="boolean" truevalue="--af_gnomadg" falsevalue="" checked="false" label="gnomAD genome allele frequencies" help="Add allele frequencies from gnomAD genomes (gnomADg_AF and subpopulation fields)." />
+                        <param argument="--max_af" type="boolean" truevalue="--max_af" falsevalue="" checked="false" label="Maximum observed allele frequency" help="Report the highest allele frequency observed across 1000 Genomes and gnomAD populations (MAX_AF, MAX_AF_POPS)." />
+                    </section>
+                </when>
+            </conditional>
         </section>
         <section name="fil_qc" title="Filtering and QC options">
             <param name="fil_qc_checkboxes" type="select" optional="true" display="checkboxes" multiple="true" label="Filtering and QC flags">
                 <option value="--coding_only">Only return consequences that fall in the coding regions of transcripts (--coding_only)</option>
                 <option value="--no_intergenic">Do not include intergenic consequences in the output (--no_intergenic)</option>
+            </param>
+            <conditional name="freq_filtering">
+                <param name="freq_mode" type="select" label="Population frequency filtering" help="Filter variants during VEP annotation using allele frequencies from the VEP cache (automatically enables --check_existing and adds FREQS).">
+                    <option value="none" selected="true">No frequency filtering</option>
+                    <option value="common">Filter common variants (&gt; 1% MAF in 1000 Genomes) (--filter_common)</option>
+                    <option value="custom">Custom frequency filter (--check_frequency)</option>
+                </param>
+                <when value="none" />
+                <when value="common" />
+                <when value="custom">
+                    <param argument="--freq_filter" type="select" label="Filter action" help="Choose whether variants matching the frequency condition are excluded from output or exclusively included.">
+                        <option value="exclude" selected="true">Exclude matching variants (exclude)</option>
+                        <option value="include">Include only matching variants (include)</option>
+                    </param>
+                    <param argument="--freq_gt_lt" type="select" label="Frequency comparison" help="Compare the variant allele frequency as greater than (gt) or less than (lt) the threshold.">
+                        <option value="gt" selected="true">Greater than threshold (gt)</option>
+                        <option value="lt">Less than threshold (lt)</option>
+                    </param>
+                    <param argument="--freq_freq" type="float" value="0.01" min="0" max="1" label="Allele frequency threshold" help="Allele frequency cutoff between 0 and 1 (default: 0.01)." />
+                    <param argument="--freq_pop" type="select" label="Population for frequency filtering">
+                        <help><![CDATA[
+Name of the population to use for frequency filtering against the VEP cache. <strong>1000 Genomes (1KG_)</strong>: ALL (global), AFR (African), AMR (American), EAS (East Asian), EUR (European), SAS (South Asian). <strong>gnomAD exomes (gnomADe) and genomes (gnomADg)</strong>: combined or AFR (African/African American), AMI (Amish, genomes only), AMR (Latino/Admixed American), ASJ (Ashkenazi Jewish), EAS (East Asian), FIN (Finnish), MID (Middle Eastern), NFE (non-Finnish European), REMAINING / OTH (remaining/other), SAS (South Asian).
+                        ]]></help>
+                        <option value="1KG_ALL" selected="true">1KG_ALL</option>
+                        <option value="1KG_AFR">1KG_AFR</option>
+                        <option value="1KG_AMR">1KG_AMR</option>
+                        <option value="1KG_EAS">1KG_EAS</option>
+                        <option value="1KG_EUR">1KG_EUR</option>
+                        <option value="1KG_SAS">1KG_SAS</option>
+                        <option value="gnomADe">gnomADe</option>
+                        <option value="gnomADe_AFR">gnomADe_AFR</option>
+                        <option value="gnomADe_AMR">gnomADe_AMR</option>
+                        <option value="gnomADe_ASJ">gnomADe_ASJ</option>
+                        <option value="gnomADe_EAS">gnomADe_EAS</option>
+                        <option value="gnomADe_FIN">gnomADe_FIN</option>
+                        <option value="gnomADe_MID">gnomADe_MID</option>
+                        <option value="gnomADe_NFE">gnomADe_NFE</option>
+                        <option value="gnomADe_REMAINING">gnomADe_REMAINING</option>
+                        <option value="gnomADe_OTH">gnomADe_OTH</option>
+                        <option value="gnomADe_SAS">gnomADe_SAS</option>
+                        <option value="gnomADg">gnomADg</option>
+                        <option value="gnomADg_AFR">gnomADg_AFR</option>
+                        <option value="gnomADg_AMI">gnomADg_AMI</option>
+                        <option value="gnomADg_AMR">gnomADg_AMR</option>
+                        <option value="gnomADg_ASJ">gnomADg_ASJ</option>
+                        <option value="gnomADg_EAS">gnomADg_EAS</option>
+                        <option value="gnomADg_FIN">gnomADg_FIN</option>
+                        <option value="gnomADg_MID">gnomADg_MID</option>
+                        <option value="gnomADg_NFE">gnomADg_NFE</option>
+                        <option value="gnomADg_REMAINING">gnomADg_REMAINING</option>
+                        <option value="gnomADg_OTH">gnomADg_OTH</option>
+                        <option value="gnomADg_SAS">gnomADg_SAS</option>
+                    </param>
+                </when>
+            </conditional>
+            <conditional name="picking">
+                <param name="pick_mode" type="select" label="Consequence picking mode" help="Restrict or flag consequences so that one representative consequence is selected per variant, allele, or gene.">
+                    <option value="none" selected="true">Report all consequences (default)</option>
+                    <option value="--pick">Pick one consequence per variant (--pick)</option>
+                    <option value="--pick_allele">Pick one consequence per allele (--pick_allele)</option>
+                    <option value="--per_gene">Pick one consequence per gene (--per_gene)</option>
+                    <option value="--pick_allele_gene">Pick one consequence per allele and gene (--pick_allele_gene)</option>
+                    <option value="--flag_pick">Flag one consequence per variant with PICK=1 (--flag_pick)</option>
+                    <option value="--flag_pick_allele">Flag one consequence per allele with PICK=1 (--flag_pick_allele)</option>
+                    <option value="--flag_pick_allele_gene">Flag one consequence per allele and gene with PICK=1 (--flag_pick_allele_gene)</option>
+                </param>
+                <when value="none" />
+                <when value="--pick">
+                    <expand macro="pick_order_param" />
+                </when>
+                <when value="--pick_allele">
+                    <expand macro="pick_order_param" />
+                </when>
+                <when value="--per_gene">
+                    <expand macro="pick_order_param" />
+                </when>
+                <when value="--pick_allele_gene">
+                    <expand macro="pick_order_param" />
+                </when>
+                <when value="--flag_pick">
+                    <expand macro="pick_order_param" />
+                </when>
+                <when value="--flag_pick_allele">
+                    <expand macro="pick_order_param" />
+                </when>
+                <when value="--flag_pick_allele_gene">
+                    <expand macro="pick_order_param" />
+                </when>
+            </conditional>
+            <param name="gencode_subset" type="select" label="GENCODE transcript subset" help="Restrict output to GENCODE Basic or Primary transcripts (incompatible with RefSeq caches; GENCODE Primary applies to human GRCh38 only).">
+                <option value="none" selected="true">Use all cache transcripts (default)</option>
+                <option value="--gencode_basic">Limit to GENCODE Basic transcript set (--gencode_basic)</option>
+                <option value="--gencode_primary">Limit to GENCODE Primary transcript set (--gencode_primary)</option>
+                <option value="--flag_gencode_primary">Flag GENCODE Primary transcripts with GENCODE_PRIMARY (--flag_gencode_primary)</option>
+            </param>
+            <param argument="--exclude_predicted" type="boolean" truevalue="--exclude_predicted" falsevalue="" checked="false" label="Exclude predicted RefSeq transcripts" help="Exclude predicted transcript models whose stable IDs start with XM_ or XR_ (equivalent to --transcript_filter 'not stable_id match ^X._')." />
+            <param argument="--transcript_filter" type="text" optional="true" value="" label="Filter transcripts by expression" help="Keep only transcripts matching a VEP FilterSet expression (e.g. 'biotype is protein_coding', 'biotype != tRNA', or 'stable_id match N[MR]_'). Leave blank for no expression filter.">
+                <sanitizer invalid_char="">
+                    <valid initial="default">
+                        <add value="&lt;" />
+                        <add value="&gt;" />
+                        <add value="[" />
+                        <add value="]" />
+                        <add value="$" />
+                    </valid>
+                </sanitizer>
             </param>
         </section>
         <section name="plugins" title="VEP Plugins">
@@ -319,7 +483,7 @@
             <output name="output1">
                 <assert_contents>
                     <has_text text="##INFO=&lt;ID=ANN" />
-                    <has_n_lines n="6" />
+                    <has_n_lines n="8" />
                 </assert_contents>
             </output>
         </test>
@@ -338,7 +502,7 @@
                     <not_has_text text="|downstream_gene_variant|" />
                     <has_text text="|UPSTREAM|" />
                     <not_has_text text="|upstream_gene_variant|" />
-                    <has_n_lines n="6" />
+                    <has_n_lines n="8" />
                 </assert_contents>
             </output>
         </test>
@@ -355,7 +519,7 @@
                 <assert_contents>
                     <has_text text="|OverlapBP|OverlapPC" />
                     <has_text text="|ALLELE_NUM" />
-                    <has_n_lines n="6" />
+                    <has_n_lines n="8" />
                 </assert_contents>
             </output>
         </test>
@@ -372,7 +536,7 @@
                 <assert_contents>
                     <has_text text="|SWISSPROT|TREMBL|UNIPARC|UNIPROT_ISOFORM" />
                     <has_text text="|BIOTYPE" />
-                    <has_n_lines n="6" />
+                    <has_n_lines n="8" />
                 </assert_contents>
             </output>
         </test>
@@ -383,13 +547,130 @@
                 <param name="cache_file" value="drosophila_melanogaster_vep_106_BDGP6.32" />
             </conditional>
             <section name="colo_var">
-                <param name="colo_var_checkboxes" value="--max_af,--pubmed" />
+                <conditional name="check_existing">
+                    <param name="check_existing_selector" value="yes" />
+                    <param name="pubmed" value="true" />
+                    <section name="allele_freqs">
+                        <param name="max_af" value="true" />
+                    </section>
+                </conditional>
             </section>
             <output name="output1">
                 <assert_contents>
                     <has_text text="|MAX_AF|MAX_AF_POPS" />
                     <has_text text="|PUBMED" />
+                    <has_n_lines n="8" />
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <conditional name="annotation_cache">
+                <param name="source" value="unrestricted" />
+                <param name="input1" dbkey="dm6" value="input_test1.vcf" ftype="vcf" />
+                <param name="cache_file" value="drosophila_melanogaster_vep_106_BDGP6.32" />
+            </conditional>
+            <section name="fil_qc">
+                <conditional name="freq_filtering">
+                    <param name="freq_mode" value="common" />
+                </conditional>
+            </section>
+            <output name="output1">
+                <assert_contents>
+                    <has_text text="|FREQS|CLIN_SIG|SOMATIC|PHENO" />
+                    <has_text text="|rsRare|" />
+                    <has_text text="|1KG_ALL:T:0.001|" />
+                    <not_has_text text="rsCommon" />
+                    <not_has_text text="chrM&#x09;5710" />
+                    <has_n_lines n="7" />
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <conditional name="annotation_cache">
+                <param name="source" value="unrestricted" />
+                <param name="input1" dbkey="dm6" value="input_test1.vcf" ftype="vcf" />
+                <param name="cache_file" value="drosophila_melanogaster_vep_106_BDGP6.32" />
+            </conditional>
+            <section name="fil_qc">
+                <conditional name="freq_filtering">
+                    <param name="freq_mode" value="custom" />
+                    <param name="freq_filter" value="include" />
+                    <param name="freq_gt_lt" value="gt" />
+                    <param name="freq_freq" value="0.1" />
+                    <param name="freq_pop" value="gnomADe_NFE" />
+                </conditional>
+            </section>
+            <output name="output1">
+                <assert_contents>
+                    <has_text text="|FREQS|CLIN_SIG|SOMATIC|PHENO" />
+                    <has_text text="|rsCommon|" />
+                    <has_text text="|GNOMADE_NFE:G:0.20|" />
+                    <not_has_text text="rsRare" />
+                    <not_has_text text="chrM&#x09;5701" />
                     <has_n_lines n="6" />
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <conditional name="annotation_cache">
+                <param name="source" value="unrestricted" />
+                <param name="input1" dbkey="dm6" value="input_test1.vcf" ftype="vcf" />
+                <param name="cache_file" value="drosophila_melanogaster_vep_106_BDGP6.32" />
+            </conditional>
+            <section name="fil_qc">
+                <conditional name="picking">
+                    <param name="pick_mode" value="--pick" />
+                </conditional>
+            </section>
+            <output name="output1">
+                <assert_contents>
+                    <has_text text="CSQ=-|frameshift_variant|HIGH|mt:ND3|FBgn0013681|Transcript|FBtr0100870|" />
+                    <has_text text="CSQ=G|missense_variant|MODERATE|mt:ND3|FBgn0013681|Transcript|FBtr0100870|" />
+                    <not_has_text text="FBtr0100857" />
+                    <not_has_text text="downstream_gene_variant" />
+                    <has_n_lines n="8" />
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <conditional name="annotation_cache">
+                <param name="source" value="unrestricted" />
+                <param name="input1" dbkey="dm6" value="input_test1.vcf" ftype="vcf" />
+                <param name="cache_file" value="drosophila_melanogaster_vep_106_BDGP6.32" />
+            </conditional>
+            <section name="fil_qc">
+                <conditional name="picking">
+                    <param name="pick_mode" value="--flag_pick" />
+                    <param name="pick_order" value="length,canonical" />
+                </conditional>
+            </section>
+            <output name="output1">
+                <assert_contents>
+                    <has_text text="|FLAGS|PICK|SYMBOL_SOURCE|HGNC_ID" />
+                    <has_text text="|mt:ND5|FBgn0013684|Transcript|FBtr0433501|protein_coding|||||||||||707|-1||1|FlyBaseName_gene|" />
+                    <has_text text="downstream_gene_variant" />
+                    <has_text text="|mt:ND3|FBgn0013681|Transcript|FBtr0100870|protein_coding|" />
+                    <has_n_lines n="8" />
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <conditional name="annotation_cache">
+                <param name="source" value="unrestricted" />
+                <param name="input1" dbkey="dm6" value="input_test1.vcf" ftype="vcf" />
+                <param name="cache_file" value="drosophila_melanogaster_vep_106_BDGP6.32" />
+            </conditional>
+            <section name="fil_qc">
+                <param name="gencode_subset" value="--flag_gencode_primary" />
+                <param name="exclude_predicted" value="true" />
+                <param name="transcript_filter" value="biotype != tRNA" />
+            </section>
+            <output name="output1">
+                <assert_contents>
+                    <has_text text="|GENCODE_PRIMARY" />
+                    <has_text text="|protein_coding|" />
+                    <not_has_text text="|tRNA|" />
+                    <has_n_lines n="8" />
                 </assert_contents>
             </output>
         </test>
