@@ -8,15 +8,15 @@ Uses predict_variant() to compute log-fold-change effect scores per output type.
 
 import argparse
 import logging
-import os
 import sys
 
 import cyvcf2
 import numpy as np
 from alphagenome.data import genome
-from alphagenome.models import dna_client
+from alphagenome.models.v1 import dna_client
+from alphagenome_model import add_model_arguments, create_model, get_api_key, parse_ontology_terms, prepare_local_inputs
 
-__version__ = "0.6.1"
+__version__ = "0.11.0"
 
 OUTPUT_TYPE_MAP = {
     "RNA_SEQ": dna_client.OutputType.RNA_SEQ,
@@ -59,13 +59,6 @@ SEQUENCE_LENGTH_MAP = {
 }
 
 
-def create_model(api_key, local_model=False):
-    if local_model:
-        from alphagenome_research.model import dna_model
-        return dna_model.create_from_huggingface("all_folds")
-    return dna_client.create(api_key)
-
-
 def compute_max_abs_lfc(ref_values, alt_values):
     ref_vals = np.asarray(ref_values, dtype=np.float64)
     alt_vals = np.asarray(alt_values, dtype=np.float64)
@@ -91,6 +84,8 @@ def run(args):
     logging.info("Sequence length: %s", args.sequence_length)
     logging.info("Max variants: %d", args.max_variants)
 
+    checkpoint_dir = prepare_local_inputs(args)
+
     # Fixture mode for CI testing (bypasses API)
     fixture_lookup = None
     if args.test_fixture:
@@ -104,20 +99,15 @@ def run(args):
         logging.info("Fixture mode: %d pre-computed variants", len(fixture_lookup))
 
     if fixture_lookup is None:
-        api_key = args.api_key or os.environ.get("ALPHAGENOME_API_KEY")
-        if not api_key and not args.local_model:
-            logging.error("No API key provided. Set ALPHAGENOME_API_KEY or use --api-key")
-            sys.exit(1)
+        api_key = get_api_key(args)
 
         organism = ORGANISM_MAP[args.organism]
         seq_length = SEQUENCE_LENGTH_MAP[args.sequence_length]
         requested_outputs = [OUTPUT_TYPE_MAP[t] for t in args.output_types]
-        ontology_terms = []
-        if args.ontology_terms:
-            ontology_terms = [t.strip() for t in args.ontology_terms.split(",") if t.strip()]
+        ontology_terms = parse_ontology_terms(args.ontology_terms)
 
         logging.info("Connecting to AlphaGenome...")
-        model = create_model(api_key, local_model=args.local_model)
+        model = create_model(args, api_key, checkpoint_dir)
         logging.info("Model ready.")
 
     vcf_reader = cyvcf2.VCF(args.input)
@@ -231,7 +221,7 @@ def run(args):
     logging.info("Output: %s", args.output)
 
     if stats["errors"] > 0 and stats["scored"] == 0:
-        logging.error("All variants failed. Check API key and network connectivity.")
+        logging.error("All variants failed; see the errors above.%s", "" if args.checkpoint else " Check API key and network connectivity.")
         sys.exit(1)
 
 
@@ -241,7 +231,7 @@ def parse_arguments():
     )
     parser.add_argument("--input", required=True, help="Input VCF file")
     parser.add_argument("--output", required=True, help="Output VCF file")
-    parser.add_argument("--api-key", default=None, help="AlphaGenome API key (or set ALPHAGENOME_API_KEY)")
+    add_model_arguments(parser)
     parser.add_argument(
         "--organism", choices=["human", "mouse"], default="human",
         help="Organism (default: human)",
@@ -262,10 +252,6 @@ def parse_arguments():
     parser.add_argument(
         "--max-variants", type=int, default=100,
         help="Maximum variants to process (default: 100)",
-    )
-    parser.add_argument(
-        "--local-model", action="store_true",
-        help="Use local HuggingFace model instead of API",
     )
     parser.add_argument("--test-fixture", default=None,
                         help="Test fixture JSON for CI testing (bypasses API)")
