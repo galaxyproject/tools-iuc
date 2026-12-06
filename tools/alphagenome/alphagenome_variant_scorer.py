@@ -15,7 +15,7 @@ import cyvcf2
 from alphagenome.data import genome
 from alphagenome.models.v1 import dna_client
 from alphagenome.models.v1.variant_scorers import RECOMMENDED_VARIANT_SCORERS, tidy_scores
-from alphagenome_model import add_model_arguments, create_model, get_api_key, prepare_local_inputs
+from alphagenome_model import add_model_arguments, create_model, get_api_key, is_local, prepare_local_inputs
 
 __version__ = "0.11.0"
 
@@ -39,6 +39,12 @@ def run(args):
     logging.info("Organism: %s", args.organism)
     logging.info("Sequence length: %s", args.sequence_length)
     logging.info("Max variants: %d", args.max_variants)
+    if args.checkpoint and args.merge_stranded_gene_tracks:
+        logging.error(
+            "--merge-stranded-gene-tracks is only supported with the API backend; "
+            "local checkpoints always emit unmerged stranded rows."
+        )
+        sys.exit(1)
 
     checkpoint_dir = prepare_local_inputs(args)
 
@@ -111,9 +117,18 @@ def run(args):
                     )
                     interval = variant.reference_interval.resize(seq_length)
 
-                    scores = model.score_variant(
-                        interval, variant, selected_scorers, organism=organism,
-                    )
+                    if is_local(model):
+                        scores = model.score_variant(
+                            interval, variant, selected_scorers, organism=organism,
+                        )
+                    else:
+                        scores = model.score_variant(
+                            interval,
+                            variant,
+                            selected_scorers,
+                            organism=organism,
+                            merge_stranded_gene_tracks=args.merge_stranded_gene_tracks,
+                        )
 
                     df = tidy_scores(scores)
                     columns = list(df.columns)
@@ -177,6 +192,12 @@ def parse_arguments():
     )
     parser.add_argument(
         "--max-variants", type=int, default=100,
+    )
+    parser.add_argument(
+        "--merge-stranded-gene-tracks",
+        action="store_true",
+        default=False,
+        help="Merge stranded and unstranded gene tracks on the API backend (default keeps unmerged stranded rows matching local checkpoints)",
     )
     parser.add_argument("--test-fixture", default=None,
                         help="Test fixture JSON for CI testing (bypasses API)")
