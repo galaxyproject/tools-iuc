@@ -5,7 +5,6 @@ import json
 import os
 import shutil
 import tarfile
-from datetime import date
 from pathlib import Path
 
 import wget
@@ -113,7 +112,6 @@ def main():
     workdir = params["output_data"][0]["extra_files_path"]
     os.mkdir(workdir)
 
-    download_date = date.today().isoformat()
     db_value = f"{args.db_type}_{source_id(DB_paths[args.db_type])}"
 
     # output paths
@@ -135,7 +133,7 @@ def main():
         "data_tables": {
             "mapseq_db": {
                 "value": db_value,
-                "name": f"{db_name} downloaded at {download_date}",
+                "name": db_name,
                 "version": args.version,
                 "path": db_path,
             }
