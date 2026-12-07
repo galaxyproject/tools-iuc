@@ -16,6 +16,10 @@
             <option value="512">The read fails platform/vendor quality checks</option>
             <option value="1024">The read is a PCR or optical duplicate</option>
         </xml>
+        <xml name="baq_modifiers">
+            <param argument="--redo-BAQ" type="boolean" truevalue="--redo-BAQ" falsevalue="" label="Always recalculate BAQ on the fly even if found precomputed in existing BQ tag"/>
+            <param argument="--max-read-len" type="integer" value="500" label="Maximum read length acceptable for BAQ calculation" help="Variants are still called on longer reads, but they will not be passed through the BAQ method. This limit exists to prevent excessively long BAQ times and high memory usage."/>
+        </xml>
     </macros>
     <expand macro="bio_tools"/>
     <expand macro="requirements">
@@ -77,52 +81,61 @@ bcftools @EXECUTABLE@
 #else:
     --no-reference
 #end if
+-d $max_reads_per_bam
+#if $seed != 0:
+    --seed $seed
+#end if
+#set $section = $sec_pe
+$section.ignore_overlaps
+${section.skip_anomalous_read_pairs}
+
+#if str($config) != "":
+    --config '$config'
+#end if
+
+## Everything below can override --config settings
+
+## Quality settings
+#if str($quality.quality_settings) == "adjust":
+    -q $quality.minimum_mapping_quality
+    -Q $quality.minimum_base_quality
+    --max-BQ $quality.maximum_base_quality
+    --delta-BQ $quality.delta_base_quality
+    #if str($quality.baq.do_baq) != "default_baq":
+        $quality.baq.do_baq
+    #end if
+    #if str($quality.baq.do_baq) != "--no-BAQ":
+        $quality.baq.redo_baq
+        -M $quality.baq.max_read_len
+    #end if
+    -C ${section.quality.coefficient_for_downgrading}
+    ${section.quality.illumina13}
+#end if
 
 ## Indel Calling section
 #set $section = $sec_indel
 #if $section.perform_indel_calling.perform_indel_calling_selector == 'do_not_perform_indel_calling':
     --skip-indels
 #elif $section.perform_indel_calling.perform_indel_calling_selector == 'perform_indel_calling':
+    ${section.perform_indel_calling.indel_model}
+    -L ${section.perform_indel_calling.skip_indel_calling_above_sample_depth}
+    ${section.perform_indel_calling.poly_mqual}
+    --seqq-offset ${section.perform_indel_calling.seqq_offset}
+    --ambig-reads ${section.perform_indel_calling.ambig_reads}
+    --indel-bias ${section.perform_indel_calling.indel_bias}
+    --del-bias ${section.perform_indel_calling.del_bias}
+    --score-vs-ref ${section.perform_indel_calling.score_vs_ref}
+    --indel-size ${section.perform_indel_calling.indel_size}
     --open-prob ${section.perform_indel_calling.gap_open_sequencing_error_probability}
     -e ${section.perform_indel_calling.gap_extension_sequencing_error_probability}
     -h ${section.perform_indel_calling.coefficient_for_modeling_homopolymer_errors}
-    -L ${section.perform_indel_calling.skip_indel_calling_above_sample_depth}
     -m ${section.perform_indel_calling.minimum_gapped_reads_for_indel_candidates}
-    -M ${section.perform_indel_calling.max_read_len}
     -F ${section.perform_indel_calling.minimum_gapped_read_fraction}
     ${section.perform_indel_calling.gapped_read_per_sample}
     #if len( $section.perform_indel_calling.platform_list_repeat ):
         -P '${ ",".join( [ str( platform['platform_entry'] ) for platform in $section.perform_indel_calling.platform_list_repeat ] ) }'
     #end if
 #end if
-
-#if str($section.config) != "":
-    --config '$section.config'
-#end if
-${section.indels_2_0}
-${section.indels_cns}
-${section.no_indels_cns}
-${section.poly_mqual}
-
-#if str($section.seqq_offset) != "":
-    --seqq-offset ${section.seqq_offset}
-#end if
-#if $section.ambig_reads
-    --ambig-reads $section.ambig_reads
-#end if
-#if $section.indel_bias
-    --indel-bias $section.indel_bias
-#end if
-#if str($section.del_bias) != "":
-    --del-bias $section.del_bias
-#end if
-#if str($section.score_vs_ref) != "":
-    --score-vs-ref $section.score_vs_ref
-#end if
-#if $section.indel_size
-    --indel-size $section.indel_size
-#end if
-
 
 ## Filter section
 #set $section = $sec_filtering
@@ -140,19 +153,6 @@ ${section.poly_mqual}
         --skip-any-unset ${sum([int(flag) for flag in str($section.filter_by_flags.skip_any_unset).split(',')])}
     #end if
 #end if
--d ${section.max_reads_per_bam}
-$section.ignore_overlaps
-${section.skip_anomalous_read_pairs}
-
-#if str( $section.quality.quality_settings ) == "adjust":
-    $section.quality.baq
-    ${section.quality.illumina13}
-    -q ${section.quality.minimum_mapping_quality}
-    -Q ${section.quality.minimum_base_quality}
-    --max-BQ ${section.quality.maximum_base_quality}
-    --delta-BQ ${section.quality.delta_base_quality}
-    -C ${section.quality.coefficient_for_downgrading}
-#end if
 
 #if str( $section.read_groups.read_groups_selector ) == "ignore_rg":
     --ignore-RG
@@ -160,10 +160,6 @@ ${section.skip_anomalous_read_pairs}
     -G '${section.read_groups.rg_action}${read_groups_file}'
 #elif str( $section.read_groups.read_groups_selector ) == "history"
     -G '${section.read_groups.rg_action}${section.read_groups.read_groups}'
-#end if
-
-#if str($section.seed) != "0":
-    --seed ${section.seed}
 #end if
 
 #set $section = $sec_output_options
@@ -236,23 +232,82 @@ ${pasted_data}
             </when>
             <when value="none"/>
         </conditional>
+        <param argument="--max-depth" name="max_reads_per_bam" type="integer" value="250" min="0" label="Maximum number of reads per BAM input to use at any pileup position" help="Set to zero to always use all available reads, but note that a too high or no limit for this parameter can lead to long run times and, possibly, to tool failure because of too high memory usage (default=250)"/>
+        <param argument="--seed" type="integer" value="0" label="Fixed random number seed to use for sampling" help="Provide a non-zero number here to make the outcome of sampling in high read-depth regions reproducible"/>
+        <section name="sec_pe" expanded="false" title="Paired reads handling">
+            <param name="ignore_overlaps" type="boolean" truevalue="-x" falsevalue="" checked="False" label="Disable read-pair overlap detection" help="--ignore-overlaps"/>
+            <param name="skip_anomalous_read_pairs" type="boolean" truevalue="-A" falsevalue="" checked="False" label="Do not skip anomalous read pairs in variant calling" help="--count-orphans"/>
+        </section>
+        <param argument="--config" type="text" value="" optional="true" label="Platform profile" help="Specify platform profile"/>
+
+        <conditional name="quality">
+            <param name="quality_settings" type="select" label="Quality Options">
+                <option value="none" selected="True">Go with (profile) defaults</option>
+                <option value="adjust">Set base and mapping quality options</option>
+            </param>
+            <when value="adjust">
+                <param label="Minimum mapping quality" name="minimum_mapping_quality" type="integer" value="0" help="-q, --min-MQ; Skip alignments with mapQ smaller than INT. default=0"/>
+                <!-- Default changed from 13 to 1 to match bcftools 1.25 -->
+                <param name="minimum_base_quality" type="integer" value="1" label="Minimum base quality" help="-Q, --min-BQ; Skip bases with baseQ/BAQ smaller than INT. default=1"/>
+                <param name="maximum_base_quality" type="integer" value="60" label="Maximum base quality" help="--max-BQ; Limit baseQ/BAQ to no more than INT. default=60"/>
+                <param argument="delta-BQ" name="delta_base_quality" type="integer" value="30" label="Delta base quality" help="--delta-BQ; Use neighbour_qual + INT if less than qual. default=30"/>
+                <conditional name="baq">
+                    <param name="do_baq" type="select" label="Per-Base Alignment Quality (BAQ) calculation">
+                        <option value="">Go with (profile) default</option>
+                        <option value="--no-BAQ">Do not use BAQ (-B, --no-BAQ)</option>
+                        <option value="default_baq">Use BAQ in regions determined to be problematic (the default without a profile)</option>
+                        <option value="--full-BAQ">Use BAQ everywhere, not just in problematic regions (-D, --full-BAQ)</option>
+                    </param>
+                <when value="--no-BAQ" />
+                <when value="">
+                    <expand macro="baq_modifiers"/>
+                </when>
+                <when value="default_baq">
+                    <expand macro="baq_modifiers"/>
+                </when>
+                <when value="--full-BAQ">
+                    <expand macro="baq_modifiers"/>
+                </when>
+                <param name="coefficient_for_downgrading" type="integer" value="0" label="Adjust mapping quality" help="-C, --adjust-MQ; Coefficient for downgrading mapping quality. default=0"/>
+                <param name="illumina13" type="boolean" truevalue="-6" falsevalue="" checked="False" label="Illumina 1.3+ encoding" help="-6, --illumina1.3+; Quality is in the Illumina-1.3+ encoding"/>
+            </when>
+            <when value="none"/>
+        </conditional>
         <section name="sec_indel" expanded="false" title="Indel Calling">
             <conditional name="perform_indel_calling">
                 <param name="perform_indel_calling_selector" type="select" label="Perform INDEL calling">
-                    <option selected="True" value="perform_indel_calling_def">Perform INDEL calling using default options</option>
+                    <option selected="True" value="perform_indel_calling_def">Go with (profile) default options for indel calling</option>
                     <option value="perform_indel_calling">Perform INDEL calling and set advanced options</option>
                     <option value="do_not_perform_indel_calling">Do not perform INDEL calling</option>
                 </param>
-                <when value="perform_indel_calling_def"/>
+                <when value="perform_indel_calling_def">
+                    <param argument="--max-idepth" name="skip_indel_calling_above_sample_depth" type="integer" min="0" value="250" label="Skip INDEL calling if the average per-sample depth is above:" help="default: 250"/>
+                </when>
                 <when value="perform_indel_calling">
+                    <param name="indel_model" type="select" label="Indel calling model to apply">
+                        <option value="--indels-2.0">indels-2.0 calling model (short-reads only; for diploid reference consensus)</option>
+                        <option value="--indels-cns">indels-cns calling model (for diploid reference consensus)</option>
+                        <option value="--no-indels-cns" selected="true">classic calling model (most thoroughly tested)</option>
+                    </param>
+                    <param argument="--max-idepth" name="skip_indel_calling_above_sample_depth" type="integer" min="0" value="250" label="Skip INDEL calling if the average per-sample depth is above:" help="default: 250"/>
+                    <param argument="--poly-mqual" type="boolean" truevalue="--poly-mqual" falsevalue="" label="Use minimum quality within homopolymers" help="Only relevant for indels-cns model"/>
+                    <!-- min and max values of seqq-offset are taken from the mpileup.c source code -->
+                    <param argument="--seqq-offset" type="integer" min="100" max="200" value="120" label="Indel-cns tuning for indel seq-qual scores" help="Default: 120"/>
+                    <param argument="--ambig-reads" type="select" label="Ambiguous indel reads" help="What to do with ambiguous indel reads that do not span an entire short tandem repeat region: discard ambiguous reads from calling and do not increment high-quality AD depth counters (drop), exclude from calling but increment AD counters proportionally (incAD), exclude from calling and increment the first value of the AD counter (incAD0) ">
+                        <option value="drop">Drop</option>
+                        <option value="incAD">IncAD</option>
+                        <option value="incAD0">IncAD0</option>
+                    </param>
+                    <param argument="--indel-bias" type="float" min="0" value="1.0" label="Indel bias" help="Skews the indel scores up or down, trading recall (low false-negative) vs precision (low false-positive) [1.0]. In Bcftools 1.12 and earlier this parameter didn’t exist, but had an implied value of 1.0. If you are planning to do heavy filtering of variants, selecting the best quality ones only (favouring precision over recall), it is advisable to set this lower (such as 0.75) while higher depth samples or where you favour recall rates over precision may work better with a higher value such as 2.0"/>
+                    <param argument="--del-bias" type="float" value="0.0" label="Deletion bias" help="Relative likelihood of insertion to deletion; default: 0.0"/>
+                    <param argument="--score-vs-ref" type="float" value="0.0" label="Score vs ref" help="Ratio of score vs ref (1) or 2nd-best allele (0); default: 0.0"/>
+                    <param argument="--indel-size" type="integer" min="0" value="110" label="Indel size" help="Indel window size to use when assessing the quality of candidate indels. Note that although the window size approximately corresponds to the maximum indel size considered, it is not an exact threshold. Default: 110"/>
                     <param name="gap_open_sequencing_error_probability" type="integer" value="40" label="Phred-scaled gap open sequencing error probability" help="--open-prob; Reducing this value leads to more indel calls; default=40"/>
                     <param name="gap_extension_sequencing_error_probability" type="integer" value="20" label="Phred-scaled gap extension sequencing error probability" help="--ext-prob;  Reducing this value leads to longer indels. default=20"/>
                     <!-- Default changed from 100 to 500 to match bcftools 1.24 -->
                     <param name="coefficient_for_modeling_homopolymer_errors" type="integer" value="500" label="Coefficient for modeling homopolymer errors." help="--tandem-qual; default=500"/>
-                    <param name="skip_indel_calling_above_sample_depth" type="integer" value="250" label="Skip INDEL calling if the average per-sample depth is above" help="--max-idepth; default=250"/>
                     <!-- Default changed from 1 to 2 to match bcftools 1.24 -->
                     <param name="minimum_gapped_reads_for_indel_candidates" type="integer" value="2" label="Minimum gapped reads for indel candidates" help="--min-ireads; default=2"/>
-                    <param name="max_read_len" type="integer" value="500" label="Maximum read length to pass to BAQ algorithm" help="--max-read-len; default=500"/>
                     <!-- Default changed from 0.002 to 0.05 to match bcftools 1.24 -->
                     <param name="minimum_gapped_read_fraction" type="float" value="0.05" label="Minimum fraction of gapped reads" help="--gap-frac; default=0.05"/>
                     <param name="gapped_read_per_sample" type="boolean" truevalue="-p" falsevalue="" checked="False" label="Apply --min-ireads and --gap-frac values on a per-sample basis" help="--per-sample-mF;  by default both options are applied to reads pooled from all samples"/>
@@ -262,28 +317,8 @@ ${pasted_data}
                 </when>
                 <when value="do_not_perform_indel_calling"/>
             </conditional>
-            <param argument="--config" type="text" value="" optional="true" label="Platform profile" help="Specify platform profile (use '-X list' for details)"/>
-            <param name="indels_2_0" type="boolean" truevalue="--indels-2.0" falsevalue="" label="Use EXPERIMENTAL indel calling model" help="--indels-2.0; diploid reference consensus sequence"/>
-            <param name="indels_cns" type="boolean" truevalue="--indels-cns" falsevalue="" label="Use EXPERIMENTAL indel calling model with edlib" help="--indels-cns"/>
-            <param argument="--no-indels-cns" type="boolean" truevalue="--no-indels-cns" falsevalue="" label="Disable CNS mode" help="To use after a -X profile"/>
-            <param argument="--poly-mqual" type="boolean" truevalue="--poly-mqual" falsevalue="" label="Use minimum quality within homopolymers" help="(Edlib mode)"/>
-            <param argument="--seqq-offset" type="integer" value="" optional="true" label="Indel-cns tuning for indel seq-qual scores" help="Default: 120"/>
-            <param argument="--ambig-reads" type="select" optional="true" label="Ambiguous indel reads" help="What to do with ambiguous indel reads that do not span an entire short tandem repeat region: discard ambiguous reads from calling and do not increment high-quality AD depth counters (drop), exclude from calling but increment AD counters proportionally (incAD), exclude from calling and increment the first value of the AD counter (incAD0) ">
-                <option value="drop">Drop</option>
-                <option value="incAD">IncAD</option>
-                <option value="incAD0">IncAD0</option>
-            </param>
-            <param argument="--indel-bias" type="float" min="0" value="" optional="true" label="Indel bias" help="Skews the indel scores up or down, trading recall (low false-negative) vs precision (low false-positive) [1.0]. In Bcftools 1.12 and earlier this parameter didn’t exist, but had an implied value of 1.0. If you are planning to do heavy filtering of variants, selecting the best quality ones only (favouring precision over recall), it is advisable to set this lower (such as 0.75) while higher depth samples or where you favour recall rates over precision may work better with a higher value such as 2.0"/>
-            <param argument="--del-bias" type="float" value="" optional="true" label="Deletion bias" help="Relative likelihood of insertion to deletion [0.00]"/>
-            <param argument="--score-vs-ref" type="float" value="" optional="true" label="Score vs ref" help="Ratio of score vs ref (1) or 2nd-best allele (0) [0.00]"/>
-            <param argument="--indel-size" type="integer" min="0" value="" optional="true" label="Indel size" help="Indel window size to use when assessing the quality of candidate indels. Note that although the window size approximately corresponds to the maximum indel size considered, it is not an exact threshold. Default: 110"/>
         </section>
         <section name="sec_filtering" expanded="false" title="Input Filtering Options">
-            <param name="max_reads_per_bam" type="integer" value="250" min="1" label="Max reads per BAM" help="--max-depth; default=250"/>
-            <param name="ignore_overlaps" type="boolean" truevalue="-x" falsevalue="" checked="False" label="Disable read-pair overlap detection" help="--ignore-overlaps"/>
-            <param name="skip_anomalous_read_pairs" type="boolean" truevalue="-A" falsevalue="" checked="False" label="Do not skip anomalous read pairs in variant calling" help="--count-orphans"/>
-            <param name="seed" type="integer" value="0" label="Random number seed" help="--seed; Random number seed used for sampling deep regions (0 to disable)"/>
-
             <conditional name="filter_by_flags">
                 <param name="filter_flags" type="select" label="Set filter by flags">
                     <option selected="True" value="nofilter">Do not filter</option>
@@ -304,32 +339,6 @@ ${pasted_data}
                     </param>
                 </when>
                 <when value="nofilter"/>
-            </conditional>
-            <conditional name="quality">
-                <param label="Quality Options" name="quality_settings" type="select">
-                    <option value="none" selected="True">Defaults</option>
-                    <option value="adjust">Set base and mapping quality options</option>
-                </param>
-                <when value="adjust">
-                    <param name="baq" type="select" label="Per-Base Alignment Quality">
-                        <help>
---no-BAQ; BAQ is the Phred-scaled probability of a read base being misaligned. Applying this option greatly helps to reduce false SNPs caused by misalignments.
---redo-BAQ; ignore existing BQ tags
-                        </help>
-                        <option value="">Default</option>
-                        <option value="--no-BAQ">Disable BAQ (-B, --no-BAQ)</option>
-                        <option value="--full-BAQ">Apply BAQ everywhere, not just in problematic regions (-D, --full-BAQ)</option>
-                        <option value="--redo-BAQ">Recalculate BAQ on the fly, ignore existing BQs (-E, --redo-BAQ)</option>
-                    </param>
-                    <param name="illumina13" type="boolean" truevalue="-6" falsevalue="" checked="False" label="Illumina 1.3+ encoding" help="-6, --illumina1.3+; Quality is in the Illumina-1.3+ encoding"/>
-                    <param name="coefficient_for_downgrading" type="integer" value="0" label="Adjust mapping quality" help="-C, --adjust-MQ; Coefficient for downgrading mapping quality. default=0"/>
-                    <param label="Minimum mapping quality" name="minimum_mapping_quality" type="integer" value="0" help="-q, --min-MQ; Skip alignments with mapQ smaller than INT. default=0"/>
-                    <!-- Default changed from 13 to 1 to match bcftools 1.25 -->
-                    <param name="minimum_base_quality" type="integer" value="1" label="Minimum base quality" help="-Q, --min-BQ; Skip bases with baseQ/BAQ smaller than INT. default=1"/>
-                    <param name="maximum_base_quality" type="integer" value="60" label="Maximum base quality" help="--max-BQ; Limit baseQ/BAQ to no more than INT. default=60"/>
-                    <param name="delta_base_quality" type="integer" value="30" label="Delta base quality" help="--delta-BQ; Use neighbour_qual + INT if less than qual. default=30"/>
-                </when>
-                <when value="none"/>
             </conditional>
             <conditional name="read_groups">
                 <param name="read_groups_selector" type="select" label="Select read groups to include or exclude" help="--read-groups">
@@ -652,13 +661,24 @@ output gVCF blocks of homozygous REF calls, with depth (DP) ranges specified by 
 
 Generate VCF or BCF containing genotype likelihoods for one or multiple alignment (BAM or CRAM) files.
 
-This command operates similarly to the old `samtools mpileup` command but generates raw genotype likelihoods natively in VCF or BCF format. It requires an indexed reference fasta file to generate the pileups efficiently.
+This command operates similarly to the old `samtools mpileup` command but generates raw genotype likelihoods natively in VCF or BCF format.
 
-Once the `mpileup` command generates the raw likelihoods, you typically pipe the output directly into `bcftools call` to make the actual variant calls.
+Once the `mpileup` command generates the raw likelihoods, you typically use its output with `bcftools call` to make the actual variant calls.
 
-Example:
-   # See also http://samtools.github.io/bcftools/howtos/variant-calling.html
-   bcftools mpileup -Ou -f reference.fa alignments.bam | bcftools call -mv -Ob -o calls.bcf
+The most important parameters for this tool are:
+
+- Maximum number of reads per BAM input (--max-depth)
+- Platform profile (--config), and
+- if indel calling is to be performed, the Skip INDEL calling threshold (--max-idepth)
+
+By configuring these three adequately with respect to the sequencing depth of your input(s) and the sequencing platform
+you can usually already get rather reliable variant calls.
+
+If you need to configure more parameters, please be aware that for every set of options you are NOT accepting the defaults for,
+the preconfigured values in those option groups will override whatever configuration the platform profile sets for them.
+
+Regarding the available platform profiles and the settings specified through them,
+please consult the description of the `-X, --config` option in @BCFTOOLS_MANPAGE@#@EXECUTABLE@.
 
 @REGIONS_HELP@
 @TARGETS_HELP@
