@@ -80,6 +80,7 @@ spec <- matrix(c(
     "custom_design_formula", "D", 0, "logical",
     "design_formula", "G", 1, "character",
     "contrast_definition", "K", 1, "character",
+    "coefficient", "E", 1, "character",
     "count_matrix_mode", "M", 0, "logical",
     "count_matrix", "X", 1, "character"
 ), byrow = TRUE, ncol = 4)
@@ -111,6 +112,18 @@ if (!(opt$lfc_shrinkage_type %in% valid_lfc_shrinkage_types)) {
 }
 
 verbose <- is.null(opt$quiet)
+
+# a model coefficient (or a term of the design formula) to report instead of a contrast of the primary factor
+if (!is.null(opt$coefficient)) {
+    opt$coefficient <- trimws(opt$coefficient)
+    if (nchar(opt$coefficient) == 0) {
+        opt$coefficient <- NULL
+    }
+}
+if (!is.null(opt$coefficient) && !is.null(opt$many_contrasts)) {
+    cat("Error: A model coefficient cannot be combined with the output of all contrasts. Remove the coefficient or turn off the output of all contrasts.\n")
+    q(status = 1)
+}
 
 source_local <- function(fname) {
     argv <- commandArgs(trailingOnly = FALSE)
@@ -717,14 +730,59 @@ get_contrast_coefficient_name <- function(dds, contrast_factor, lvl, ref) {
     )
 }
 
-get_contrast_results <- function(dds, contrast_factor, lvl, ref, cooks_cutoff, independent_filtering, lfc_shrinkage_type, parallel) {
+# Return the name of the model coefficient to report. `coefficient` is either a name from resultsNames(dds)
+# (e.g. genotypemutant.lightlight) or a term of the design formula (e.g. genotype:light) that has exactly
+# one coefficient in the model.
+resolve_coefficient_name <- function(dds, coefficient) {
+    available_names <- resultsNames(dds)
+    if (coefficient %in% available_names) {
+        return(coefficient)
+    }
+    requested_variables <- sort(trimws(strsplit(coefficient, ":", fixed = TRUE)[[1]]))
+    term_labels <- attr(terms(design(dds)), "term.labels")
+    term_index <- which(vapply(
+        strsplit(term_labels, ":", fixed = TRUE),
+        function(term_variables) identical(sort(term_variables), requested_variables),
+        logical(1)
+    ))
+    term_names <- character(0)
+    term_not_resolvable <- FALSE
+    if (length(term_index) == 1) {
+        # The coefficients follow the columns of the model matrix; "assign" maps each column to its term.
+        # With beta priors DESeq2 uses an expanded model matrix and the columns do not line up.
+        model_matrix <- model.matrix(design(dds), data = as.data.frame(colData(dds)))
+        if (ncol(model_matrix) == length(available_names)) {
+            term_names <- available_names[attr(model_matrix, "assign") == term_index]
+        } else {
+            term_not_resolvable <- TRUE
+        }
+    }
+    if (length(term_names) == 1) {
+        if (verbose) {
+            cat(paste0("Term '", coefficient, "' resolved to model coefficient '", term_names, "'\n"))
+        }
+        return(term_names)
+    }
+    if (length(term_names) > 1) {
+        cat(paste0("Error: Term '", coefficient, "' has several model coefficients: ", paste(term_names, collapse = ", "), ". Give one of them as the coefficient.\n"))
+        q(status = 1)
+    }
+    cat(paste0("Error: Coefficient '", coefficient, "' not found in the model. Available coefficients: ", paste(available_names, collapse = ", "), "\n"))
+    cat(paste0("Terms of the design formula: ", paste(term_labels, collapse = ", "), "\n"))
+    if (term_not_resolvable) {
+        cat("A term can only be resolved to its coefficient without beta priors. Give the coefficient name.\n")
+    }
+    q(status = 1)
+}
+
+get_coefficient_results <- function(dds, coefficient_name, cooks_cutoff, independent_filtering, lfc_shrinkage_type, parallel) {
+    res <- results(
+        dds,
+        name = coefficient_name,
+        cooksCutoff = cooks_cutoff,
+        independentFiltering = independent_filtering
+    )
     if (lfc_shrinkage_type == "none") {
-        res <- results(
-            dds,
-            contrast = c(contrast_factor, lvl, ref),
-            cooksCutoff = cooks_cutoff,
-            independentFiltering = independent_filtering
-        )
         return(list(results = res, unshrunken_results = NULL))
     }
 
@@ -735,13 +793,6 @@ get_contrast_results <- function(dds, contrast_factor, lvl, ref, cooks_cutoff, i
         stop("lfcShrink type 'ashr' requires the ashr package.")
     }
 
-    coefficient_name <- get_contrast_coefficient_name(dds, contrast_factor, lvl, ref)
-    res <- results(
-        dds,
-        name = coefficient_name,
-        cooksCutoff = cooks_cutoff,
-        independentFiltering = independent_filtering
-    )
     if (verbose) {
         cat(paste0("Applying DESeq2 lfcShrink type '", lfc_shrinkage_type, "' using coefficient '", coefficient_name, "'\n"))
     }
@@ -760,6 +811,22 @@ get_contrast_results <- function(dds, contrast_factor, lvl, ref, cooks_cutoff, i
         output_res$padj <- res$padj
     }
     list(results = output_res, unshrunken_results = res)
+}
+
+get_contrast_results <- function(dds, contrast_factor, lvl, ref, cooks_cutoff, independent_filtering, lfc_shrinkage_type, parallel) {
+    if (lfc_shrinkage_type == "none") {
+        res <- results(
+            dds,
+            contrast = c(contrast_factor, lvl, ref),
+            cooksCutoff = cooks_cutoff,
+            independentFiltering = independent_filtering
+        )
+        return(list(results = res, unshrunken_results = NULL))
+    }
+
+    # lfcShrink needs a model coefficient
+    coefficient_name <- get_contrast_coefficient_name(dds, contrast_factor, lvl, ref)
+    get_coefficient_results(dds, coefficient_name, cooks_cutoff, independent_filtering, lfc_shrinkage_type, parallel)
 }
 
 get_result_output_columns <- function(lfc_shrinkage_type) {
@@ -931,6 +998,10 @@ if (verbose) cat(paste("using disperion fit type:", fit_type, "\n"))
 # run the analysis
 dds <- DESeq(dds, fitType = fit_type, betaPrior = beta_prior, minReplicatesForReplace = min_rep, parallel = parallel)
 
+if (verbose && !is.null(opt$custom_design_formula)) {
+    cat(paste0("model coefficients (resultsNames): ", paste(resultsNames(dds), collapse = ", "), "\n"))
+}
+
 # create the generic plots and leave the device open
 if (!is.null(opt$plots)) {
     if (verbose) cat("creating plots\n")
@@ -961,7 +1032,13 @@ if (!is.null(opt$vstfile)) {
 
 if (is.null(opt$many_contrasts)) {
     # Single contrast mode
-    if (!is.null(opt$custom_design_formula) && exists("custom_contrast")) {
+    if (!is.null(opt$coefficient)) {
+        # Report a model coefficient chosen by the user, e.g. an interaction term
+        coefficient_name <- resolve_coefficient_name(dds, opt$coefficient)
+        if (verbose && !is.null(opt$target_level)) {
+            cat(paste0("Note: target level '", opt$target_level, "' is not used to choose the result, coefficient '", coefficient_name, "' is reported\n"))
+        }
+    } else if (!is.null(opt$custom_design_formula) && exists("custom_contrast")) {
         # Use explicit custom contrast
         ref <- custom_contrast$reference
         lvl <- custom_contrast$target
@@ -996,21 +1073,36 @@ if (is.null(opt$many_contrasts)) {
         contrast_factor <- primary_factor
     }
 
-    contrast_results <- get_contrast_results(
-        dds,
-        contrast_factor = contrast_factor,
-        lvl = lvl,
-        ref = ref,
-        cooks_cutoff = cooks_cutoff,
-        independent_filtering = independent_filtering,
-        lfc_shrinkage_type = opt$lfc_shrinkage_type,
-        parallel = parallel
-    )
+    if (!is.null(opt$coefficient)) {
+        contrast_results <- get_coefficient_results(
+            dds,
+            coefficient_name = coefficient_name,
+            cooks_cutoff = cooks_cutoff,
+            independent_filtering = independent_filtering,
+            lfc_shrinkage_type = opt$lfc_shrinkage_type,
+            parallel = parallel
+        )
+        result_description <- paste0("coefficient ", coefficient_name)
+        title_suffix <- result_description
+    } else {
+        contrast_results <- get_contrast_results(
+            dds,
+            contrast_factor = contrast_factor,
+            lvl = lvl,
+            ref = ref,
+            cooks_cutoff = cooks_cutoff,
+            independent_filtering = independent_filtering,
+            lfc_shrinkage_type = opt$lfc_shrinkage_type,
+            parallel = parallel
+        )
+        result_description <- paste0(contrast_factor, ": ", lvl, " vs ", ref)
+        title_suffix <- paste0(primary_factor, ": ", lvl, " vs ", ref)
+    }
     res <- contrast_results$results
     unshrunken_res <- contrast_results$unshrunken_results
     if (verbose) {
         cat("summary of results\n")
-        cat(paste0(contrast_factor, ": ", lvl, " vs ", ref, "\n"))
+        cat(paste0(result_description, "\n"))
         print(summary(res))
     }
     res_sorted <- res[order(res$padj), ]
@@ -1025,7 +1117,6 @@ if (is.null(opt$many_contrasts)) {
     } else {
         threshold <- 0
     }
-    title_suffix <- paste0(primary_factor, ": ", lvl, " vs ", ref)
     if (!is.null(opt$plots)) {
         generate_specific_plots(res, threshold, title_suffix, unshrunken_res, opt$lfc_shrinkage_type)
     }
