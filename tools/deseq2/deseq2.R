@@ -258,7 +258,12 @@ if (!is.null(opt$count_matrix_mode)) {
                     cat(paste0("Error: Target level '", target_level, "' not found in factor '", factor_name, "'. Available levels: ", paste(all_levels, collapse = ", "), "\n"))
                     q(status = 1)
                 }
-                levels_to_use <- c(ref_level, target_level)
+                if (target_level == ref_level) {
+                    cat(paste0("Error: Target level and reference level are both '", ref_level, "'. Choose two different levels of factor '", factor_name, "'.\n"))
+                    q(status = 1)
+                }
+                # Keep every level so that all samples stay in the model; only the target vs reference contrast is reported
+                levels_to_use <- c(ref_level, target_level, setdiff(all_levels, c(ref_level, target_level)))
             } else {
                 other_levels <- all_levels[all_levels != ref_level]
                 levels_to_use <- c(ref_level, other_levels)
@@ -454,8 +459,13 @@ if (!is.null(opt$count_matrix_mode)) {
                     cat(paste0("Error: Target level '", target_level, "' not found in factor '", factor_name, "'. Available levels: ", paste(all_levels, collapse = ", "), "\n"))
                     q(status = 1)
                 }
-                # Explicit target: reference first, target second
-                levels_to_use <- c(ref_level, target_level)
+                if (target_level == ref_level) {
+                    cat(paste0("Error: Target level and reference level are both '", ref_level, "'. Choose two different levels of factor '", factor_name, "'.\n"))
+                    q(status = 1)
+                }
+                # Explicit target: reference first, target second, then the other levels, so that
+                # all samples stay in the model and only the target vs reference contrast is reported
+                levels_to_use <- c(ref_level, target_level, setdiff(all_levels, c(ref_level, target_level)))
             } else {
                 # Reference first, then others in order of appearance
                 other_levels <- all_levels[all_levels != ref_level]
