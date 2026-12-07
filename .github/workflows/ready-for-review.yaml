@@ -72,11 +72,30 @@ jobs:
               per_page: 100,
             });
 
-            // A commit keeps the check runs of every workflow run on it (e.g. a cancelled run and the
-            // run started by adding a label); only the newest run of each check counts.
+            // A commit keeps the check runs of every workflow run on it (e.g. a cancelled run and a
+            // later one). Only the newest run of each workflow counts. Match by workflow, not job name:
+            // pr.yaml and the always-green Fallback workflow both have "Check workflow success".
+            const staleSuites = new Set();
+            try {
+              const { data: { workflow_runs } } = await github.rest.actions.listWorkflowRunsForRepo({
+                owner, repo, head_sha: pr.head.sha, per_page: 100,
+              });
+              const latest = {};
+              for (const run of workflow_runs) {
+                if (!latest[run.workflow_id] || run.id > latest[run.workflow_id].id) latest[run.workflow_id] = run;
+              }
+              for (const run of workflow_runs) {
+                if (latest[run.workflow_id] !== run) staleSuites.add(run.check_suite_id);
+              }
+            } catch (e) {
+              console.log(`Could not list workflow runs, counting all check runs: ${e.message}`);
+            }
+            // Within a run, a re-run attempt replaces the job's earlier attempts.
             const newest = {};
             for (const r of checkRunsData.check_runs) {
-              if (!newest[r.name] || r.id > newest[r.name].id) newest[r.name] = r;
+              if (staleSuites.has(r.check_suite?.id)) continue;
+              const key = `${r.check_suite?.id}/${r.name}`;
+              if (!newest[key] || r.id > newest[key].id) newest[key] = r;
             }
 
             const relevant = Object.values(newest).filter(r =>
