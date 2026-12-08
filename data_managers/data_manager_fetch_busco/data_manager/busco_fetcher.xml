@@ -1,12 +1,15 @@
 <tool id="busco_fetcher" name="Busco" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" tool_type="manage_data" profile="24.1">
-    <description>dataset dowloader</description>
-        <macros>
+    <description>dataset downloader</description>
+    <macros>
         <token name="@TOOL_VERSION@">6.1.0</token>
-        <token name="@VERSION_SUFFIX@">1</token>
+        <token name="@VERSION_SUFFIX@">2</token>
     </macros>
     <requirements>
         <requirement type="package" version="@TOOL_VERSION@">busco</requirement>
     </requirements>
+    <required_files>
+        <include path="create_dm_json.py"/>
+    </required_files>
     <command detect_errors="exit_code"><![CDATA[
         busco
         --download_path '$out_file.extra_files_path'
@@ -14,41 +17,35 @@
             --download virus &&
         #else
             --download all_'$lineage'$datasets_version &&
+            ## 'all_<domain>_odb12' also matches the odb12.2 datasets, because
+            ## BUSCO tests the version string with a substring search, so drop
+            ## the datasets that were not asked for
+            if [ -d '$out_file.extra_files_path'/lineages ]; then
+                find '$out_file.extra_files_path'/lineages/ -mindepth 1 -maxdepth 1 -type d ! -name '*_$datasets_version' -exec rm -rf {} +;
+            fi &&
         #end if
         ## unpack faa.gz files ready to use
         ## https://gitlab.com/ezlab/busco/-/issues/789
         if [ -d '$out_file.extra_files_path'/lineages ]; then
             find '$out_file.extra_files_path'/lineages/ -name "*.faa.gz" -exec gunzip {} \;;
-        fi
-        && cp '$dmjson' '$out_file' 
+        fi &&
+        python '$__tool_directory__/create_dm_json.py'
+        --path '$out_file.extra_files_path'
+        --scope '$lineage'
+        --version '@TOOL_VERSION@'
+        --json '$out_file'
     ]]></command>
-    <configfiles>
-        <configfile name="dmjson"><![CDATA[
-#from datetime import datetime
-    {
-      "data_tables":{
-        "busco_database":[
-          {
-            "value":"${lineage}_${datasets_version}_#echo datetime.now().strftime('%Y-%m-%d-%H%M%S')#",
-            "name":"$lineage $datasets_version #echo datetime.now().strftime('%Y-%m-%d-%H%M%S')#",
-            "version":"@TOOL_VERSION@",
-            "path":"$out_file.extra_files_path"
-          }
-        ]
-      }
-    }]]>
-            </configfile>
-        </configfiles>
     <inputs>
         <param name="lineage" argument="--download" type="select" label="Select the lineage to be downloaded">
-            <option value="">All</option>
+            <option value="" selected="true">All</option>
             <option value="prokaryota_">Prokaryota</option>
             <option value="eukaryota_">Eukaryota</option>
             <option value="virus">Virus</option>
         </param>
-        <param argument="--datasets_version" type="select" label="OrthoDB version" help="By March 2025 OrthoDB 12 datasets were only available for Prokaryota (https://busco-data2.ezlab.org/v5/data/)">
-            <option value="odb10" selected="true">OrthoDB 10</option>
+        <param argument="--datasets_version" type="select" label="OrthoDB version" help="OrthoDB 12.2 is the newest release group and also the default of 'busco --download all'. Virus datasets exist only for OrthoDB 10, so this choice is ignored for viruses (https://busco-data.ezlab.org/v5/data/file_versions.tsv)">
+            <option value="odb10">OrthoDB 10</option>
             <option value="odb12">OrthoDB 12</option>
+            <option value="odb12.2" selected="true">OrthoDB 12.2</option>
         </param>
     </inputs>
     <outputs>
@@ -59,14 +56,145 @@
             <param name="lineage" value="virus"/>
             <output name="out_file">
                 <assert_contents>
-                    <has_text text="virus_odb10_"/>
-                    <has_text text="virus"/>
+                    <has_text text="busco_database"/>
+                    <!-- value: scope_odbX_creation-date_revision-digest -->
+                    <has_text_matching expression="virus_odb10_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9a-f]{8}"/>
+                    <has_text text="Virus, OrthoDB 10 (released"/>
                     <has_text text="@TOOL_VERSION@"/>
                 </assert_contents>
             </output>
         </test>
     </tests>
-    <help>This tool downloads the BUSCO databases.</help>
+    <help><![CDATA[
+**What this tool installs**
+
+BUSCO lineage datasets (the `OrthoDB <https://orthodb.org>`_ derived sets of
+near-universal single-copy orthologues) into the ``busco_database`` data table.
+One run installs one set: all lineages, the prokaryote lineages, the eukaryote
+lineages, or the virus lineages, of one OrthoDB release group.
+
+.. list-table::
+   :header-rows: 1
+
+   * - OrthoDB group
+     - Lineage datasets
+   * - ``odb10``
+     - 193: 67 eukaryote, 99 prokaryote, 27 virus
+   * - ``odb12``
+     - 497: 127 eukaryote, 370 prokaryote, no virus
+   * - ``odb12.2``
+     - 500: 130 eukaryote, 370 prokaryote, no virus (newest)
+
+The numbers and the per-dataset releases are listed in the upstream manifest,
+``https://busco-data.ezlab.org/v5/data/file_versions.tsv``.
+
+**The ``value`` is a data revision, not a download date**
+
+``value`` is ``<scope>_odb<X>_<released>_<digest>``, for example
+``prokaryota_odb12.2_2026-05-22_a1b2c3d4``:
+
+``<scope>``
+    ``all``, ``prokaryota``, ``eukaryota`` or ``virus``.
+``odb<X>``
+    The release group of the dataset names (``odb10``, ``odb12``,
+    ``odb12.2``). Note that this is a *set* version, not the OrthoDB version of
+    the data inside: ``_odb12`` datasets carry ``OrthoDB_version=12.1`` and
+    ``_odb12.2`` datasets ``OrthoDB_version=12.2`` in their ``dataset.cfg``.
+``<released>``
+    The ``creation_date`` recorded in the ``dataset.cfg`` of the installed
+    datasets, which is the release date that BUSCO assigns to a dataset (and
+    that BUSCO's own downloader compares with the upstream manifest to decide
+    whether an installed copy is up to date). A single date, or
+    ``<first>_<last>`` if the set spans several releases. With the manifest of
+    December 2026 that is:
+
+    - ``Prokaryota`` and ``Virus``: always a single date - ``2024-01-08`` for
+      odb10 (99 and 27 datasets), ``2026-05-22`` for odb12 and odb12.2 (370
+      each).
+    - ``Eukaryota``: ``2024-01-08`` for odb10 (67), ``2026-05-13`` for odb12.2
+      (130), but ``2026-05-22`` to ``2026-06-16`` for odb12 - 125 datasets
+      from 2026-05-22 plus ``acari_odb12`` (2026-06-12) and ``diptera_odb12``
+      (2026-06-16).
+    - ``All``: one date for odb10 (2024-01-08) and a range for the two mixed
+      groups, ``2026-05-22`` to ``2026-06-16`` (odb12) and ``2026-05-13`` to
+      ``2026-05-22`` (odb12.2).
+
+    The dates come from the installed ``dataset.cfg`` files, not from the
+    upstream manifest. A dataset whose ``dataset.cfg`` has no ``creation_date``
+    is still part of the digest, but does not extend the range; the tool warns
+    on stderr when that happens.
+``<digest>``
+    Short hash over the name, ``creation_date``, ``OrthoDB_version`` and
+    ``dataset_version`` of every installed dataset, plus the contents of the
+    ``placement_files/`` that BUSCO needs for ``--auto-lineage``. The placement
+    files are released on their own schedule - ``tree.eukaryota_odb12.nwk`` is
+    dated 2025-01-15 while the odb12 datasets it belongs to are from
+    2026-05-22 - so the dataset metadata does not cover them and their bytes
+    are hashed instead. The ``information/`` lists, which only
+    ``busco --list-datasets`` reads, are not part of the identity.
+
+    The digest makes the identity exact: the same upstream release gives the
+    same value on every Galaxy instance, and a re-release of any single dataset
+    gives a new one. The dates cannot do that. They only describe the oldest
+    and the newest dataset, they are build dates rather than publication dates,
+    and BUSCO already publishes sets with mixed build dates: odb12.2 is
+    2026-05-13 for the 130 eukaryote datasets and 2026-05-22 for the 370
+    prokaryote ones, and in odb12 the bulk is 2026-05-22 while ``acari_odb12``
+    (2026-06-12) and ``diptera_odb12`` (2026-06-16) were added later. A dataset
+    replaced after an install therefore usually, but not necessarily, carries a
+    date above the installed ``<last>`` - it can come from an earlier staged
+    build and fall inside the range, in which case only the digest changes.
+    That is why the digest is part of ``value`` and why it is repeated in
+    ``name``.
+
+    For the datasets, a revision is noticed when BUSCO bumps at least one of the
+    four hashed fields, which is the same assumption its own downloader makes:
+    it compares ``creation_date`` with ``file_versions.tsv`` and nothing else.
+    Changed bytes under an unchanged ``creation_date``/``dataset_version`` would
+    go unnoticed; adding the per-archive md5 of ``file_versions.tsv`` to the
+    hash would catch those too, but it would also mint a new identity whenever
+    upstream repacks identical content. Renaming a placement file without
+    changing its bytes does not change the value.
+
+A dataset name alone does **not** identify the data. BUSCO re-releases
+datasets under the unchanged ``<lineage>_odb<X>`` name and only bumps
+``creation_date``/``dataset_version``: ``acari_odb12`` and ``diptera_odb12``
+are newer than the rest of odb12, and the whole odb10 group was re-released on
+2024-01-08 after its original publication. The installed directory on this
+server is ``$GALAXY_DATA_MANAGER_DATA_PATH/busco/<value>``, so a re-release
+installs next to the previous data instead of overwriting it.
+
+``name`` holds the readable equivalent of the same information, e.g.
+``Eukaryota, OrthoDB 12 (released 2026-05-22 to 2026-06-16) [a1b2c3d4]``, with
+the digest in brackets so that two revisions sharing a date range still differ
+in the tool form. The ``version`` column holds the BUSCO version that produced
+the download layout, not the data version. Use the separate *Busco options*
+data manager to fill ``busco_database_options``, which is what the BUSCO tool
+form selects lineages from.
+
+**Selecting lineage subsets**
+
+Choosing the full set of an OrthoDB 12.2 prokaryote download installs about
+370 datasets and tens of GB; the BUSCO analysis only needs one of them. Install
+a narrower set when disk space matters, or install the whole set once and let
+all users and tools share it.
+
+**Re-installing**
+
+Each run installs a directory named after the value. Installing the same set
+again with unchanged upstream data builds the same value, so it moves the files
+over the existing ones in the same directory - which running jobs may still be
+reading - and the tables reject duplicate rows, so no second row is added (Galaxy
+logs a warning). Installing after an upstream re-release builds a new value, so
+the new data is added next to the old one and both stay selectable. To replace an
+installation, remove its row and its directory first.
+
+Rows written by data manager versions before 6.1.0+galaxy2 carry a local
+timestamp in ``value`` (and a duplicated ``__`` in the prokaryote and eukaryote
+values). They keep working, but they do not match the values written now, so
+workflows that serialized an old value need to be updated when the old row is
+removed.
+    ]]></help>
     <citations>
         <citation type="doi">10.1093/bioinformatics/btv351</citation>
     </citations>
