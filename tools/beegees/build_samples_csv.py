@@ -73,9 +73,10 @@ def link_read(filename, target, reads_dir):
 FASTQ_EXTS = ('.fastqsanger', '.fastq', '.fq')
 FASTA_EXTS = ('.fasta', '.fas', '.faa', '.fa')
 REF_COLS = ['ID', 'protein_reference_path']
-# NCBI lineage of each reference, written by gene-fetch; the summary plots use it to group by
-# phylum and order and fail if the column is absent, so a missing one is added empty
-LINEAGE_COL = 'ncbi_taxonomy'
+# Columns only gene-fetch writes, which the summary plots (multiqc_plots.R) read and fail
+# without: matched_rank (rank of the matched reference) and ncbi_taxonomy (its NCBI lineage,
+# for grouping by phylum and order). Missing ones are added empty.
+GENE_FETCH_PLOT_COLS = ['matched_rank', 'ncbi_taxonomy']
 
 
 def strip_ext(name, exts):
@@ -142,12 +143,14 @@ def resolve_references(args, sample_ids):
             err('references', f'Missing column(s) in sequence references CSV: {", ".join(missing)}'
                 f'\n  Found: {", ".join(fieldnames)}')
         rows = {r['ID']: r for r in reader}
-    if LINEAGE_COL not in fieldnames:
-        fieldnames = fieldnames + [LINEAGE_COL]
+    absent = [c for c in GENE_FETCH_PLOT_COLS if c not in fieldnames]
+    if absent:
+        fieldnames = fieldnames + absent
         for r in rows.values():
-            r[LINEAGE_COL] = ''
-        print(f'[build_samples_csv] references CSV has no {LINEAGE_COL} column: '
-              'summary plots will not be grouped by phylum and order')
+            for c in absent:
+                r[c] = ''
+        print(f'[build_samples_csv] references CSV has no {", ".join(absent)} column(s), added empty: '
+              'the summary plots will lack reference rank and phylum/order grouping')
 
     no_ref = [i for i in sample_ids if not rows.get(i, {}).get('protein_reference_path')]
     if no_ref:
