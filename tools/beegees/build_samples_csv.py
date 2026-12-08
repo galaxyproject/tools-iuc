@@ -149,7 +149,7 @@ def resolve_references(args, sample_ids):
         print(f'[build_samples_csv] references CSV has no {LINEAGE_COL} column: '
               'summary plots will not be grouped by phylum and order')
 
-    no_ref =[i for i in sample_ids if not rows.get(i, {}).get('protein_reference_path')]
+    no_ref = [i for i in sample_ids if not rows.get(i, {}).get('protein_reference_path')]
     if no_ref:
         err('references', f'No protein_reference_path given for sample(s): {", ".join(no_ref)}')
 
