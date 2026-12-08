@@ -769,6 +769,10 @@ resolve_coefficient_name <- function(dds, coefficient) {
     }
     cat(paste0("Error: Coefficient '", coefficient, "' not found in the model. Available coefficients: ", paste(available_names, collapse = ", "), "\n"))
     cat(paste0("Terms of the design formula: ", paste(term_labels, collapse = ", "), "\n"))
+    case_matches <- available_names[tolower(available_names) == tolower(coefficient)]
+    if (length(case_matches) > 0) {
+        cat(paste0("Coefficient names are case-sensitive. Did you mean '", paste(case_matches, collapse = "' or '"), "'?\n"))
+    }
     if (term_not_resolvable) {
         cat("A term can only be resolved to its coefficient without beta priors. Give the coefficient name.\n")
     }
