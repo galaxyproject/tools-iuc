@@ -20,15 +20,6 @@ def err(stage, msg):
     sys.exit(1)
 
 
-# Injected by Galaxy from the user's "ncbi" credential; deliberately not a command-line
-# argument, so the key never appears in the job's command line or parameters
-NCBI_API_KEY_ENV = 'NCBI_API_KEY'
-
-
-def ncbi_api_key():
-    return os.environ.get(NCBI_API_KEY_ENV, '').strip()
-
-
 def stage_blast_prefix(prefix, stage_dir='blast_db'):
     """Link a pre-built BLAST database, given as a name prefix, into stage_dir and return a path that exists."""
     files = glob.glob(glob.escape(prefix) + '.*')
@@ -51,19 +42,9 @@ def validate(args):
     if not os.path.isfile(args.samples_file):
         err('samples file', f'File not found: {args.samples_file}')
 
-    # ── Stage 2: reference source ──
-    if args.ref_mode == 'manual':
-        if not args.sequence_reference_file:
-            err('reference', 'ref_mode is "manual" but --sequence-reference-file was not provided')
-        if not os.path.isfile(args.sequence_reference_file):
-            err('reference', f'Sequence reference file not found: {args.sequence_reference_file}')
-    else:
-        if not args.gf_email:
-            err('gene-fetch', '--gf-email is required when ref_mode is "gene_fetch"')
-        if not ncbi_api_key():
-            err('gene-fetch', f'No NCBI API key found ({NCBI_API_KEY_ENV} is not set). '
-                'Add your key in Galaxy under User > Preferences > Manage credentials '
-                '(NCBI API Key), then rerun. Manual references do not need a key.')
+    # ── Stage 2: references (Galaxy runs always use user-provided references) ──
+    if not os.path.isfile(args.sequence_reference_file):
+        err('reference', f'Sequence reference file not found: {args.sequence_reference_file}')
 
     # ── Stage 3: fastp adapters — both or neither ──
     if bool(args.fastp_adapter_r1) != bool(args.fastp_adapter_r2):
@@ -93,6 +74,7 @@ def validate(args):
 
 # Rule resource defaults — not exposed in the Galaxy form.
 RULE_DEFAULTS = {
+    # gene-fetch never runs in Galaxy, but the Snakefile reads this entry's partition regardless
     'gene_fetch': {'mem_mb': 8192, 'threads': 4, 'partition': 'long'},
     'fastp_qc': {'mem_mb': 16384, 'threads': 4},
     'clean_headers_merge': {'mem_mb': 8192, 'threads': 1},
@@ -125,17 +107,8 @@ def parse_args():
     p.add_argument('--samples-file', default='./samples.csv')
     p.add_argument('--output-dir', default='./beegees_output')
 
-    # Reference
-    p.add_argument('--ref-mode', choices=['manual', 'gene_fetch'], default='manual')
-    p.add_argument('--sequence-reference-file', default='')
-
-    # gene-fetch (only used when --ref-mode=gene_fetch)
-    p.add_argument('--gf-email', default='')
-    p.add_argument('--gf-gene', default='coi')
-    p.add_argument('--gf-type', default='both')
-    p.add_argument('--gf-minimum-length', default='500')
-    p.add_argument('--gf-input-type', default='hierarchical')
-    p.add_argument('--gf-genbank', action='store_true')
+    # References: always user-provided in Galaxy (gene-fetch needs an NCBI API key)
+    p.add_argument('--sequence-reference-file', required=True)
 
     # fastp
     p.add_argument('--fastp-adapter-r1', default='')
@@ -195,9 +168,8 @@ def build_config(args):
         'run_name': 'galaxy_run',
         'samples_file': samples_file,
         'output_dir': os.path.abspath(args.output_dir),
-        'sequence_reference_file': (os.path.abspath(args.sequence_reference_file)
-                                    if args.sequence_reference_file else ''),
-        'run_gene_fetch': args.ref_mode == 'gene_fetch',
+        'sequence_reference_file': os.path.abspath(args.sequence_reference_file),
+        'run_gene_fetch': False,
         'fastp': {
             'adapter_r1': args.fastp_adapter_r1,
             'adapter_r2': args.fastp_adapter_r2,
@@ -239,17 +211,6 @@ def build_config(args):
         },
         'rules': RULE_DEFAULTS,
     }
-
-    if args.ref_mode == 'gene_fetch':
-        cfg['gene_fetch'] = {
-            'email': args.gf_email,
-            'api_key': ncbi_api_key(),
-            'gene': args.gf_gene,
-            'type': args.gf_type,
-            'minimum_length': args.gf_minimum_length,
-            'input_type': args.gf_input_type,
-            'genbank': args.gf_genbank,
-        }
 
     taxdump_dir = resolve_taxdump_dir(args.taxdump_dir)
     if taxdump_dir:

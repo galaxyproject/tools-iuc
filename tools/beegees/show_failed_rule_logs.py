@@ -24,9 +24,6 @@ RULE_RE = re.compile(r'^Error in rule (\S+):\s*$')
 LOG_RE = re.compile(r'^\s+log:\s+(.+?)\s+\(check log file\(s\) for error details\)\s*$')
 MAX_RULES = 5
 
-# Values that must never reach Galaxy's job stderr (stored and shared with the history)
-SECRET_ENV_VARS = ('NCBI_API_KEY',)
-
 
 def say(msg=''):
     print(msg, file=sys.stderr)
@@ -59,12 +56,6 @@ def failed_rule_logs(snakemake_log):
     return found
 
 
-def redact(text, secrets):
-    for s in secrets:
-        text = text.replace(s, '***')
-    return text
-
-
 def tail(path, n):
     with open(path, errors='replace') as fh:
         return fh.readlines()[-n:]
@@ -75,8 +66,6 @@ def main():
     p.add_argument('--snakemake-log-dir', default=os.path.join('.snakemake', 'log'))
     p.add_argument('--lines', type=int, default=50)
     args = p.parse_args()
-
-    secrets = [v for v in (os.environ.get(k, '').strip() for k in SECRET_ENV_VARS) if v]
 
     snakemake_log = latest_snakemake_log(args.snakemake_log_dir)
     if not snakemake_log:
@@ -96,7 +85,7 @@ def main():
             say(f'[BeeGees] Rule {rule} failed; last {args.lines} lines of {path}:')
             say('-' * 72)
             for line in tail(path, args.lines):
-                say(redact(line.rstrip('\n'), secrets))
+                say(line.rstrip('\n'))
             say('-' * 72)
     if len(failures) > MAX_RULES:
         say(f'[BeeGees] ... and {len(failures) - MAX_RULES} more failed rule(s).')

@@ -29,15 +29,10 @@
             --output samples.csv
             --collection-names #for $el in $reads# '${el.element_identifier}' #end for#
             --collection-paths #for $el in $reads# '${el}' #end for#
-            #if $reference_source.ref_mode == 'gene_fetch' and $reference_source.gene_fetch.input_type == 'taxid'
-            --require-taxid
-            #end if
-            #if $reference_source.ref_mode == 'manual'
-            --refs-csv '$reference_source.sequence_reference_file'
+            --refs-csv '$sequence_reference_file'
             --refs-output sequence_references.csv
-            --ref-names #for $el in $reference_source.protein_references# '${el.element_identifier}' #end for#
-            --ref-paths #for $el in $reference_source.protein_references# '${el}' #end for#
-            #end if
+            --ref-names #for $el in $protein_references# '${el.element_identifier}' #end for#
+            --ref-paths #for $el in $protein_references# '${el}' #end for#
         || { echo '[BeeGees] FAILED at step 1/3 (build_samples_csv.py): check the samples CSV, references CSV and collection element names' >&2; exit 1; };
 
         echo '[BeeGees] Step 2/3: building config.yaml' &&
@@ -47,19 +42,7 @@
         #end if
         python3 '${__tool_directory__}/build_config_yaml.py'
             --output config.yaml
-            --ref-mode '$reference_source.ref_mode'
-            #if $reference_source.ref_mode == 'manual'
             --sequence-reference-file sequence_references.csv
-            #else
-            --gf-email '$reference_source.gene_fetch.email'
-            --gf-gene '$reference_source.gene_fetch.gene'
-            --gf-type '$reference_source.gene_fetch.fetch_type'
-            --gf-minimum-length '$reference_source.gene_fetch.minimum_length'
-            --gf-input-type '$reference_source.gene_fetch.input_type'
-            #if $reference_source.gene_fetch.genbank
-            --gf-genbank
-            #end if
-            #end if
             --fastp-adapter-r1 '$fastp.adapter_r1'
             --fastp-adapter-r2 '$fastp.adapter_r2'
             --fastp-extra-args '$fastp.extra_fastp_args'
@@ -124,7 +107,7 @@
 
         <param name="samples_file" type="data" format="csv"
                label="Samples CSV"
-               help="Columns: ID, forward, [reverse], phylum, class, order, family, genus, species, [taxid]. forward/reverse are bare filenames matching files in the FASTQ collection below. The taxonomy columns are used as the expected taxonomy for taxonomic validation. A taxid column is required when gene-fetch uses the taxid input type."/>
+               help="Columns: ID, forward, [reverse], phylum, class, order, family, genus, species. forward/reverse are bare filenames matching files in the FASTQ collection below. The taxonomy columns are used as the expected taxonomy for taxonomic validation."/>
 
         <param name="reads" type="data_collection" collection_type="list"
                format="fastq,fastq.gz,fastqsanger,fastqsanger.gz"
@@ -134,53 +117,16 @@
         <param name="log_file" type="boolean" checked="false"
                label="Save Snakemake log as output"/>
 
-        <!-- ── Reference source ── -->
-        <conditional name="reference_source">
-            <param name="ref_mode" type="select" label="Reference sequence source">
-                <option value="manual" selected="true">Provide reference CSV manually</option>
-                <option value="gene_fetch">Fetch from NCBI via gene-fetch</option>
-            </param>
-            <when value="gene_fetch">
-                <section name="gene_fetch" title="gene-fetch settings" expanded="true">
-                    <param name="email" type="text" label="NCBI e-mail address">
-                        <sanitizer>
-                            <valid initial="string.printable">
-                                <remove value="&apos;"/>
-                            </valid>
-                        </sanitizer>
-                        <validator type="regex" message="Must be a valid e-mail address">[^@]+@[^@]+\.[^@]+</validator>
-                    </param>
-                    <param name="gene" type="select" label="Target gene">
-                        <option value="coi" selected="true">COI / COX1</option>
-                        <option value="rbcl">rbcL</option>
-                        <option value="matk">matK</option>
-                    </param>
-                    <param name="fetch_type" type="select" label="Sequence type to fetch">
-                        <option value="both" selected="true">Both protein and nucleotide</option>
-                        <option value="protein">Protein only</option>
-                    </param>
-                    <param name="minimum_length" type="integer" value="500" min="1"
-                           label="Minimum protein reference length (aa)"/>
-                    <param name="input_type" type="select"
-                           label="Taxonomy input type in samples CSV"
-                           help="How gene-fetch looks up each sample on NCBI. 'taxid' needs a taxid column in the samples CSV, in addition to the taxonomy columns.">
-                        <option value="hierarchical" selected="true">Hierarchical columns (phylum / class / … / species)</option>
-                        <option value="taxid">NCBI taxid column</option>
-                    </param>
-                    <param name="genbank" type="boolean" checked="true"
-                           label="Download GenBank records for retrieved references"/>
-                </section>
-            </when>
-            <when value="manual">
-                <param name="sequence_reference_file" type="data" format="csv"
-                       label="Sequence references CSV"
-                       help="Columns: ID, protein_reference_path. protein_reference_path is a bare filename matching a file in the protein reference collection below. Every sample ID needs a row."/>
-                <param name="protein_references" type="data_collection" collection_type="list"
-                       format="fasta"
-                       label="Protein reference FASTA collection (flat list)"
-                       help="Upload the protein reference FASTA files as a flat list collection. The wrapper matches filenames from the references CSV to files in this collection."/>
-            </when>
-        </conditional>
+        <!-- ── References ──
+             Galaxy runs only use user-provided references; retrieving them from NCBI with
+             gene-fetch needs an NCBI API key, which is left to the BeeGees CLI. -->
+        <param name="sequence_reference_file" type="data" format="csv"
+               label="Sequence references CSV"
+               help="Columns: ID, protein_reference_path, ncbi_taxonomy. protein_reference_path is a bare filename matching a file in the protein reference collection below. Every sample ID needs a row. The sequence_references.csv written by gene-fetch has this format."/>
+        <param name="protein_references" type="data_collection" collection_type="list"
+               format="fasta"
+               label="Protein reference FASTA collection (flat list)"
+               help="Upload the protein reference FASTA files as a flat list collection. The wrapper matches filenames from the references CSV to files in this collection."/>
 
         <!-- ── fastp ── -->
         <section name="fastp" title="fastp QC settings" expanded="false">
@@ -383,15 +329,12 @@
                 <element name="test_R2" value="test_R2.fastq.gz" ftype="fastqsanger.gz"/>
             </collection>
         </param>
-        <conditional name="reference_source">
-            <param name="ref_mode" value="manual"/>
-            <param name="sequence_reference_file" value="sequence_references.csv" ftype="csv"/>
-            <param name="protein_references">
-                <collection type="list">
-                    <element name="test_protein" value="test_protein.fasta" ftype="fasta"/>
-                </collection>
-            </param>
-        </conditional>
+        <param name="sequence_reference_file" value="sequence_references.csv" ftype="csv"/>
+        <param name="protein_references">
+            <collection type="list">
+                <element name="test_protein" value="test_protein.fasta" ftype="fasta"/>
+            </collection>
+        </param>
         <section name="taxval">
             <conditional name="blast_db_source">
                 <param name="source" value="history"/>
@@ -437,15 +380,12 @@
                 <element name="test_R2" value="test_R2.fastq.gz" ftype="fastqsanger.gz"/>
             </collection>
         </param>
-        <conditional name="reference_source">
-            <param name="ref_mode" value="manual"/>
-            <param name="sequence_reference_file" value="sequence_references.csv" ftype="csv"/>
-            <param name="protein_references">
-                <collection type="list">
-                    <element name="test_protein" value="test_protein.fasta" ftype="fasta"/>
-                </collection>
-            </param>
-        </conditional>
+        <param name="sequence_reference_file" value="sequence_references.csv" ftype="csv"/>
+        <param name="protein_references">
+            <collection type="list">
+                <element name="test_protein" value="test_protein.fasta" ftype="fasta"/>
+            </collection>
+        </param>
         <section name="taxval">
             <conditional name="blast_db_source">
                 <param name="source" value="history"/>
@@ -466,33 +406,6 @@
             <has_text text="NCBI taxonomy: using pre-installed taxdump in"/>
         </assert_stdout>
     </test>
-    <!-- gene-fetch without an NCBI credential: clear error before any network access -->
-    <test expect_failure="true">
-        <param name="analysis_name" value="test"/>
-        <param name="samples_file" value="samples.csv" ftype="csv"/>
-        <param name="reads">
-            <collection type="list">
-                <element name="test_R1" value="test_R1.fastq.gz" ftype="fastqsanger.gz"/>
-                <element name="test_R2" value="test_R2.fastq.gz" ftype="fastqsanger.gz"/>
-            </collection>
-        </param>
-        <conditional name="reference_source">
-            <param name="ref_mode" value="gene_fetch"/>
-            <section name="gene_fetch">
-                <param name="email" value="test@example.org"/>
-            </section>
-        </conditional>
-        <section name="taxval">
-            <conditional name="blast_db_source">
-                <param name="source" value="history"/>
-                <param name="blast_db_file" value="blast_db.fasta" ftype="fasta"/>
-            </conditional>
-            <param name="db_taxonomy" value="taxonomy.tsv" ftype="tabular"/>
-        </section>
-        <assert_stderr>
-            <has_text text="No NCBI API key found"/>
-        </assert_stderr>
-    </test>
 </tests>
 
     <help><![CDATA[
@@ -501,12 +414,11 @@
 It wraps the following pipeline steps:
 
 1. **fastp** — adapter trimming and QC (paired-end merge + concat, or single-end)
-2. **gene-fetch** (optional) — downloads per-sample reference sequences from NCBI
-3. **MitoGeneExtractor** — protein-guided barcode extraction across an r×s parameter sweep
-4. **fasta_cleaner** — removes human contamination (by mapping reads to the human mitogenome), AT outliers, statistical outliers, and optional custom-reference contaminants
-5. **Structural validation** — HMM + reading-frame + stop-codon checks
-6. **Taxonomic validation** — BLASTn against a local database with hierarchical taxonomic matching
-7. **MultiQC** — aggregated QC report
+2. **MitoGeneExtractor** — protein-guided barcode extraction across an r×s parameter sweep, using the reference proteins you provide
+3. **fasta_cleaner** — removes human contamination (by mapping reads to the human mitogenome), AT outliers, statistical outliers, and optional custom-reference contaminants
+4. **Structural validation** — HMM + reading-frame + stop-codon checks
+5. **Taxonomic validation** — BLASTn against a local database with hierarchical taxonomic matching
+6. **MultiQC** — aggregated QC report
 
 **Samples CSV** (the file you upload)
 
@@ -530,29 +442,29 @@ for taxonomic validation.
    sample-002,sample-002-R1.fastq.gz,sample-002-R2.fastq.gz,Arthropoda,Insecta,Lepidoptera,Nymphalidae,Vanessa,Vanessa atalanta
    sample-003,sample-003-R1.fastq.gz,sample-003-R2.fastq.gz,Arthropoda,Insecta,Diptera,Drosophilidae,Drosophila,Drosophila melanogaster
 
-*gene-fetch with taxid input*: add a ``taxid`` column with the NCBI taxid of each sample.
-The taxonomy columns are still required for taxonomic validation. Any extra columns are passed through unchanged.
-
-.. csv-table::
-   :header: ID,forward,reverse,phylum,class,order,family,genus,species,taxid
-
-   sample-003,sample-003-R1.fastq.gz,sample-003-R2.fastq.gz,Arthropoda,Insecta,Diptera,Drosophilidae,Drosophila,Drosophila melanogaster,7227
+Any extra columns are passed through unchanged.
 
 ----
 
-**NCBI API key (gene-fetch only)**
+**Reference sequences**
 
-gene-fetch needs an NCBI API key, which you create in your NCBI account settings. Galaxy does
-not ask for it on this form: add it once under **User → Preferences → Manage credentials**
-(the *NCBI API Key* entry, shared with other NCBI tools). The key is then passed to the job as
-an environment variable, so it is not stored with the job's parameters, does not appear in its
-command line, and is not shared with your history.
+MitoGeneExtractor needs a protein reference for each sample. Upload a **sequence references CSV**
+with one row per sample ID, and the protein FASTA files it names as a flat list collection.
 
-Within the job, BeeGees writes the key to its configuration file in the job's working directory
-and passes it to gene-fetch, which runs on the compute node. Galaxy administrators can see job
-working directories.
+- ``ID``: the sample ID, as in the samples CSV
+- ``protein_reference_path``: bare filename of the sample's protein FASTA in the collection
+- ``ncbi_taxonomy``: the reference's NCBI lineage, ``;``-separated, used to group the summary plots by phylum and order
 
-Requires Galaxy 25.1 or newer. Manual references do not need a key.
+.. csv-table::
+   :header: ID,protein_reference_path,ncbi_taxonomy
+
+   sample-001,carabus.fasta,Eukaryota; Metazoa; Ecdysozoa; Arthropoda; Hexapoda; Insecta; Pterygota; Coleoptera; Carabidae; Carabus
+
+The ``sequence_references.csv`` and protein FASTA files written by
+`gene-fetch <https://github.com/bge-barcoding/gene_fetch>`_ have this format and can be uploaded
+directly. This Galaxy tool does not run gene-fetch itself, because that needs a personal NCBI
+API key. For large numbers of samples, run the BeeGees command-line pipeline, which can retrieve
+references with gene-fetch as part of the run.
 
 ----
 
