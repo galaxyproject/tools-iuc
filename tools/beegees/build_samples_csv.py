@@ -21,6 +21,7 @@ Usage:
 import argparse
 import csv
 import os
+import re
 import sys
 
 REQUIRED_COLS = {
@@ -72,6 +73,9 @@ def link_read(filename, target, reads_dir):
 FASTQ_EXTS = ('.fastqsanger', '.fastq', '.fq')
 FASTA_EXTS = ('.fasta', '.fas', '.faa', '.fa')
 REF_COLS = ['ID', 'protein_reference_path']
+# NCBI lineage of each reference, written by gene-fetch; the summary plots use it to group by
+# phylum and order and fail if the column is absent, so a missing one is added empty
+LINEAGE_COL = 'ncbi_taxonomy'
 
 
 def strip_ext(name, exts):
@@ -92,8 +96,19 @@ def build_path_map(names, paths, exts):
     return exact, stems
 
 
+def base_name(path):
+    """File name without any directory part, for '/' and '\\' separators alike.
+
+    Users name files, not paths: Galaxy decides where datasets live. A path written
+    by another tool on the user's own machine (e.g. gene-fetch's protein_reference_path)
+    is reduced to its file name and looked up in the collection like any other name.
+    """
+    return re.split(r'[\\/]', path.strip())[-1]
+
+
 def resolve_file(filename, label, path_map, stem_map, exts, link_dir, collection):
     """Find filename in a collection and return a symlink to it under link_dir."""
+    filename = base_name(filename)
     if filename in path_map:
         return link_read(filename, path_map[filename], link_dir)
     # Galaxy collections often drop extensions (test_R1 vs test_R1.fastq.gz)
@@ -127,8 +142,14 @@ def resolve_references(args, sample_ids):
             err('references', f'Missing column(s) in sequence references CSV: {", ".join(missing)}'
                 f'\n  Found: {", ".join(fieldnames)}')
         rows = {r['ID']: r for r in reader}
+    if LINEAGE_COL not in fieldnames:
+        fieldnames = fieldnames + [LINEAGE_COL]
+        for r in rows.values():
+            r[LINEAGE_COL] = ''
+        print(f'[build_samples_csv] references CSV has no {LINEAGE_COL} column: '
+              'summary plots will not be grouped by phylum and order')
 
-    no_ref = [i for i in sample_ids if not rows.get(i, {}).get('protein_reference_path')]
+    no_ref =[i for i in sample_ids if not rows.get(i, {}).get('protein_reference_path')]
     if no_ref:
         err('references', f'No protein_reference_path given for sample(s): {", ".join(no_ref)}')
 
