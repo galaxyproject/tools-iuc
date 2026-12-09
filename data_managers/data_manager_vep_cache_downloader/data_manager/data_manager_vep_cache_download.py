@@ -35,13 +35,13 @@ def main():
         'data_tables': {
             'vep_versioned_annotation_cache': [
                 {
-                    'value': params['param_dict']['file_name'].strip(".tar.gz"),
+                    'value': params['param_dict']['file_name'].removesuffix(".tar.gz"),
                     'dbkey': params['param_dict']['dbkey'],
                     'version': version,
                     'cachetype': cache_type,
                     'name': display_name,
                     'species': species,
-                    'path': './%s' % params['param_dict']['file_name'].strip(".tar.gz")
+                    'path': './%s' % params['param_dict']['file_name'].removesuffix(".tar.gz")
                 }
             ]
         }
