@@ -10,9 +10,13 @@ Usage:
 import argparse
 import glob
 import os
+import re
 import sys
 
 import yaml
+
+
+IUPAC_NUCLEOTIDES = re.compile(r'[ACGTURYSWKMBDHVN]+', re.IGNORECASE)
 
 
 def err(stage, msg):
@@ -46,9 +50,13 @@ def validate(args):
     if not os.path.isfile(args.sequence_reference_file):
         err('reference', f'Sequence reference file not found: {args.sequence_reference_file}')
 
-    # ── Stage 3: fastp adapters — both or neither ──
+    # ── Stage 3: fastp adapters — both or neither, nucleotide codes only ──
     if bool(args.fastp_adapter_r1) != bool(args.fastp_adapter_r2):
         err('fastp', 'Provide both --fastp-adapter-r1 and --fastp-adapter-r2, or neither')
+    # The form validates this too; checked again because BeeGees puts adapters in a shell command unquoted
+    for name, seq in (('R1', args.fastp_adapter_r1), ('R2', args.fastp_adapter_r2)):
+        if seq and not IUPAC_NUCLEOTIDES.fullmatch(seq):
+            err('fastp', f'{name} adapter may only contain IUPAC nucleotide codes (ACGTURYSWKMBDHVN)')
 
     # ── Stage 4: barcode recovery ──
     if not args.br_r:
@@ -113,7 +121,6 @@ def parse_args():
     # fastp
     p.add_argument('--fastp-adapter-r1', default='')
     p.add_argument('--fastp-adapter-r2', default='')
-    p.add_argument('--fastp-extra-args', default='')
 
     # Downsampling
     p.add_argument('--downsampling-enabled', action='store_true')
@@ -173,7 +180,8 @@ def build_config(args):
         'fastp': {
             'adapter_r1': args.fastp_adapter_r1,
             'adapter_r2': args.fastp_adapter_r2,
-            'extra_fastp_args': args.fastp_extra_args,
+            # Not offered in Galaxy: BeeGees pastes it into the shell command as is
+            'extra_fastp_args': '',
         },
         'downsampling': {
             'enabled': args.downsampling_enabled,
