@@ -67,8 +67,11 @@ def validate(args):
         err('barcode recovery', f'--br-t must be between 0 and 1, got {args.br_t}')
 
     # ── Stage 5: fasta_cleaner ──
-    if args.fc_reference_dir and not os.path.exists(args.fc_reference_dir):
-        err('fasta_cleaner', f'Reference filter path not found: {args.fc_reference_dir}')
+    # The reference-based filter needs a directory of <ID>_reference.fasta files
+    if args.fc_reference_dir:
+        if not os.path.isdir(args.fc_reference_dir):
+            err('fasta_cleaner', f'Reference filter directory not found: {args.fc_reference_dir}')
+        args.fc_reference_dir = os.path.abspath(args.fc_reference_dir)
 
     # ── Stage 6: taxonomic validation ──
     if not os.path.exists(args.tv_blast_db):
@@ -139,7 +142,7 @@ def parse_args():
     p.add_argument('--fc-at-mode', default='absolute')
     p.add_argument('--fc-outlier-percentile', type=float, default=90.0)
     p.add_argument('--fc-reference-dir', default=None)
-    p.add_argument('--fc-reference-filter-mode', default='remove_similar')
+    p.add_argument('--fc-reference-filter-mode', default='remove_similar', choices=['remove_similar', 'keep_similar'])
 
     # Structural validation
     p.add_argument('--sv-target', default='cox1')
@@ -201,6 +204,7 @@ def build_config(args):
             'at_difference': args.fc_at_difference,
             'at_mode': args.fc_at_mode,
             'outlier_percentile': args.fc_outlier_percentile,
+            # null switches the reference-based filter (step 4) off
             'reference_dir': args.fc_reference_dir,
             'reference_filter_mode': args.fc_reference_filter_mode,
         },

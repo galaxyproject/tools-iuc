@@ -33,6 +33,12 @@
             --refs-output sequence_references.csv
             --ref-names #for $el in $protein_references# '${el.element_identifier}' #end for#
             --ref-paths #for $el in $protein_references# '${el}' #end for#
+            #if $fasta_cleaner.reference_filter.use_ref_filter == 'true'
+            --filter-refs-csv '$fasta_cleaner.reference_filter.filter_reference_file'
+            --filter-ref-names #for $el in $fasta_cleaner.reference_filter.filter_references# '${el.element_identifier}' #end for#
+            --filter-ref-paths #for $el in $fasta_cleaner.reference_filter.filter_references# '${el}' #end for#
+            --filter-refs-dir reference_filter
+            #end if
         || { echo '[BeeGees] FAILED at step 1/3 (build_samples_csv.py): check the samples CSV, references CSV and collection element names' >&2; exit 1; };
 
         echo '[BeeGees] Step 2/3: building config.yaml' &&
@@ -59,7 +65,7 @@
             --fc-at-mode '$fasta_cleaner.at_mode'
             --fc-outlier-percentile '$fasta_cleaner.outlier_percentile'
             #if $fasta_cleaner.reference_filter.use_ref_filter == 'true'
-            --fc-reference-dir '$fasta_cleaner.reference_filter.reference_dir'
+            --fc-reference-dir reference_filter
             --fc-reference-filter-mode '$fasta_cleaner.reference_filter.reference_filter_mode'
             #end if
             --sv-target '$structural_validation.target'
@@ -204,12 +210,16 @@
                     <option value="true">Yes</option>
                 </param>
                 <when value="true">
-                    <param name="reference_dir" type="data" format="fasta"
-                           label="Reference FASTA for filtering"
-                           help="Single FASTA file used as the reference directory source."/>
+                    <param name="filter_reference_file" type="data" format="csv"
+                           label="Filter references CSV"
+                           help="Columns: ID, filter_reference_path. filter_reference_path names a DNA FASTA in the filter reference collection below; only the file name is used. Every sample ID needs a row: when the filter is on, BeeGees drops samples without a reference."/>
+                    <param name="filter_references" type="data_collection" collection_type="list"
+                           format="fasta"
+                           label="Filter reference FASTA collection (flat list)"
+                           help="DNA sequences (not proteins), such as a known contaminant or the expected species, depending on the filter mode. Several samples can use the same file."/>
                     <param name="reference_filter_mode" type="select" label="Filter mode">
                         <option value="remove_similar" selected="true">Remove similar to reference (contaminant removal)</option>
-                        <option value="keep_similar">Keep similar to reference (outlier removal)</option>
+                        <option value="keep_similar">Keep similar to reference (keep the expected species)</option>
                     </param>
                 </when>
                 <when value="false"/>
@@ -460,6 +470,62 @@
             <has_text text="resolved 1 protein reference(s)"/>
         </assert_stdout>
     </test>
+    <!-- Reference-based filter: the human mitogenome (as packaged with BeeGees) as a contaminant
+         reference. The test reads do not map to it, so the barcode is still recovered. Also
+         covers the optional Snakemake log output. -->
+    <test expect_num_outputs="10">
+        <param name="analysis_name" value="test"/>
+        <param name="samples_file" value="samples.csv" ftype="csv"/>
+        <param name="reads">
+            <collection type="list">
+                <element name="test_R1" value="test_R1.fastq.gz" ftype="fastqsanger.gz"/>
+                <element name="test_R2" value="test_R2.fastq.gz" ftype="fastqsanger.gz"/>
+            </collection>
+        </param>
+        <param name="log_file" value="true"/>
+        <param name="sequence_reference_file" value="sequence_references.csv" ftype="csv"/>
+        <param name="protein_references">
+            <collection type="list">
+                <element name="test_protein" value="test_protein.fasta" ftype="fasta"/>
+            </collection>
+        </param>
+        <section name="fasta_cleaner">
+            <conditional name="reference_filter">
+                <param name="use_ref_filter" value="true"/>
+                <param name="filter_reference_file" value="filter_references.csv" ftype="csv"/>
+                <param name="filter_references">
+                    <collection type="list">
+                        <element name="human_mitogenome" value="human_mitogenome.fasta" ftype="fasta"/>
+                    </collection>
+                </param>
+                <param name="reference_filter_mode" value="remove_similar"/>
+            </conditional>
+        </section>
+        <section name="taxval">
+            <conditional name="blast_db_source">
+                <param name="source" value="history"/>
+                <param name="blast_db_file" value="blast_db.fasta" ftype="fasta"/>
+            </conditional>
+            <param name="db_taxonomy" value="taxonomy.tsv" ftype="tabular"/>
+        </section>
+        <section name="reporting">
+            <param name="ncbi_taxonomy" value="test_taxdump"/>
+        </section>
+        <output name="barcoding_outcome" ftype="tabular">
+            <assert_contents>
+                <has_line_matching expression="^test\t.*"/>
+            </assert_contents>
+        </output>
+        <output name="log_out" ftype="txt">
+            <assert_contents>
+                <has_text text="reference_filter_merge"/>
+                <has_text text="reference_filter_concat"/>
+            </assert_contents>
+        </output>
+        <assert_stdout>
+            <has_text text="resolved 1 filter reference(s) into reference_filter/"/>
+        </assert_stdout>
+    </test>
 </tests>
 
     <help><![CDATA[
@@ -469,7 +535,7 @@ It wraps the following pipeline steps:
 
 1. **fastp** — adapter trimming and QC (paired-end merge + concat, or single-end)
 2. **MitoGeneExtractor** — protein-guided barcode extraction across an r×s parameter sweep, using the reference proteins you provide
-3. **fasta_cleaner** — removes human contamination (by mapping reads to the human mitogenome), AT outliers, statistical outliers, and optional custom-reference contaminants
+3. **fasta_cleaner** — removes human contamination (by mapping reads to the human mitogenome), AT outliers, statistical outliers, and optionally reads matching (or not matching) a per-sample DNA reference
 4. **Structural validation** — HMM + reading-frame + stop-codon checks
 5. **Taxonomic validation** — BLASTn against a local database with hierarchical taxonomic matching
 6. **MultiQC** — aggregated QC report
@@ -528,6 +594,44 @@ The ``sequence_references.csv`` and protein FASTA files written by
 also fills in ``ncbi_taxonomy``. This Galaxy tool does not run gene-fetch itself, because that needs
 a personal NCBI API key. For large numbers of samples, run the BeeGees command-line pipeline, which
 can retrieve references with gene-fetch as part of the run.
+
+----
+
+**Filter references** (optional reference-based filter)
+
+The reference-based filter (sequence cleaning step 4) maps each sample's extracted reads to a
+DNA reference with BWA, then:
+
+- *Remove similar* drops reads that map, to remove a known contaminant (for example a host or
+  parasite).
+- *Keep similar* keeps only reads that map, to keep the expected species.
+
+To use it, upload a **filter references CSV** and the DNA FASTA files it names as a flat list
+collection. These are DNA sequences, not the protein references used for barcode recovery.
+
+- ``ID``: the sample ID, as in the samples CSV
+- ``filter_reference_path``: the file name of the sample's DNA FASTA in the collection. As for
+  protein references, only the file name is used.
+
+Every sample needs a row: when the filter is on, BeeGees keeps only the samples it could filter,
+so a sample without a reference would get no barcode.
+
+- Several samples can use the same file, for example one host or lab contaminant shared by
+  many samples. Upload it once; the wrapper links it for each sample.
+- A filter reference can contain several sequences (multi-FASTA). With *Remove similar*, reads
+  matching any of them are removed, so one file can hold all known contaminants.
+- If only some samples need filtering, either give all samples the shared contaminant file (with
+  *Remove similar*, samples that do not contain it lose nothing), or run the other samples in a
+  separate job with the filter off.
+
+.. csv-table::
+   :header: ID,filter_reference_path
+
+   sample-001,shared_contaminants.fasta
+   sample-002,shared_contaminants.fasta
+   sample-003,sample-003_host_COI.fasta
+
+The filter is off by default; the filter references are only needed when it is switched on.
 
 ----
 

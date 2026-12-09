@@ -18,6 +18,13 @@ Usage:
         [--refs-csv    /path/to/user_sequence_references.csv
          --ref-names   name1 ...  --ref-paths  /abs/path1 ...
          --refs-output sequence_references.csv  --refs-dir  references]
+        [--filter-refs-csv  /path/to/user_filter_references.csv
+         --filter-ref-names name1 ...  --filter-ref-paths /abs/path1 ...
+         --filter-refs-dir  reference_filter]
+
+The optional filter references are DNA FASTAs for the reference-based filter
+(fasta_cleaner step 4). They are linked as <filter-refs-dir>/<ID>_reference.fasta,
+the name BeeGees looks for in its reference_dir.
 """
 
 import argparse
@@ -73,7 +80,6 @@ def link_dataset(target, link_dir, stem, ext):
 
 FASTQ_EXTS = ('.fastqsanger', '.fastq', '.fq')
 FASTA_EXTS = ('.fasta', '.fas', '.faa', '.fa')
-REF_COLS = ['ID', 'protein_reference_path']
 # Columns only gene-fetch writes, which the summary plots (multiqc_plots.R) read and fail
 # without: matched_rank (rank of the matched reference) and ncbi_taxonomy (its NCBI lineage,
 # for grouping by phylum and order). Missing ones are added empty.
@@ -126,24 +132,38 @@ def resolve_file(filename, label, path_map, stem_map, exts, collection, link_dir
         f'  Available: {", ".join(sorted(path_map))}')
 
 
-def resolve_references(args, sample_ids):
-    """Write a sequence references CSV whose protein_reference_path points to collection datasets."""
-    if len(args.ref_names) != len(args.ref_paths):
-        err('references',
-            f'--ref-names ({len(args.ref_names)}) and '
-            f'--ref-paths ({len(args.ref_paths)}) have different counts')
-    path_map, stem_map = build_path_map(args.ref_names, args.ref_paths, FASTA_EXTS)
+def read_reference_csv(csv_path, names, paths, path_col, sample_ids, stage, what, missing_hint=''):
+    """Read a per-sample references CSV (ID, <path_col>, ...) and its collection.
 
-    if not os.path.isfile(args.refs_csv):
-        err('references', f'File not found: {args.refs_csv}')
-    with open(args.refs_csv, newline='') as f:
+    Every sample needs a row with a non-empty path_col. Returns the CSV's field
+    names, its rows keyed by ID, and the collection's name and stem maps.
+    """
+    if len(names) != len(paths):
+        err(stage, f'{what} collection: {len(names)} names but {len(paths)} paths')
+    path_map, stem_map = build_path_map(names, paths, FASTA_EXTS)
+
+    if not os.path.isfile(csv_path):
+        err(stage, f'File not found: {csv_path}')
+    with open(csv_path, newline='') as f:
         reader = csv.DictReader(f)
         fieldnames = reader.fieldnames or []
-        missing = [c for c in REF_COLS if c not in fieldnames]
+        missing = [c for c in ('ID', path_col) if c not in fieldnames]
         if missing:
-            err('references', f'Missing column(s) in sequence references CSV: {", ".join(missing)}'
+            err(stage, f'Missing column(s) in {what} CSV: {", ".join(missing)}'
                 f'\n  Found: {", ".join(fieldnames)}')
         rows = {r['ID']: r for r in reader}
+
+    no_ref = [i for i in sample_ids if not (rows.get(i, {}).get(path_col) or '').strip()]
+    if no_ref:
+        err(stage, f'No {path_col} given for sample(s): {", ".join(no_ref)}' + missing_hint)
+    return fieldnames, rows, path_map, stem_map
+
+
+def resolve_references(args, sample_ids):
+    """Write a sequence references CSV whose protein_reference_path points to collection datasets."""
+    fieldnames, rows, path_map, stem_map = read_reference_csv(
+        args.refs_csv, args.ref_names, args.ref_paths, 'protein_reference_path',
+        sample_ids, 'references', 'sequence references')
     absent = [c for c in GENE_FETCH_PLOT_COLS if c not in fieldnames]
     if absent:
         fieldnames = fieldnames + absent
@@ -152,10 +172,6 @@ def resolve_references(args, sample_ids):
                 r[c] = ''
         print(f'[build_samples_csv] references CSV has no {", ".join(absent)} column(s), added empty: '
               'the summary plots will lack reference rank and phylum/order grouping')
-
-    no_ref = [i for i in sample_ids if not rows.get(i, {}).get('protein_reference_path')]
-    if no_ref:
-        err('references', f'No protein_reference_path given for sample(s): {", ".join(no_ref)}')
 
     os.makedirs(args.refs_dir, exist_ok=True)
     out_rows = []
@@ -178,6 +194,33 @@ def resolve_references(args, sample_ids):
     print(f'[build_samples_csv] resolved {len(out_rows)} protein reference(s) to {args.refs_output}')
 
 
+def resolve_filter_references(args, sample_ids):
+    """Link each sample's filter reference as <filter_refs_dir>/<ID>_reference.fasta.
+
+    When the filter is on, BeeGees passes on only the samples it could filter, so
+    a sample without a reference would get no barcode: every sample needs one.
+    """
+    _, rows, path_map, stem_map = read_reference_csv(
+        args.filter_refs_csv, args.filter_ref_names, args.filter_ref_paths, 'filter_reference_path',
+        sample_ids, 'filter references', 'filter references',
+        missing_hint='. When the filter is on, BeeGees drops samples without a filter reference, '
+                     'so they would get no barcode. Give them a reference (with "Remove similar", '
+                     'a shared contaminant file is fine for all samples), or run them in a '
+                     'separate job with the filter off.')
+
+    os.makedirs(args.filter_refs_dir, exist_ok=True)
+    for sid in sample_ids:
+        link = resolve_file(
+            rows[sid]['filter_reference_path'], f'sample {sid} filter reference',
+            path_map, stem_map, FASTA_EXTS, 'filter reference',
+            args.filter_refs_dir, f'{sid}_reference', '.fasta')
+        # BeeGees looks for exactly <ID>_reference.fasta, so the file must not be gzipped
+        if link.endswith('.gz'):
+            err('filter references', f'sample {sid}: the filter reference must be an uncompressed FASTA')
+
+    print(f'[build_samples_csv] resolved {len(sample_ids)} filter reference(s) into {args.filter_refs_dir}/')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--samples-csv', required=True)
@@ -191,6 +234,11 @@ def main():
     parser.add_argument('--ref-names', nargs='*', default=[])
     parser.add_argument('--ref-paths', nargs='*', default=[])
     parser.add_argument('--refs-dir', default='references')
+    # Filter references CSV + DNA FASTA collection (reference-based filter)
+    parser.add_argument('--filter-refs-csv', default=None)
+    parser.add_argument('--filter-ref-names', nargs='*', default=[])
+    parser.add_argument('--filter-ref-paths', nargs='*', default=[])
+    parser.add_argument('--filter-refs-dir', default='reference_filter')
     args = parser.parse_args()
 
     # ── Stage 1: input file exists ──
@@ -283,6 +331,8 @@ def main():
 
     if args.refs_csv:
         resolve_references(args, ids)
+    if args.filter_refs_csv:
+        resolve_filter_references(args, ids)
 
 
 if __name__ == '__main__':
