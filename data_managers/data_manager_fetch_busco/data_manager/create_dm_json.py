@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 
 # lineage parameter value -> (scope in the data table value, label in the name)
@@ -35,7 +36,33 @@ SCOPES = {
     "virus": ("virus", "Virus"),
 }
 
+# <lineage>_odb<X>, the name of a lineage dataset directory
 ODB_VERSION_RE = re.compile(r"_odb(\d+(?:\.\d+)*)$")
+# <kind>.<domain>_odb<X>.<date>.<ext>, the name BUSCO gives a downloaded placement file
+PLACEMENT_VERSION_RE = re.compile(r"_odb(\d+(?:\.\d+)?)\.\d{4}-\d{2}-\d{2}\.")
+
+
+def prune(path, datasets_version):
+    """Remove the downloaded datasets and placement files of other OrthoDB groups.
+
+    BUSCO selects the files of a set with a substring test, so
+    'all_prokaryota_odb12' also downloads the odb12.2 lineages and placement
+    files. They are not part of the requested set and must not enter its
+    identity.
+    """
+    lineages_dir = os.path.join(path, "lineages")
+    if os.path.isdir(lineages_dir):
+        for entry in os.listdir(lineages_dir):
+            match = ODB_VERSION_RE.search(entry)
+            entry_path = os.path.join(lineages_dir, entry)
+            if os.path.isdir(entry_path) and (not match or "odb" + match.group(1) != datasets_version):
+                shutil.rmtree(entry_path)
+    placement_dir = os.path.join(path, "placement_files")
+    if os.path.isdir(placement_dir):
+        for name in os.listdir(placement_dir):
+            match = PLACEMENT_VERSION_RE.search(name)
+            if match and "odb" + match.group(1) != datasets_version:
+                os.remove(os.path.join(placement_dir, name))
 
 
 def read_dataset_cfg(path):
@@ -61,9 +88,6 @@ def collect(lineages_dir):
         return []
     datasets = []
     for entry in sorted(os.listdir(lineages_dir)):
-        # BUSCO renames a superseded copy of a dataset to <dataset>.old[.<date>]
-        if entry.endswith(".old") or ".old." in entry:
-            continue
         cfg_path = os.path.join(lineages_dir, entry, "dataset.cfg")
         if not os.path.isfile(cfg_path):
             continue
@@ -118,20 +142,13 @@ def revision_digest(datasets, path):
     return digest.hexdigest()[:8]
 
 
-def odb_versions(datasets):
-    """Return the sorted OrthoDB dataset versions encoded in the dataset names."""
-    versions = set()
-    for name, _, _, _ in datasets:
-        match = ODB_VERSION_RE.search(name)
-        if match:
-            versions.add(match.group(1))
-    return sorted(versions)
-
-
 def main():
     parser = argparse.ArgumentParser(description="Write the busco_database data manager JSON")
     parser.add_argument("--path", required=True, help="BUSCO download directory (extra_files_path)")
     parser.add_argument("--scope", required=True, help="value of the lineage parameter")
+    parser.add_argument(
+        "--datasets-version", required=True, help="OrthoDB group of the requested set, e.g. odb12.2"
+    )
     parser.add_argument("--version", required=True, help="BUSCO version (data table 'version' column)")
     parser.add_argument("--json", required=True, help="output file for the data manager JSON")
     args = parser.parse_args()
@@ -141,19 +158,14 @@ def main():
     except KeyError:
         sys.exit("Unknown lineage selection '%s'" % args.scope)
 
+    prune(args.path, args.datasets_version)
     lineages_dir = os.path.join(args.path, "lineages")
     datasets = collect(lineages_dir)
     if not datasets:
-        sys.exit("No BUSCO dataset with a dataset.cfg found in %s" % lineages_dir)
+        sys.exit("No %s BUSCO dataset with a dataset.cfg found in %s" % (args.datasets_version, lineages_dir))
 
-    versions = odb_versions(datasets)
-    if versions:
-        # more than one version can only happen if a download mixed them
-        odb_label = "OrthoDB %s" % ", ".join(versions)
-        odb_part = "odb%s" % "-".join(versions)
-    else:
-        odb_label = "OrthoDB version unknown"
-        odb_part = "unknown-odb"
+    odb_part = args.datasets_version
+    odb_label = "OrthoDB %s" % args.datasets_version[len("odb"):]
 
     dates = sorted({record[1] for record in datasets if record[1] != "-"})
     undated = [record[0] for record in datasets if record[1] == "-"]
