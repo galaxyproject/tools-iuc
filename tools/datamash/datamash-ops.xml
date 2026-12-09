@@ -3,14 +3,41 @@
     <macros>
         <import>macros.xml</import>
     </macros>
-    <expand macro="requirements" />
+    <expand macro="requirements">
+        <!-- GNU sort for the explicit sort below; the datamash container only has BusyBox sort -->
+        <requirement type="package" version="9.12">coreutils</requirement>
+    </expand>
     <expand macro="stdio" />
     <command>
         <![CDATA[
+            ## Sort here instead of passing --sort to datamash. datamash --sort runs whatever 'sort' is on the PATH
+            ## without a buffer size, which is BusyBox sort (whole input in memory) in the datamash container and,
+            ## for GNU sort, a buffer sized from the node's free memory rather than the job's memory. Give GNU sort
+            ## half the job's memory, leaving the rest to datamash, which runs concurrently. These are the sort
+            ## options datamash itself uses: stable, C locale, the grouping columns as keys.
+            #if $need_sort and str($grouping) != ''
+                #set $sort_keys = ' '.join('-k%s,%s' % (c, c) for c in str($grouping).split(',') if c)
+                #set $sort_sep = ',' if $in_file.ext == 'csv' else '\t'
+                (
+                    #if $header_in
+                        head -n 1 '$in_file' &&
+                        tail -n +2 '$in_file' |
+                    #end if
+                    LC_ALL=C sort -s
+                        #if $ignore_case
+                            -f
+                        #end if
+                        -t '$sort_sep'
+                        \${GALAXY_MEMORY_MB:+-S \$((GALAXY_MEMORY_MB / 2))M}
+                        $sort_keys
+                    #if not $header_in
+                        < '$in_file'
+                    #end if
+                ) |
+            #end if
             datamash
                 $header_in
                 $header_out
-                $need_sort
                 $print_full_line
                 $ignore_case
                 $narm
@@ -22,7 +49,10 @@
                     ${oper.op_name}
                     ${oper.op_column}
                 #end for
-                < $in_file > '$out_file'
+                #if not ($need_sort and str($grouping) != '')
+                    < '$in_file'
+                #end if
+                > '$out_file'
           ]]>
     </command>
     <expand macro="inputs_outputs">
@@ -143,6 +173,26 @@
                     <has_line_matching expression="NL\t177.5"/>
                 </assert_contents>
             </output>
+        </test>
+        <test><!-- sorting without a header line, on two columns, ignoring case; collapse keeps the input order within a group, so it needs a stable sort -->
+            <param name="in_file" value="group_sort_ignore_case_input.tsv" ftype="tabular" />
+            <param name="grouping" value="1,2" />
+            <param name="header_in" value="false" />
+            <param name="need_sort" value="true" />
+            <param name="ignore_case" value="true" />
+            <repeat name="operations">
+                <param name="op_name" value="count" />
+                <param name="op_column" value="3" />
+            </repeat>
+            <repeat name="operations">
+                <param name="op_name" value="sum" />
+                <param name="op_column" value="3" />
+            </repeat>
+            <repeat name="operations">
+                <param name="op_name" value="collapse" />
+                <param name="op_column" value="4" />
+            </repeat>
+            <output name="out_file" file="group_sort_ignore_case_output.tsv" ftype="tabular" />
         </test>
     </tests>
     <help>
