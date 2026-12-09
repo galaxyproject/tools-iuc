@@ -214,7 +214,7 @@ def build_config(args):
         },
         'taxonomic_validation': {
             'blast_db': os.path.abspath(args.tv_blast_db),
-            'db_taxonomy': args.tv_db_taxonomy,
+            'db_taxonomy': os.path.abspath(args.tv_db_taxonomy),
             'taxval_rank': args.tv_taxval_rank,
             'expected_taxonomy': samples_file,
             'verbose': args.tv_verbose,
@@ -254,8 +254,10 @@ def resolve_taxdump_dir(taxdump_dir):
     return taxdump_dir
 
 
-# Memory ceiling of the bundled "local" profile, kept when Galaxy does not report one
-LOCAL_PROFILE_MEM_MB = 92000
+# Memory ceiling when Galaxy does not report one (GALAXY_MEMORY_MB unset). Snakemake
+# uses it to decide how many rules run at once, so a low value avoids oversubscribing
+# a small job; admins should set GALAXY_MEMORY_MB for this tool.
+DEFAULT_MEM_MB = 8192
 
 
 def build_profile(args):
@@ -264,7 +266,7 @@ def build_profile(args):
     Snakemake clamps each rule's threads to --cores and each rule's mem_mb to the
     global mem_mb, so the per-rule defaults above can stay as they are.
     """
-    mem_mb = args.mem_mb if args.mem_mb > 0 else LOCAL_PROFILE_MEM_MB
+    mem_mb = args.mem_mb if args.mem_mb > 0 else DEFAULT_MEM_MB
     return {
         'cores': max(args.cores, 1),
         'resources': [f'mem_mb={mem_mb}'],

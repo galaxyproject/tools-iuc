@@ -185,7 +185,7 @@ def resolve_references(args, sample_ids):
 
     try:
         with open(args.refs_output, 'w', newline='') as f:
-            w = csv.DictWriter(f, fieldnames=fieldnames)
+            w = csv.DictWriter(f, fieldnames=fieldnames, lineterminator='\n')
             w.writeheader()
             w.writerows(out_rows)
     except OSError as e:
@@ -321,7 +321,7 @@ def main():
     # ── Stage 6: write output ──
     try:
         with open(args.output, 'w', newline='') as f:
-            w = csv.DictWriter(f, fieldnames=fieldnames)
+            w = csv.DictWriter(f, fieldnames=fieldnames, lineterminator='\n')
             w.writeheader()
             w.writerows(out_rows)
     except OSError as e:
