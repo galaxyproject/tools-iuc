@@ -19,7 +19,7 @@ import sys
 
 def read_fasta(path):
     name, chunks = None, []
-    with open(path) as handle:
+    with open(path, encoding="utf-8") as handle:
         for line in handle:
             line = line.strip()
             if not line:
@@ -54,7 +54,7 @@ def fasta2boulder(args):
         globals_.append("%s=%s" % (key, value))
     n = 0
     skipped = []
-    with open(args.output, "w") as out:
+    with open(args.output, "w", encoding="utf-8") as out:
         for name, seq in read_fasta(args.fasta):
             n += 1
             out.write("SEQUENCE_ID=%s\n" % name)
@@ -67,7 +67,7 @@ def fasta2boulder(args):
                 skipped.append((n - 1, longest_n_free(seq)))
             out.write("=\n")
     if args.skipped_out:
-        with open(args.skipped_out, "w") as sk:
+        with open(args.skipped_out, "w", encoding="utf-8") as sk:
             for idx, longest in skipped:
                 sk.write("%d\t%d\t%d\n" % (idx, longest, args.min_n_free))
     if n == 0:
@@ -76,7 +76,7 @@ def fasta2boulder(args):
 
 def records(path):
     rec = {}
-    with open(path) as handle:
+    with open(path, encoding="utf-8") as handle:
         for line in handle:
             line = line.rstrip("\n")
             if line == "=":
@@ -140,16 +140,31 @@ def pair_rows(rec, mode):
     return rows
 
 
+def keyed(recs):
+    """Key every record by (SEQUENCE_ID, n-th occurrence of that id), so that
+    two runs over the same FASTA can be paired by name, also with duplicate names."""
+    seen = {}
+    keys = []
+    for rec in recs:
+        sid = rec.get("SEQUENCE_ID", "")
+        seen[sid] = seen.get(sid, 0) + 1
+        keys.append((sid, seen[sid]))
+    return keys
+
+
 def boulder2tab(args):
     main_recs = list(records(args.input))
     fallback_recs = list(records(args.fallback)) if args.fallback else []
+    fallback_by_key = dict(zip(keyed(fallback_recs), fallback_recs))
     main_mode = "primers_and_probe" if args.probe else "primers_only"
-    with open(args.output, "w") as out:
+    with open(args.output, "w", encoding="utf-8") as out:
         out.write("#" + "\t".join(COLUMNS) + "\n")
-        for idx, rec in enumerate(main_recs):
+        for key, rec in zip(keyed(main_recs), main_recs):
+            if rec.get("PRIMER_ERROR"):
+                sys.stderr.write("primer3 error for %s: %s\n" % (key[0], rec["PRIMER_ERROR"]))
             rows = pair_rows(rec, main_mode)
-            if not rows and idx < len(fallback_recs):
-                rows = pair_rows(fallback_recs[idx], "fallback_primers_only")
+            if not rows and key in fallback_by_key:
+                rows = pair_rows(fallback_by_key[key], "fallback_primers_only")
             for row in rows:
                 out.write("\t".join(row) + "\n")
 
@@ -185,6 +200,8 @@ REASON_LABELS = [
 
 
 def explain_reason(rec, longest_n_free):
+    if rec.get("PRIMER_ERROR"):
+        return "primer3 error: " + rec["PRIMER_ERROR"]
     left = parse_explain(rec.get("PRIMER_LEFT_EXPLAIN", ""))
     right = parse_explain(rec.get("PRIMER_RIGHT_EXPLAIN", ""))
     pair = parse_explain(rec.get("PRIMER_PAIR_EXPLAIN", ""))
@@ -214,22 +231,25 @@ def diagnose(args):
     seqs = list(read_fasta(args.fasta))
     main_recs = list(records(args.input))
     fb_recs = list(records(args.fallback)) if args.fallback else []
+    main_by_key = dict(zip(keyed(main_recs), main_recs))
+    fb_by_key = dict(zip(keyed(fb_recs), fb_recs))
+    seq_keys = keyed([{"SEQUENCE_ID": name} for name, _ in seqs])
     skipped = {}
     if args.skipped and os.path.exists(args.skipped):
-        for line in open(args.skipped):
-            idx, longest, minimum = line.split()
-            skipped[int(idx)] = (int(longest), int(minimum))
-    with open(args.output, "w") as out:
+        with open(args.skipped, encoding="utf-8") as handle:
+            for line in handle:
+                idx, longest, minimum = line.split()
+                skipped[int(idx)] = (int(longest), int(minimum))
+    with open(args.output, "w", encoding="utf-8") as out:
         out.write("#" + "\t".join(DIAG_COLUMNS) + "\n")
         for idx, (name, seq) in enumerate(seqs):
-            rec = main_recs[idx] if idx < len(main_recs) else {}
+            rec = main_by_key.get(seq_keys[idx], {})
             n = seq.count("N")
             acgt = len(seq) - n
             gc = (100.0 * (seq.count("G") + seq.count("C")) / acgt) if acgt else 0.0
-            runs = [len(x) for x in re.split("N+", seq) if x]
-            longest = max(runs) if runs else 0
+            longest = longest_n_free(seq)
             pairs = n_pairs(rec)
-            fb_pairs = n_pairs(fb_recs[idx]) if idx < len(fb_recs) else None
+            fb_pairs = n_pairs(fb_by_key[seq_keys[idx]]) if seq_keys[idx] in fb_by_key else None
             if idx in skipped:
                 reason = "skipped: longest N-free stretch %d nt is shorter than the minimum of %d nt" % skipped[idx]
             elif pairs > 0:
@@ -254,7 +274,7 @@ def retag(args):
     for item in args.set or []:
         key, value = item.split("=", 1)
         changes[key.strip()] = value.strip()
-    with open(args.input) as src, open(args.output, "w") as out:
+    with open(args.input, encoding="utf-8") as src, open(args.output, "w", encoding="utf-8") as out:
         for line in src:
             key = line.split("=", 1)[0]
             if "=" in line and key in changes:
