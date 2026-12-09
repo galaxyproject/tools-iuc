@@ -2,9 +2,11 @@
 
 The user provides a CSV with columns ID, forward, [reverse] and the taxonomy
 columns, where forward/reverse are bare filenames (not full paths). This
-script maps those filenames to absolute paths using the Galaxy collection,
-then writes the resolved CSV that BeeGees expects. All other columns are
-passed through unchanged.
+script maps those filenames to datasets in the Galaxy collection, links each
+dataset under a fixed name built from the validated sample ID (reads/<ID>_R1.fastq.gz,
+references/<ID>_protein.fasta), then writes the resolved CSV that BeeGees expects.
+No name taken from the CSV or the collection reaches a path, because BeeGees puts
+paths into shell commands unquoted. All other columns are passed through unchanged.
 
 Usage:
     python build_samples_csv.py
@@ -32,6 +34,9 @@ OPTIONAL_READ_COL = {
     'reverse': ['reverse'],
 }
 TAX_COLS = ['phylum', 'class', 'order', 'family', 'genus', 'species']
+# Sample IDs become Snakemake wildcards, file names and shell text. No underscores:
+# BeeGees splits file names on '_'.
+SAMPLE_ID = re.compile(r'[A-Za-z0-9.-]+')
 
 
 def err(stage, msg):
@@ -51,21 +56,17 @@ def is_gzipped(path):
         return f.read(2) == b'\x1f\x8b'
 
 
-def link_read(filename, target, reads_dir):
-    """Symlink a Galaxy dataset (.dat) under its real filename so tools can detect gzip by extension."""
-    name = os.path.basename(filename)
-    if name in ('', '.', '..'):
-        err('file resolution', f'Invalid filename: "{filename}"')
-    gz = is_gzipped(target)
-    if gz and not name.endswith('.gz'):
-        name += '.gz'
-    elif not gz and name.endswith('.gz'):
-        name = name[:-3]
-    link = os.path.abspath(os.path.join(reads_dir, name))
+def link_dataset(target, link_dir, stem, ext):
+    """Symlink a Galaxy dataset (.dat) as <link_dir>/<stem><ext>[.gz].
+
+    stem is built from a validated sample ID, so the link name is safe in a shell
+    command. The .gz suffix follows the file content, so tools can detect gzip by
+    extension.
+    """
+    name = stem + ext + ('.gz' if is_gzipped(target) else '')
+    link = os.path.abspath(os.path.join(link_dir, name))
     if os.path.lexists(link):
-        if os.path.realpath(link) != os.path.realpath(target):
-            err('file resolution', f'Two different files map to the same name: {name}')
-        return link
+        err('file resolution', f'Two inputs map to the same name: {name}')
     os.symlink(os.path.abspath(target), link)
     return link
 
@@ -107,15 +108,15 @@ def base_name(path):
     return re.split(r'[\\/]', path.strip())[-1]
 
 
-def resolve_file(filename, label, path_map, stem_map, exts, link_dir, collection):
-    """Find filename in a collection and return a symlink to it under link_dir."""
+def resolve_file(filename, label, path_map, stem_map, exts, collection, link_dir, link_stem, link_ext):
+    """Find filename in a collection and return a symlink to it, named <link_stem><link_ext>, under link_dir."""
     filename = base_name(filename)
     if filename in path_map:
-        return link_read(filename, path_map[filename], link_dir)
+        return link_dataset(path_map[filename], link_dir, link_stem, link_ext)
     # Galaxy collections often drop extensions (test_R1 vs test_R1.fastq.gz)
     candidates = stem_map.get(strip_ext(filename, exts), [])
     if len(candidates) == 1:
-        return link_read(filename, candidates[0], link_dir)
+        return link_dataset(candidates[0], link_dir, link_stem, link_ext)
     if len(candidates) > 1:
         err('file resolution',
             f'{label}: "{filename}" matches more than one element of the {collection} collection; '
@@ -162,7 +163,8 @@ def resolve_references(args, sample_ids):
         r = dict(rows[sid])
         r['protein_reference_path'] = resolve_file(
             r['protein_reference_path'], f'sample {sid} protein reference',
-            path_map, stem_map, FASTA_EXTS, args.refs_dir, 'protein reference')
+            path_map, stem_map, FASTA_EXTS, 'protein reference',
+            args.refs_dir, f'{sid}_protein', '.fasta')
         out_rows.append(r)
 
     try:
@@ -239,11 +241,12 @@ def main():
 
     # ── Stage 4: sample ID validation ──
     ids = [r[col['ID']] for r in rows]
-    bad_ids = [i for i in ids if '_' in i]
+    bad_ids = [i for i in ids if not SAMPLE_ID.fullmatch(i)]
     if bad_ids:
         err('sample IDs',
-            'Sample IDs must not contain underscores. '
-            f'Offending: {", ".join(bad_ids)}. Use hyphens instead.')
+            'Sample IDs may only contain letters, digits, hyphens and dots '
+            '(no underscores, spaces or other characters). '
+            f'Offending: {", ".join(repr(i) for i in bad_ids)}')
     dupes = [i for i in ids if ids.count(i) > 1]
     if dupes:
         err('sample IDs', f'Duplicate IDs: {", ".join(set(dupes))}')
@@ -251,18 +254,20 @@ def main():
     # ── Stage 5: resolve filenames to symlinks of collection datasets ──
     os.makedirs(args.reads_dir, exist_ok=True)
 
-    def resolve(filename, label):
+    def resolve(filename, sid, read):
         if not filename:
             return ''
-        return resolve_file(filename, label, path_map, stem_map, FASTQ_EXTS, args.reads_dir, 'FASTQ')
+        return resolve_file(filename, f'sample {sid} {read}', path_map, stem_map, FASTQ_EXTS, 'FASTQ',
+                            args.reads_dir, f'{sid}_{read}', '.fastq')
 
     # Keep every uploaded column (e.g. taxid); only the read paths are rewritten
     out_rows = []
     for r in rows:
         out = dict(r)
-        out[col['forward']] = resolve(r[col['forward']], f"sample {r[col['ID']]} forward")
+        sid = r[col['ID']]
+        out[col['forward']] = resolve(r[col['forward']], sid, 'R1')
         if rev_col:
-            out[rev_col] = resolve(r.get(rev_col, ''), f"sample {r[col['ID']]} reverse")
+            out[rev_col] = resolve(r.get(rev_col, ''), sid, 'R2')
         out_rows.append(out)
 
     # ── Stage 6: write output ──
