@@ -14,6 +14,7 @@ Scanpy
     `pp.log1p` | Logarithmize the data matrix.
     `pp.scale` | Scale data to unit variance and zero mean
     `pp.sqrt` | Square root the data matrix
+    `freeman_tukey` | Freeman-Tukey variance-stabilizing transform (`sqrt(X) + sqrt(X + 1)`)
 
 2. Filter (`filter.xml`)
 
@@ -34,6 +35,8 @@ Scanpy
     Methods | Description
     --- | ---
     `pp.normalize_total` | Normalize counts per cell
+    `experimental.pp.normalize_pearson_residuals` | Analytic Pearson residual normalization
+    `normalize_by_obs` | Normalize counts by an observation column (e.g. cell area)
     `pp.recipe_zheng17` | Normalization and filtering as of [Zheng17]
     `pp.recipe_weinreb17` | Normalization and filtering as of [Weinreb17]
     `pp.recipe_seurat` | Normalization and filtering as of Seurat [Satija15]
@@ -104,6 +107,7 @@ Scanpy
         `pl.umap` | Scatter plot in UMAP basis
         `pl.diffmap` | Scatter plot in Diffusion Map basis
         `pl.draw_graph` | Scatter plot in graph-drawing basis
+        `pl.embedding` | Scatter plot in any embedding basis in `adata.obsm`
         `pl.embedding_density` | Density of cells in an embedding (per condition)
 
     5. Branching trajectories and pseudotime, clustering
