@@ -81,20 +81,54 @@ def count_motif(region, regexes):
     return total
 
 
+def locate_guide(seq, g):
+    """(start, strand) of the first exact match of guide g: strand '+' if the guide
+    reads as written on the forward strand, '-' if its reverse complement does."""
+    fwd = seq.find(g)
+    rev = seq.find(revcomp(g))
+    if fwd < 0 and rev < 0:
+        return None
+    if rev < 0 or (fwd >= 0 and fwd <= rev):
+        return fwd, "+"
+    return rev, "-"
+
+
 def find_guides(seq, guides, margin):
     """Target regions (start, length): the first exact match of every guide, on either strand.
 
     A guide that occurs several times only contributes its first site."""
     regions = []
     for g in guides:
-        found = [seq.find(p) for p in dict.fromkeys((g, revcomp(g)))]
-        found = [i for i in found if i >= 0]
-        if found:
-            i = min(found)
+        site = locate_guide(seq, g)
+        if site:
+            i = site[0]
             start = max(0, i - margin)
             end = min(len(seq), i + len(g) + margin)
             regions.append((start, end - start))
     return regions
+
+
+def guide_pam_status(seq, g, pam, side):
+    """'yes' / 'no' / 'absent' (guide not found): is the PAM directly next to the guide?
+
+    The PAM is read on the strand the spacer reads on. side '5': PAM directly 5' of
+    the spacer (Cas12a, TTTV); side '3': directly 3' of it (Cas9, NGG)."""
+    site = locate_guide(seq, g)
+    if not site:
+        return "absent"
+    i, strand = site
+    n = len(pam)
+    fwd_rx, _ = motif_regexes(pam)
+    if strand == "+":
+        window = seq[i - n:i] if side == "5" else seq[i + len(g):i + len(g) + n]
+        ok = i - n >= 0 if side == "5" else True
+    else:
+        if side == "5":
+            window = revcomp(seq[i + len(g):i + len(g) + n])
+        else:
+            window = revcomp(seq[i - n:i]) if i - n >= 0 else ""
+        ok = True
+    return "yes" if ok and len(window) == n and fwd_rx.fullmatch(window) else "no"
 
 
 def fasta2boulder(args):
@@ -122,6 +156,7 @@ def fasta2boulder(args):
     n = 0
     skipped = []
     guide_hits = []
+    guide_pam = []
     with open(args.output, "w", encoding="utf-8") as out:
         for name, seq in read_fasta(args.fasta):
             n += 1
@@ -131,6 +166,7 @@ def fasta2boulder(args):
                 out.write(line + "\n")
             hits = find_guides(seq, guides, args.guide_margin) if guides else []
             guide_hits.append(len(hits))
+            guide_pam.append(",".join(guide_pam_status(seq, g, args.pam, args.pam_side) for g in guides) if (guides and args.pam) else "-")
             targets = [x for x in global_target.split() if x]
             targets += ["%d,%d" % h for h in hits]
             if targets:
@@ -147,7 +183,7 @@ def fasta2boulder(args):
     if args.guide_out:
         with open(args.guide_out, "w", encoding="utf-8") as gh:
             for idx, hits in enumerate(guide_hits):
-                gh.write("%d\t%d\t%d\n" % (idx, hits, len(guides)))
+                gh.write("%d\t%d\t%d\t%s\n" % (idx, hits, len(guides), guide_pam[idx]))
     if guides:
         for idx, hits in enumerate(guide_hits):
             if hits == 0:
@@ -271,7 +307,7 @@ def boulder2tab(args):
 DIAG_COLUMNS = [
     "sequence_id", "length", "n_count", "n_percent", "gc_percent",
     "longest_n_free", "pairs_found", "pairs_found_without_probe",
-    "main_reason", "primer_explain", "pair_explain", "guide_sites",
+    "main_reason", "primer_explain", "pair_explain", "guide_sites", "guide_pam",
 ]
 
 
@@ -341,8 +377,8 @@ def diagnose(args):
     if args.guide_hits and os.path.exists(args.guide_hits):
         with open(args.guide_hits, encoding="utf-8") as handle:
             for line in handle:
-                idx, hits, total = line.split()
-                guide_sites[int(idx)] = (int(hits), int(total))
+                idx, hits, total, status = line.split()
+                guide_sites[int(idx)] = (int(hits), int(total), status)
     with open(args.output, "w", encoding="utf-8") as out:
         out.write("#" + "\t".join(DIAG_COLUMNS) + "\n")
         for idx, (name, seq) in enumerate(seqs):
@@ -366,7 +402,9 @@ def diagnose(args):
             else:
                 reason = "no pair: " + explain_reason(rec, longest)
             if idx in guide_sites and guide_sites[idx][1] and guide_sites[idx][0] < guide_sites[idx][1]:
-                reason += "; only %d of %d guide sequences found, primers designed without the missing ones" % guide_sites[idx]
+                reason += "; only %d of %d guide sequences found, primers designed without the missing ones" % guide_sites[idx][:2]
+            if idx in guide_sites and "no" in guide_sites[idx][2].split(","):
+                reason += "; a guide has no PAM (%s) directly %s' of it" % (args.pam, args.pam_side)
             out.write("\t".join([
                 name, str(len(seq)), str(n), "%.1f" % (100.0 * n / len(seq) if seq else 0.0),
                 "%.1f" % gc, str(longest), str(pairs),
@@ -375,6 +413,7 @@ def diagnose(args):
                 rec.get("PRIMER_LEFT_EXPLAIN", "") + " | " + rec.get("PRIMER_RIGHT_EXPLAIN", ""),
                 rec.get("PRIMER_PAIR_EXPLAIN", ""),
                 str(guide_sites[idx][0]) if idx in guide_sites else "",
+                guide_sites[idx][2] if idx in guide_sites and guide_sites[idx][2] != "-" else "",
             ]) + "\n")
 
 
@@ -404,6 +443,8 @@ def main():
     a.add_argument("--skipped-out", help="file to list the skipped sequences (index, longest N-free, minimum)")
     a.add_argument("--guide", action="append", help="guide sequence; its site (either strand) must lie inside the amplicon (repeatable)")
     a.add_argument("--guide-margin", type=int, default=0, help="extra nt around the guide site that must also lie inside the amplicon")
+    a.add_argument("--pam", help="IUPAC PAM motif; check that it sits directly next to every guide")
+    a.add_argument("--pam-side", choices=["5", "3"], default="5", help="PAM directly 5' (Cas12a) or 3' (Cas9) of the spacer")
     a.add_argument("--guide-out", help="file to list the number of guide sites per sequence")
     a.set_defaults(func=fasta2boulder)
     b = sub.add_parser("boulder2tab")
@@ -421,6 +462,7 @@ def main():
     d.add_argument("--skipped", help="list of sequences skipped by the N-free filter")
     d.add_argument("--guide-hits", help="number of guide sites per sequence (from fasta2boulder --guide-out)")
     d.add_argument("--pam", help="IUPAC PAM motif")
+    d.add_argument("--pam-side", choices=["5", "3"], default="5")
     d.add_argument("--require-pam", action="store_true")
     d.add_argument("--output", required=True)
     d.set_defaults(func=diagnose)

@@ -23,6 +23,10 @@ python '$__tool_directory__/primer3_helper.py' fasta2boulder
     --min-n-free $min_n_free
     --skipped-out skipped.tsv
     --guide-out guide_hits.tsv
+    #if str($guide_pam.pam).strip() not in ('', 'None'):
+    --pam '$guide_pam.pam'
+    --pam-side '$guide_pam.pam_side'
+    #end if
     --guide-margin $guide_pam.guide_margin
     #for $g in $guide_pam.guides:
     --guide '$g.sequence'
@@ -108,6 +112,7 @@ python '$__tool_directory__/primer3_helper.py' diagnose
     --guide-hits guide_hits.tsv
     #if str($guide_pam.pam).strip() not in ('', 'None'):
     --pam '$guide_pam.pam'
+    --pam-side '$guide_pam.pam_side'
     #if $guide_pam.require_pam:
     --require-pam
     #end if
@@ -201,8 +206,12 @@ python '$__tool_directory__/primer3_helper.py' diagnose
                 </param>
             </repeat>
             <param name="guide_margin" type="integer" min="0" max="500" value="0" label="Extra distance around a guide site (nt)" help="This many nt on both sides of the guide site must also lie inside the amplicon, so that primers keep that distance from the guide (for example to include the PAM)."/>
-            <param name="pam" type="text" optional="true" label="PAM motif (IUPAC letters, optional)" help="For example TTTV for Cas12a. The table gets a column with the number of PAM sites (either strand) in the amplicon between the two primers. The PAM sequence is read as written on the forward strand and, for the reverse strand, as its reverse complement.">
+            <param name="pam" type="text" optional="true" label="PAM motif (IUPAC letters, optional)" help="For example TTTV for Cas12a. The table gets a column with the number of PAM sites (either strand) in the amplicon between the two primers. The count uses both strands: a site is counted when the motif reads as written on the forward strand or as its reverse complement. Separately, the motif is checked directly next to each guide (see below).">
                 <validator type="regex">^[ACGTRYSWKMBDHVNacgtryswkmbdhvn]*$</validator>
+            </param>
+            <param name="pam_side" type="select" label="Where the PAM sits relative to the guide" help="Read on the strand the guide reads on. The tool checks that the PAM motif sits directly next to every guide and reports yes or no per guide in the diagnosis table.">
+                <option value="5" selected="true">Directly 5' of the guide (Cas12a, for example TTTV)</option>
+                <option value="3">Directly 3' of the guide (Cas9, for example NGG)</option>
             </param>
             <param name="require_pam" type="boolean" truevalue="true" falsevalue="false" checked="true" label="Only keep primer pairs with a PAM site between the primers" help="Only used when a PAM motif is given. Pairs without a site are left out of the table and the diagnosis says so."/>
         </section>
@@ -229,7 +238,7 @@ python '$__tool_directory__/primer3_helper.py' diagnose
         <data name="diagnosis" format="tabular" label="${tool.name} diagnosis on ${on_string}">
             <filter>diagnosis_output</filter>
             <actions>
-                <action name="column_names" type="metadata" default="sequence_id,length,n_count,n_percent,gc_percent,longest_n_free,pairs_found,pairs_found_without_probe,main_reason,primer_explain,pair_explain,guide_sites"/>
+                <action name="column_names" type="metadata" default="sequence_id,length,n_count,n_percent,gc_percent,longest_n_free,pairs_found,pairs_found_without_probe,main_reason,primer_explain,pair_explain,guide_sites,guide_pam"/>
             </actions>
         </data>
         <data name="raw_boulder" format="txt" label="${tool.name} full output on ${on_string}" from_work_dir="primer3_output.boulder">
@@ -498,7 +507,7 @@ python '$__tool_directory__/primer3_helper.py' diagnose
             </output>
             <output name="diagnosis">
                 <assert_contents>
-                    <has_line_matching expression="^test_template\t.*\tok\t.*\t1$"/>
+                    <has_line_matching expression="^test_template\t.*\tok; a guide has no PAM \(TTTV\) directly 5' of it\t.*\t1\tno$"/>
                 </assert_contents>
             </output>
         </test>
@@ -538,6 +547,75 @@ python '$__tool_directory__/primer3_helper.py' diagnose
             <output name="diagnosis">
                 <assert_contents>
                     <has_text text="only 0 of 1 guide sequences found"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <!-- PAM directly 5' of a guide on the forward strand -->
+            <param name="template" value="template.fasta"/>
+            <section name="guide_pam">
+                <repeat name="guides">
+                    <param name="sequence" value="ATGGAACAAGGACGCTGTCTGA"/>
+                </repeat>
+                <param name="pam" value="AGTT"/>
+                <param name="pam_side" value="5"/>
+                <param name="require_pam" value="false"/>
+            </section>
+            <output name="diagnosis">
+                <assert_contents>
+                    <has_line_matching expression="^test_template\t.*\t1\tyes$"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <!-- guide on the reverse strand: the PAM is read on that strand, so it lies after the match on the forward strand -->
+            <param name="template" value="template.fasta"/>
+            <section name="guide_pam">
+                <repeat name="guides">
+                    <param name="sequence" value="TCAGACAGCGTCCTTGTTCCAT"/>
+                </repeat>
+                <param name="pam" value="AGTC"/>
+                <param name="pam_side" value="5"/>
+                <param name="require_pam" value="false"/>
+            </section>
+            <output name="diagnosis">
+                <assert_contents>
+                    <has_line_matching expression="^test_template\t.*\t1\tyes$"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <!-- PAM directly 3' of the guide (Cas9-like) -->
+            <param name="template" value="template.fasta"/>
+            <section name="guide_pam">
+                <repeat name="guides">
+                    <param name="sequence" value="ATGGAACAAGGACGCTGTCTGA"/>
+                </repeat>
+                <param name="pam" value="GAC"/>
+                <param name="pam_side" value="3"/>
+                <param name="require_pam" value="false"/>
+            </section>
+            <output name="diagnosis">
+                <assert_contents>
+                    <has_line_matching expression="^test_template\t.*\t1\tyes$"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <!-- no PAM next to the guide: reported as no, with a note in the reason -->
+            <param name="template" value="template.fasta"/>
+            <section name="guide_pam">
+                <repeat name="guides">
+                    <param name="sequence" value="ATGGAACAAGGACGCTGTCTGA"/>
+                </repeat>
+                <param name="pam" value="GGGG"/>
+                <param name="pam_side" value="5"/>
+                <param name="require_pam" value="false"/>
+            </section>
+            <output name="diagnosis">
+                <assert_contents>
+                    <has_line_matching expression="^test_template\t.*\t1\tno$"/>
+                    <has_text text="a guide has no PAM (GGGG) directly 5' of it"/>
                 </assert_contents>
             </output>
         </test>
