@@ -22,6 +22,11 @@ python '$__tool_directory__/primer3_helper.py' fasta2boulder
     --output input.boulder
     --min-n-free $min_n_free
     --skipped-out skipped.tsv
+    --guide-out guide_hits.tsv
+    --guide-margin $guide_pam.guide_margin
+    #for $g in $guide_pam.guides:
+    --guide '$g.sequence'
+    #end for
     --tag 'PRIMER_TASK=generic'
     --tag 'PRIMER_EXPLAIN_FLAG=1'
     --tag 'PRIMER_PRODUCT_SIZE_RANGE=$settings.size_range'
@@ -84,6 +89,12 @@ python '$__tool_directory__/primer3_helper.py' boulder2tab
     #if $do_fallback:
     --fallback primer3_output_noprobe.boulder
     #end if
+    #if str($guide_pam.pam).strip() not in ('', 'None'):
+    --pam '$guide_pam.pam'
+    #if $guide_pam.require_pam:
+    --require-pam
+    #end if
+    #end if
     --output '$primers_table'
 #if $diagnosis_output:
 &&
@@ -94,6 +105,13 @@ python '$__tool_directory__/primer3_helper.py' diagnose
     --fallback primer3_output_noprobe.boulder
     #end if
     --skipped skipped.tsv
+    --guide-hits guide_hits.tsv
+    #if str($guide_pam.pam).strip() not in ('', 'None'):
+    --pam '$guide_pam.pam'
+    #if $guide_pam.require_pam:
+    --require-pam
+    #end if
+    #end if
     --output '$diagnosis'
 #end if
     ]]></command>
@@ -176,6 +194,18 @@ python '$__tool_directory__/primer3_helper.py' diagnose
                 <validator type="regex">^([0-9]+,[0-9]+)?$</validator>
             </param>
         </section>
+        <section name="guide_pam" title="Guide RNA and PAM (for RPA/CRISPR assays)" expanded="false">
+            <repeat name="guides" title="Guide sequence" help="Give the guide (spacer) sequence as 5'-3' DNA. It is searched on both strands of every template. Its site becomes a target: the amplicon contains it and the primers flank it without overlapping it. Several guides must all lie inside the amplicon. A guide that occurs more than once only uses its first site. Unlike the region settings above, the position is found per sequence.">
+                <param name="sequence" type="text" label="Guide sequence (DNA, 8-60 nt)">
+                    <validator type="regex">^[ACGTacgt]{8,60}$</validator>
+                </param>
+            </repeat>
+            <param name="guide_margin" type="integer" min="0" max="500" value="0" label="Extra distance around a guide site (nt)" help="This many nt on both sides of the guide site must also lie inside the amplicon, so that primers keep that distance from the guide (for example to include the PAM)."/>
+            <param name="pam" type="text" optional="true" label="PAM motif (IUPAC letters, optional)" help="For example TTTV for Cas12a. The table gets a column with the number of PAM sites (either strand) in the amplicon between the two primers. The PAM sequence is read as written on the forward strand and, for the reverse strand, as its reverse complement.">
+                <validator type="regex">^[ACGTRYSWKMBDHVNacgtryswkmbdhvn]*$</validator>
+            </param>
+            <param name="require_pam" type="boolean" truevalue="true" falsevalue="false" checked="true" label="Only keep primer pairs with a PAM site between the primers" help="Only used when a PAM motif is given. Pairs without a site are left out of the table and the diagnosis says so."/>
+        </section>
         <repeat name="extra_tags" title="Additional primer3 settings" help="Any other global primer3 tag, for example PRIMER_SALT_MONOVALENT or PRIMER_MAX_POLY_X. See the primer3 manual for all tags. Tags that start with SEQUENCE_ differ per sequence and are not supported here; use the region settings above.">
             <param name="key" type="text" label="Tag name" help="Example: PRIMER_SALT_MONOVALENT">
                 <validator type="regex">^PRIMER_[A-Z0-9_]+$</validator>
@@ -193,13 +223,13 @@ python '$__tool_directory__/primer3_helper.py' diagnose
     <outputs>
         <data name="primers_table" format="tabular" label="${tool.name} primers on ${on_string}">
             <actions>
-                <action name="column_names" type="metadata" default="sequence_id,pair_rank,left_sequence,right_sequence,left_start,left_end,right_start,right_end,left_length,right_length,left_tm,right_tm,left_gc_percent,right_gc_percent,product_size,pair_penalty,internal_sequence,internal_tm,design_mode"/>
+                <action name="column_names" type="metadata" default="sequence_id,pair_rank,left_sequence,right_sequence,left_start,left_end,right_start,right_end,left_length,right_length,left_tm,right_tm,left_gc_percent,right_gc_percent,product_size,pair_penalty,internal_sequence,internal_tm,design_mode,pam_sites"/>
             </actions>
         </data>
         <data name="diagnosis" format="tabular" label="${tool.name} diagnosis on ${on_string}">
             <filter>diagnosis_output</filter>
             <actions>
-                <action name="column_names" type="metadata" default="sequence_id,length,n_count,n_percent,gc_percent,longest_n_free,pairs_found,pairs_found_without_probe,main_reason,primer_explain,pair_explain"/>
+                <action name="column_names" type="metadata" default="sequence_id,length,n_count,n_percent,gc_percent,longest_n_free,pairs_found,pairs_found_without_probe,main_reason,primer_explain,pair_explain,guide_sites"/>
             </actions>
         </data>
         <data name="raw_boulder" format="txt" label="${tool.name} full output on ${on_string}" from_work_dir="primer3_output.boulder">
@@ -215,7 +245,7 @@ python '$__tool_directory__/primer3_helper.py' diagnose
                 <param name="num_return" value="3"/>
             </conditional>
             <output name="primers_table">
-                <metadata name="column_names" value="sequence_id,pair_rank,left_sequence,right_sequence,left_start,left_end,right_start,right_end,left_length,right_length,left_tm,right_tm,left_gc_percent,right_gc_percent,product_size,pair_penalty,internal_sequence,internal_tm,design_mode"/>
+                <metadata name="column_names" value="sequence_id,pair_rank,left_sequence,right_sequence,left_start,left_end,right_start,right_end,left_length,right_length,left_tm,right_tm,left_gc_percent,right_gc_percent,product_size,pair_penalty,internal_sequence,internal_tm,design_mode,pam_sites"/>
                 <assert_contents>
                     <has_n_lines n="4"/>
                     <has_line_matching expression="^#sequence_id\tpair_rank\tleft_sequence.*"/>
@@ -441,8 +471,73 @@ python '$__tool_directory__/primer3_helper.py' diagnose
             </conditional>
             <output name="primers_table">
                 <assert_contents>
-                    <has_line_matching expression="^synth_A\t0\t.*primers_only$"/>
+                    <has_line_matching expression="^synth_A\t0\t.*primers_only\t$"/>
                     <not_has_text text="primers_and_probe"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <!-- a guide on the reverse strand is found too; its site must lie between the primers (here 293-550) -->
+            <param name="template" value="template.fasta"/>
+            <conditional name="settings">
+                <param name="preset" value="custom"/>
+                <param name="size_range" value="80-400"/>
+                <param name="num_return" value="3"/>
+            </conditional>
+            <section name="guide_pam">
+                <repeat name="guides">
+                    <param name="sequence" value="TCAGACAGCGTCCTTGTTCCAT"/>
+                </repeat>
+                <param name="pam" value="TTTV"/>
+            </section>
+            <output name="primers_table">
+                <assert_contents>
+                    <has_line_matching expression="^test_template\t0\tATTGACTA.*\t293\t.*\t550\t.*\tprimers_only\t6$"/>
+                    <has_n_lines n="4"/>
+                </assert_contents>
+            </output>
+            <output name="diagnosis">
+                <assert_contents>
+                    <has_line_matching expression="^test_template\t.*\tok\t.*\t1$"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <!-- no pair has this PAM motif between the primers: the table is empty and the diagnosis says why -->
+            <param name="template" value="template.fasta"/>
+            <conditional name="settings">
+                <param name="preset" value="custom"/>
+                <param name="size_range" value="80-400"/>
+                <param name="num_return" value="3"/>
+            </conditional>
+            <section name="guide_pam">
+                <repeat name="guides">
+                    <param name="sequence" value="ATGGAACAAGGACGCTGTCTGA"/>
+                </repeat>
+                <param name="pam" value="CCCCCCCC"/>
+            </section>
+            <output name="primers_table">
+                <assert_contents>
+                    <has_n_lines n="1"/>
+                </assert_contents>
+            </output>
+            <output name="diagnosis">
+                <assert_contents>
+                    <has_text text="none has a PAM site (CCCCCCCC) between the primers"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <!-- a guide that is not in the sequence is reported; primers are designed without a guide target -->
+            <param name="template" value="template.fasta"/>
+            <section name="guide_pam">
+                <repeat name="guides">
+                    <param name="sequence" value="ACGTACGTACGTACGT"/>
+                </repeat>
+            </section>
+            <output name="diagnosis">
+                <assert_contents>
+                    <has_text text="only 0 of 1 guide sequences found"/>
                 </assert_contents>
             </output>
         </test>
@@ -474,8 +569,17 @@ use in other tools.
   ``left_end``, ``right_start``, ``right_end``). The right primer is the reverse
   complement of ``right_sequence`` at those positions; its 5' end is ``right_end``.
 * Primer3 is designed for PCR and qPCR. Primers for isothermal methods such as RPA
-  have different requirements (longer primers, shorter products); the default
-  settings are not suitable for them.
+  have different requirements (longer primers, shorter products). The preset
+  "RPA primers" picks primers of 30-35 nt for a product of 80-200 bp without a probe,
+  with only a loose melting temperature range. It cannot model RPA itself; candidate
+  pairs have to be screened experimentally.
+* For RPA/CRISPR assays the guide RNA site can be given as a guide sequence. It is
+  searched on both strands of every template and the amplicon is made to contain it,
+  with the primers on either side. A PAM motif (IUPAC letters, for example TTTV) adds a
+  column ``pam_sites`` with the number of sites on either strand between the two
+  primers, and by default drops pairs without one. The diagnosis table then says
+  when pairs were found but none has a PAM site, and when a guide was not found. This
+  does not design guide RNAs and does not check specificity against other genomes.
 * Settings that are not listed here can be given as extra primer3 tags.
 
 **References**

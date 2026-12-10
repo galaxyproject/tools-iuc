@@ -10,6 +10,11 @@ diagnose      : one row per input sequence: length, N content, longest
                 N-free stretch, number of pairs and the main reason when
                 no pair was found.
 retag         : copy a Boulder-IO file and change the value of given tags.
+
+Guide RNA and PAM support (for RPA/CRISPR assays): fasta2boulder turns the
+site of one or more guide sequences (found on both strands of every template)
+into a target, so the amplicon contains it and the primers flank it; boulder2tab and diagnose can count, and
+optionally require, a PAM motif in the amplicon between the primers.
 """
 import argparse
 import os
@@ -40,6 +45,58 @@ def longest_n_free(seq):
     return max(runs) if runs else 0
 
 
+IUPAC = {
+    "A": "A", "C": "C", "G": "G", "T": "T", "R": "[AG]", "Y": "[CT]", "S": "[CG]",
+    "W": "[AT]", "K": "[GT]", "M": "[AC]", "B": "[CGT]", "D": "[AGT]",
+    "H": "[ACT]", "V": "[ACG]", "N": "[ACGT]",
+}
+COMPLEMENT = str.maketrans("ACGTRYSWKMBDHVN", "TGCAYRSWMKVHDBN")
+
+
+def revcomp(seq):
+    return seq.upper().translate(COMPLEMENT)[::-1]
+
+
+def motif_regexes(motif):
+    """Compiled regexes for an IUPAC motif on the forward and on the reverse strand."""
+    motif = motif.strip().upper()
+    if not motif or any(c not in IUPAC for c in motif):
+        sys.exit("Invalid PAM motif (use IUPAC letters): %s" % motif)
+    fwd = "".join(IUPAC[c] for c in motif)
+    rev = "".join(IUPAC[c] for c in revcomp(motif))
+    return re.compile(fwd), re.compile(rev)
+
+
+def count_motif(region, regexes):
+    """Number of (overlapping) motif sites on both strands of region."""
+    total = 0
+    for rx in dict.fromkeys(regexes):  # a palindromic motif is counted once
+        pos = 0
+        while True:
+            m = rx.search(region, pos)
+            if not m:
+                break
+            total += 1
+            pos = m.start() + 1
+    return total
+
+
+def find_guides(seq, guides, margin):
+    """Target regions (start, length): the first exact match of every guide, on either strand.
+
+    A guide that occurs several times only contributes its first site."""
+    regions = []
+    for g in guides:
+        found = [seq.find(p) for p in dict.fromkeys((g, revcomp(g)))]
+        found = [i for i in found if i >= 0]
+        if found:
+            i = min(found)
+            start = max(0, i - margin)
+            end = min(len(seq), i + len(g) + margin)
+            regions.append((start, end - start))
+    return regions
+
+
 def fasta2boulder(args):
     globals_ = []
     for item in args.tag or []:
@@ -52,8 +109,19 @@ def fasta2boulder(args):
         if not key.replace("_", "").isalnum():
             sys.exit("Invalid tag name: %s" % key)
         globals_.append("%s=%s" % (key, value))
+    # the target is written per record, merged with the guide sites
+    global_target = ""
+    for line in list(globals_):
+        if line.startswith("SEQUENCE_TARGET="):
+            global_target = line.split("=", 1)[1]
+            globals_.remove(line)
+    guides = [g.strip().upper() for g in args.guide or [] if g.strip()]
+    for g in guides:
+        if not re.fullmatch("[ACGT]{8,60}", g):
+            sys.exit("Invalid guide sequence (8-60 nt of A, C, G, T): %s" % g)
     n = 0
     skipped = []
+    guide_hits = []
     with open(args.output, "w", encoding="utf-8") as out:
         for name, seq in read_fasta(args.fasta):
             n += 1
@@ -61,6 +129,12 @@ def fasta2boulder(args):
             out.write("SEQUENCE_TEMPLATE=%s\n" % seq)
             for line in globals_:
                 out.write(line + "\n")
+            hits = find_guides(seq, guides, args.guide_margin) if guides else []
+            guide_hits.append(len(hits))
+            targets = [x for x in global_target.split() if x]
+            targets += ["%d,%d" % h for h in hits]
+            if targets:
+                out.write("SEQUENCE_TARGET=%s\n" % " ".join(targets))
             if args.min_n_free and longest_n_free(seq) < args.min_n_free:
                 # keep the record (so the order stays the same) but exclude the whole sequence
                 out.write("SEQUENCE_EXCLUDED_REGION=0,%d\n" % len(seq))
@@ -70,6 +144,14 @@ def fasta2boulder(args):
         with open(args.skipped_out, "w", encoding="utf-8") as sk:
             for idx, longest in skipped:
                 sk.write("%d\t%d\t%d\n" % (idx, longest, args.min_n_free))
+    if args.guide_out:
+        with open(args.guide_out, "w", encoding="utf-8") as gh:
+            for idx, hits in enumerate(guide_hits):
+                gh.write("%d\t%d\t%d\n" % (idx, hits, len(guides)))
+    if guides:
+        for idx, hits in enumerate(guide_hits):
+            if hits == 0:
+                sys.stderr.write("Guide sequence not found in sequence number %d\n" % (idx + 1))
     if n == 0:
         sys.exit("No sequences found in the input FASTA file")
 
@@ -95,7 +177,7 @@ COLUMNS = [
     "left_length", "right_length",
     "left_tm", "right_tm", "left_gc_percent", "right_gc_percent",
     "product_size", "pair_penalty", "internal_sequence", "internal_tm",
-    "design_mode",
+    "design_mode", "pam_sites",
 ]
 
 
@@ -106,9 +188,15 @@ def n_pairs(rec):
         return 0
 
 
-def pair_rows(rec, mode):
-    """Rows (lists of strings) for all primer pairs of one primer3 record."""
+def pair_rows(rec, mode, pam=None, require_pam=False):
+    """Rows (lists of strings) for all primer pairs of one primer3 record.
+
+    With a PAM motif, pam_sites counts the sites (both strands) in the amplicon
+    between the two primers; with require_pam, pairs without a site are dropped.
+    """
     sid = rec.get("SEQUENCE_ID", "")
+    template = rec.get("SEQUENCE_TEMPLATE", "").upper()
+    regexes = motif_regexes(pam) if pam else None
     rows = []
     for i in range(n_pairs(rec)):
         p = "PRIMER_%s_" + str(i)
@@ -120,6 +208,13 @@ def pair_rows(rec, mode):
         # Convert both to 0-based inclusive forward-strand intervals.
         l_start, l_len = int(left[0]), int(left[-1])
         r_end, r_len = int(right[0]), int(right[-1])
+        pam_sites = ""
+        if regexes:
+            inner = template[l_start + l_len:r_end - r_len + 1]
+            pam_sites = count_motif(inner, regexes)
+            if require_pam and pam_sites == 0:
+                continue
+            pam_sites = str(pam_sites)
         rows.append([
             sid, str(i),
             rec.get((p % "LEFT") + "_SEQUENCE", ""),
@@ -135,8 +230,10 @@ def pair_rows(rec, mode):
             rec.get("PRIMER_PAIR_%d_PENALTY" % i, ""),
             rec.get((p % "INTERNAL") + "_SEQUENCE", ""),
             rec.get((p % "INTERNAL") + "_TM", ""),
-            mode,
+            mode, pam_sites,
         ])
+    for rank, row in enumerate(rows):
+        row[1] = str(rank)
     return rows
 
 
@@ -162,9 +259,9 @@ def boulder2tab(args):
         for key, rec in zip(keyed(main_recs), main_recs):
             if rec.get("PRIMER_ERROR"):
                 sys.stderr.write("primer3 error for %s: %s\n" % (key[0], rec["PRIMER_ERROR"]))
-            rows = pair_rows(rec, main_mode)
+            rows = pair_rows(rec, main_mode, args.pam, args.require_pam)
             if not rows and key in fallback_by_key:
-                rows = pair_rows(fallback_by_key[key], "fallback_primers_only")
+                rows = pair_rows(fallback_by_key[key], "fallback_primers_only", args.pam, args.require_pam)
             for row in rows:
                 out.write("\t".join(row) + "\n")
 
@@ -174,7 +271,7 @@ def boulder2tab(args):
 DIAG_COLUMNS = [
     "sequence_id", "length", "n_count", "n_percent", "gc_percent",
     "longest_n_free", "pairs_found", "pairs_found_without_probe",
-    "main_reason", "primer_explain", "pair_explain",
+    "main_reason", "primer_explain", "pair_explain", "guide_sites",
 ]
 
 
@@ -240,6 +337,12 @@ def diagnose(args):
             for line in handle:
                 idx, longest, minimum = line.split()
                 skipped[int(idx)] = (int(longest), int(minimum))
+    guide_sites = {}
+    if args.guide_hits and os.path.exists(args.guide_hits):
+        with open(args.guide_hits, encoding="utf-8") as handle:
+            for line in handle:
+                idx, hits, total = line.split()
+                guide_sites[int(idx)] = (int(hits), int(total))
     with open(args.output, "w", encoding="utf-8") as out:
         out.write("#" + "\t".join(DIAG_COLUMNS) + "\n")
         for idx, (name, seq) in enumerate(seqs):
@@ -248,16 +351,22 @@ def diagnose(args):
             acgt = len(seq) - n
             gc = (100.0 * (seq.count("G") + seq.count("C")) / acgt) if acgt else 0.0
             longest = longest_n_free(seq)
-            pairs = n_pairs(rec)
-            fb_pairs = n_pairs(fb_by_key[seq_keys[idx]]) if seq_keys[idx] in fb_by_key else None
+            raw_pairs = n_pairs(rec)
+            pairs = len(pair_rows(rec, "", args.pam, args.require_pam)) if rec else 0
+            fb_rec = fb_by_key.get(seq_keys[idx])
+            fb_pairs = len(pair_rows(fb_rec, "", args.pam, args.require_pam)) if fb_rec is not None else None
             if idx in skipped:
                 reason = "skipped: longest N-free stretch %d nt is shorter than the minimum of %d nt" % skipped[idx]
             elif pairs > 0:
                 reason = "ok"
+            elif raw_pairs > 0 and pairs == 0 and not fb_pairs:
+                reason = "primer3 found %d pairs, but none has a PAM site (%s) between the primers" % (raw_pairs, args.pam)
             elif fb_pairs:
                 reason = "no pair with probe, but %d pairs possible without probe; " % fb_pairs + explain_reason(rec, longest)
             else:
                 reason = "no pair: " + explain_reason(rec, longest)
+            if idx in guide_sites and guide_sites[idx][1] and guide_sites[idx][0] < guide_sites[idx][1]:
+                reason += "; only %d of %d guide sequences found, primers designed without the missing ones" % guide_sites[idx]
             out.write("\t".join([
                 name, str(len(seq)), str(n), "%.1f" % (100.0 * n / len(seq) if seq else 0.0),
                 "%.1f" % gc, str(longest), str(pairs),
@@ -265,6 +374,7 @@ def diagnose(args):
                 reason,
                 rec.get("PRIMER_LEFT_EXPLAIN", "") + " | " + rec.get("PRIMER_RIGHT_EXPLAIN", ""),
                 rec.get("PRIMER_PAIR_EXPLAIN", ""),
+                str(guide_sites[idx][0]) if idx in guide_sites else "",
             ]) + "\n")
 
 
@@ -292,18 +402,26 @@ def main():
     a.add_argument("--tag", action="append")
     a.add_argument("--min-n-free", type=int, default=0, help="skip sequences whose longest N-free stretch is shorter than this")
     a.add_argument("--skipped-out", help="file to list the skipped sequences (index, longest N-free, minimum)")
+    a.add_argument("--guide", action="append", help="guide sequence; its site (either strand) must lie inside the amplicon (repeatable)")
+    a.add_argument("--guide-margin", type=int, default=0, help="extra nt around the guide site that must also lie inside the amplicon")
+    a.add_argument("--guide-out", help="file to list the number of guide sites per sequence")
     a.set_defaults(func=fasta2boulder)
     b = sub.add_parser("boulder2tab")
     b.add_argument("--input", required=True)
     b.add_argument("--output", required=True)
     b.add_argument("--fallback", help="primer3 output of a second run without probe")
     b.add_argument("--probe", type=int, default=0, help="1 if the main run picked a probe")
+    b.add_argument("--pam", help="IUPAC PAM motif; count its sites between the primers")
+    b.add_argument("--require-pam", action="store_true", help="drop pairs without a PAM site between the primers")
     b.set_defaults(func=boulder2tab)
     d = sub.add_parser("diagnose")
     d.add_argument("--fasta", required=True)
     d.add_argument("--input", required=True)
     d.add_argument("--fallback")
     d.add_argument("--skipped", help="list of sequences skipped by the N-free filter")
+    d.add_argument("--guide-hits", help="number of guide sites per sequence (from fasta2boulder --guide-out)")
+    d.add_argument("--pam", help="IUPAC PAM motif")
+    d.add_argument("--require-pam", action="store_true")
     d.add_argument("--output", required=True)
     d.set_defaults(func=diagnose)
     r = sub.add_parser("retag")
