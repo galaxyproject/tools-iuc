@@ -11,15 +11,15 @@ import argparse
 import csv
 import json
 import logging
-import os
 import sys
 from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 from alphagenome.data import genome
-from alphagenome.models import dna_client
-from alphagenome.models.variant_scorers import RECOMMENDED_VARIANT_SCORERS
+from alphagenome.models.v1 import dna_client
+from alphagenome.models.v1.variant_scorers import RECOMMENDED_VARIANT_SCORERS
+from alphagenome_model import add_model_arguments, create_model, get_api_key, is_local, prepare_local_inputs
 
 
 def _col_as_list(df, col):
@@ -173,7 +173,7 @@ def _load_mock_ism_results(path):
     return regions, data.get("scorers", [])
 
 
-__version__ = "0.6.1"
+__version__ = "0.11.0"
 
 ORGANISM_MAP = {
     "human": dna_client.Organism.HOMO_SAPIENS,
@@ -186,13 +186,6 @@ SEQUENCE_LENGTH_MAP = {
     "512KB": 524_288,
     "1MB": 1_048_576,
 }
-
-
-def create_model(api_key, local_model=False):
-    if local_model:
-        from alphagenome_research.model import dna_model
-        return dna_model.create_from_huggingface("all_folds")
-    return dna_client.create(api_key)
 
 
 def parse_bed(bed_path, max_regions, max_region_width):
@@ -234,6 +227,8 @@ def run(args):
     logging.info("Sequence length: %s", args.sequence_length)
     logging.info("Max regions: %d, max region width: %dbp", args.max_regions, args.max_region_width)
 
+    checkpoint_dir = prepare_local_inputs(args)
+
     if args.test_fixture:
         import json
         with open(args.test_fixture) as f:
@@ -262,10 +257,7 @@ def run(args):
         logging.info("Mock mode: wrote %d rows to %s", row_count, args.output)
         return
 
-    api_key = args.api_key or os.environ.get("ALPHAGENOME_API_KEY")
-    if not api_key and not args.local_model:
-        logging.error("No API key provided. Set ALPHAGENOME_API_KEY or use --api-key")
-        sys.exit(1)
+    api_key = get_api_key(args)
 
     organism = ORGANISM_MAP[args.organism]
     seq_length = SEQUENCE_LENGTH_MAP[args.sequence_length]
@@ -284,7 +276,7 @@ def run(args):
     logging.info("Loaded %d regions", len(regions))
 
     logging.info("Connecting to AlphaGenome...")
-    model = create_model(api_key, local_model=args.local_model)
+    model = create_model(args, api_key, checkpoint_dir)
     logging.info("Model ready.")
 
     stats = {"regions": 0, "scored": 0, "errors": 0}
@@ -309,11 +301,13 @@ def run(args):
                 interval = genome.Interval(chrom, start, end).resize(seq_length)
                 ism_interval = genome.Interval(chrom, start, end, strand="+")
 
+                # max_workers parallelises API requests; the local model batches on device instead
+                parallel = {} if is_local(model) else {"max_workers": args.max_workers}
                 results = model.score_ism_variants(
                     interval, ism_interval,
                     variant_scorers=selected_scorers,
                     organism=organism,
-                    max_workers=args.max_workers,
+                    **parallel,
                 )
 
                 # results is list[list[AnnData]] -- outer=variants (3*width), inner=scorers
@@ -333,7 +327,7 @@ def run(args):
                  stats["regions"], stats["scored"], stats["errors"])
 
     if stats["errors"] > 0 and stats["scored"] == 0:
-        logging.error("All regions failed. Check API key and network connectivity.")
+        logging.error("All regions failed; see the errors above.%s", "" if args.checkpoint else " Check API key and network connectivity.")
         sys.exit(1)
 
 
@@ -343,7 +337,7 @@ def parse_arguments():
     )
     parser.add_argument("--input", required=True, help="Input BED file")
     parser.add_argument("--output", required=True, help="Output TSV file")
-    parser.add_argument("--api-key", default=None, help="AlphaGenome API key (or set ALPHAGENOME_API_KEY)")
+    add_model_arguments(parser)
     parser.add_argument(
         "--organism", choices=["human", "mouse"], default="human",
     )
@@ -357,7 +351,6 @@ def parse_arguments():
     parser.add_argument("--max-regions", type=int, default=10)
     parser.add_argument("--max-region-width", type=int, default=200)
     parser.add_argument("--max-workers", type=int, default=5)
-    parser.add_argument("--local-model", action="store_true")
     parser.add_argument("--test-fixture", default=None,
                         help="Test fixture JSON for CI testing (bypasses API)")
     parser.add_argument("--mock-ism-results", default=None,
