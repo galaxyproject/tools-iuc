@@ -58,10 +58,77 @@ adata = ad.io.read_loom(
     #if $delimiter != ','
         #set delimiter='\\t'
     #end if
+    ## data_column params arrive as 1-based column numbers ("4,5" when multiple)
+    #set $spatial_idx = []
+    #if str($in.spatial_cols) not in ('', 'None')
+        #set $spatial_idx = [int(c) for c in str($in.spatial_cols).split(',') if c.strip()]
+    #end if
+    #set $obs_column_idx = []
+    #if str($in.obs_cols) not in ('', 'None')
+        #set $obs_column_idx = [int(c) for c in str($in.obs_cols).split(',') if c.strip()]
+    #end if
+    #set $obs_index_idx = 0
+    #if str($in.obs_index) not in ('', 'None')
+        #set $obs_index_idx = int(str($in.obs_index))
+    #end if
+    #if $spatial_idx or $obs_column_idx or $obs_index_idx
+import pandas as pd
+from scipy.sparse import csr_matrix
+
+table = pd.read_csv(
+    '$in.input',
+    sep='$delimiter')
+
+def _resolve_columns(column_numbers):
+    columns = []
+    for number in column_numbers:
+        if number < 1 or number > len(table.columns):
+            raise ValueError(f"Selected column number {number} is out of range (1-{len(table.columns)})")
+        columns.append(table.columns[number - 1])
+    return columns
+
+spatial_names = _resolve_columns($spatial_idx)
+obs_column_names = _resolve_columns($obs_column_idx)
+obs_index_name = table.columns[$obs_index_idx - 1] if $obs_index_idx else None
+
+if spatial_names and len(spatial_names) not in (2, 3):
+    raise ValueError(f"Spatial coordinate selection must be 2 or 3 columns, got: {spatial_names}")
+shared_columns = sorted(set(spatial_names) & set(obs_column_names))
+if shared_columns:
+    raise ValueError(f"Columns cannot be used both as spatial coordinates and as observations: {shared_columns}")
+if obs_index_name and obs_index_name in spatial_names + obs_column_names:
+    raise ValueError(f"The obs index column must not also be selected as spatial coordinate or observation: {obs_index_name}")
+
+if obs_index_name:
+    index_column = obs_index_name
+elif $in.first_column_names:
+    index_column = table.columns[0]
+else:
+    index_column = None
+if index_column is not None:
+    obs_index = table[index_column].astype(str)
+    table = table.drop(columns=[index_column])
+else:
+    obs_index = None
+
+counts = table.drop(columns=spatial_names + obs_column_names)
+obs_df = table[obs_column_names].copy()
+if obs_index is None:
+    obs_index = pd.RangeIndex(counts.shape[0]).astype(str)
+obs_index.name = None
+obs_df.index = obs_index
+
+adata = ad.AnnData(
+    X=csr_matrix(counts.to_numpy(dtype='float32')),
+    obs=obs_df,
+    var=pd.DataFrame(index=counts.columns),
+    obsm={'spatial': table[spatial_names].to_numpy(dtype=float)} if spatial_names else None)
+    #else
 adata = ad.io.read_csv(
     '$in.input',
     delimiter='$delimiter',
     first_column_names=$in.first_column_names)
+    #end if
 ## convert into sparse matrix. Dense matrix needs large disk space and higher access times
 from scipy.sparse import csr_matrix
 adata.X = csr_matrix(adata.X)
@@ -136,6 +203,9 @@ print(adata)
             <when value="tabular">
                 <param name="input" type="data" format="tabular,csv,tsv" label="Annotated data matrix"/>
                 <param name="first_column_names" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Does the first column store the row names?"/>
+                <param name="spatial_cols" type="data_column" data_ref="input" use_header_names="true" multiple="true" optional="true" label="Columns holding spatial coordinates" help="Select exactly 2 or 3 columns (e.g. X_centroid and Y_centroid). They are stored in obsm['spatial'] as a float array and are excluded from X. Leave empty for non-spatial data."/>
+                <param name="obs_cols" type="data_column" data_ref="input" use_header_names="true" multiple="true" optional="true" label="Additional columns to store in obs" help="Each selected column becomes an observation annotation (e.g. Area, CellType) and is excluded from X. Numeric columns stay numeric, text columns become categorical. Columns selected here must not be selected as spatial coordinates."/>
+                <param name="obs_index" type="data_column" data_ref="input" use_header_names="true" optional="true" label="Column to use as obs index (obs_names)" help="The column is consumed as cell identifiers and is not kept as an observation annotation. When unset, the first column is used as obs index if 'Does the first column store the row names?' is enabled, otherwise the cells are numbered starting at 0."/>
             </when>
             <when value="10x_h5">
                 <param name="input" type="data" format="h5" label="Data matrix"/>
@@ -235,6 +305,52 @@ print(adata)
                 <has_text_matching expression="first_column_names=True"/>
                 <has_text_matching expression="3 × 2"/>
             </assert_stdout>
+        </test>
+        <test expect_num_outputs="1">
+            <!-- cell-by-gene table with spatial coordinates: spatial_cols only -->
+            <conditional name="in">
+                <param name="adata_format" value="tabular"/>
+                <param name="input" value="spatial_table.csv"/>
+                <param name="first_column_names" value="false"/>
+                <param name="spatial_cols" value="4,5"/>
+            </conditional>
+            <assert_stderr>
+                <not_has_text text="deprecated"/>
+            </assert_stderr>
+            <assert_stdout>
+                <has_text_matching expression="10 × 3"/>
+                <has_text_matching expression="obsm: 'spatial'"/>
+            </assert_stdout>
+            <output name="anndata" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obsm/spatial,var/_index"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <!-- cell-by-gene table with spatial coordinates, cell metadata and cell identifiers -->
+            <conditional name="in">
+                <param name="adata_format" value="tabular"/>
+                <param name="input" value="spatial_table_meta.csv"/>
+                <param name="first_column_names" value="false"/>
+                <param name="spatial_cols" value="5,6"/>
+                <param name="obs_cols" value="7,8"/>
+                <param name="obs_index" value="1"/>
+            </conditional>
+            <assert_stderr>
+                <not_has_text text="deprecated"/>
+            </assert_stderr>
+            <assert_stdout>
+                <has_text_matching expression="10 × 3"/>
+                <has_text_matching expression="obs: 'Area', 'CellType'"/>
+                <has_text_matching expression="obsm: 'spatial'"/>
+            </assert_stdout>
+            <output name="anndata" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="obsm/spatial,obs/Area,obs/CellType,var/_index"/>
+                    <has_text text="cell_7"/>
+                </assert_contents>
+            </output>
         </test>
         <test expect_num_outputs="1">
             <conditional name="in">
@@ -385,6 +501,16 @@ This tool creates an AnnData from several input types:
 - Tabular (`read_csv method <https://anndata.scverse.org/en/stable/generated/anndata.io.read_csv.html>`__)
 - Matrix Market (mtx), from Cell ranger or not (`read_mtx method <https://anndata.scverse.org/en/stable/generated/anndata.io.read_mtx.html>`__)
 - UMI tools (`read_umi_tools method <https://anndata.scverse.org/en/stable/generated/anndata.io.read_umi_tools.html>`__)
+
+**Tabular, CSV, TSV**
+
+The table should be a cell-by-gene matrix: one row per cell and one column per gene, with the gene names in the header line. Optionally, extra columns can hold per-cell metadata or spatial coordinates:
+
+- **Spatial coordinates** (spatial_cols): the 2 or 3 columns holding the spatial coordinates of every cell, e.g. `X_centroid` and `Y_centroid`. They are stored in `obsm['spatial']` as a float array of shape (number of cells, number of coordinates) and are excluded from `X`.
+- **Cell metadata** (obs_cols): additional columns that are moved into `obs`, e.g. `Area` and `CellType`, and excluded from `X`. Numeric columns stay numeric, text columns become categorical.
+- **Cell identifiers** (obs_index): the column whose values become `obs_names`. The column is consumed and is not kept as an observation annotation. When left empty, the first column is used as obs index if *Does the first column store the row names?* is enabled, otherwise the cells are numbered starting at 0.
+
+This makes it possible to import spatial transcriptomics data: a cell-by-gene count table with per-cell centroid coordinates and annotations becomes an AnnData object ready for scanpy / squidpy, with the coordinates in `.obsm['spatial']` as expected by e.g. `squidpy.pl.spatial_scatter` and `scanpy.pl.spatial`.
 
 @HELP@
     ]]></help>
