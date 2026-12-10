@@ -11,7 +11,7 @@
             ## file the input's extension to keep the result matching format_source
             #if $discard_quality
                 #set $ext = 'fasta'
-            #elif $fastx_input.is_select == "single"
+            #elif $fastx_input.is_select in ("single", "interleaved")
                 #set $ext = str($fastx_input.single_file.ext)
             #else
                 #set $ext = str($fastx_input.pair.forward.ext)
@@ -20,12 +20,20 @@
             deacon filter
             #if $index_type.is_select == "own"
                 '$index_type.index_file'
-            #else
+            #elif $index_type.is_select == "dm"
                 '$index_type.from_dm.fields.path'
+            #else
+                ## '-' means no index: nothing matches, so search mode emits no
+                ## records and deplete mode passes every record through
+                -
             #end if
-            #if $fastx_input.is_select == "single"
+            #if $fastx_input.is_select in ("single", "interleaved")
                 '$fastx_input.single_file'
                 -o 'output_single.$ext'
+                #if $fastx_input.is_select == "interleaved"
+                    --interleaved
+                    $fastx_input.check_pairs
+                #end if
             #else
                 '$fastx_input.pair.forward'
                 -o 'output_forward.$ext'
@@ -36,16 +44,27 @@
             -a ${abs_threshold}
             -r ${rel_threshold}
             -p ${prefix_length}
+            #if str($complexity_threshold) != ""
+                -c ${complexity_threshold}
+            #end if
             $deplete
             $rename
             $discard_quality
             $ordered
-            $summary
+            #if $summary
+                --summary '$json'
+            #end if
+            #if $debug
+                --debug debug.tsv
+            #end if
             -t "\${GALAXY_SLOTS:-8}"
 
             &&
 
-            #if $fastx_input.is_select == "single"
+            #if $debug
+                mv debug.tsv '$debug_tsv' &&
+            #end if
+            #if $fastx_input.is_select in ("single", "interleaved")
                 mv 'output_single.$ext' '$file_single'
             #else
                 mv 'output_forward.$ext' '$pair_out.forward' &&
@@ -59,6 +78,7 @@
             <param name="is_select" type="select" label="Use pre-built index files?">
                 <option value="own">Use own index file</option>
                 <option value="dm">Use index file from DM</option>
+                <option value="none">No index (match nothing, e.g. for read and base counting)</option>
             </param>
             <when value="own">
                 <param name="index_file" type="data" format="deacon.idx" label="Input own index file"/>
@@ -66,11 +86,13 @@
             <when value="dm">
                 <expand macro="dm_ref"/>
             </when>
+            <when value="none"/>
         </conditional>
         <conditional name="fastx_input">
             <param name="is_select" type="select" label="Single or paired input">
                 <option value="single">Single input</option>
                 <option value="paired">Paired with 2 single files</option>
+                <option value="interleaved">Interleaved paired reads in a single file</option>
             </param>
             <when value="single">
                 <param name="single_file" type="data" format="fasta,fastqsanger,fastqillumina,fasta.gz,fastqsanger.gz,fastqillumina.gz" label="Input file to be filtered"/>
@@ -79,22 +101,31 @@
                 <param name="pair" type="data_collection" collection_type="paired" format="fasta,fastqsanger,fastqillumina,fasta.gz,fastqsanger.gz,fastqillumina.gz" label="Input first file here from pair"/>
                 <param argument="--check-pairs" type="boolean" falsevalue="" truevalue="--check-pairs" checked="false" label="Validate paired record names" help="Fail if mate names do not match, expecting either Illumina CASAVA 1: and 2: fields or names suffixed with /1 and /2"/>
             </when>
+            <when value="interleaved">
+                <param name="single_file" type="data" format="fasta,fastqsanger,fastqillumina,fasta.gz,fastqsanger.gz,fastqillumina.gz" label="Interleaved input file to be filtered" help="Mates must alternate (record 1 of pair 1, record 2 of pair 1, ...). Both mates are kept or discarded together, and the output stays interleaved"/>
+                <param argument="--check-pairs" type="boolean" falsevalue="" truevalue="--check-pairs" checked="false" label="Validate paired record names" help="Fail if mate names do not match, expecting either Illumina CASAVA 1: and 2: fields or names suffixed with /1 and /2"/>
+            </when>
         </conditional>
         <param argument="--abs-threshold" type="integer" min="1" max="65535" value="2" label="Set absolute number threshold" help="Minimum absolute number of minimizer hits for a match"/>
         <param argument="--rel-threshold" type="float" min="0.0" value="0.01" max="1.0" label="Set relative proportion threshold" help="Minimum relative proportion of minimizer hits for a match"/>
         <param argument="--prefix-length" type="integer" value="0" label="Set prefix length" help="Search only the first N nucleotides per sequence (0 = entire sequence)"/>
+        <param argument="--complexity-threshold" type="float" min="0.0" max="1.0" optional="true" label="Complexity threshold" help="Ignore minimizer hits whose kdust complexity is below this value, so low-complexity sequence (e.g. repeats, homopolymers) does not cause matches. Leave empty to count all hits"/>
         <param argument="--deplete" type="boolean" falsevalue="" truevalue="--deplete" checked="false" label="Invert filtering" help="The output will contained the non-matching sequences instead of the matching sequences when this flag is set"/>
         <param argument="--rename" type="boolean" falsevalue="" truevalue="--rename" checked="false" label="Rename headers" help="Replace sequence headers with incrementing numbers"/>
         <param argument="--discard-quality" type="boolean" falsevalue="" truevalue="--discard-quality" checked="false" label="Discard quality scores" help="Emit uncompressed FASTA regardless of input format"/>
         <param argument="--ordered" type="boolean" falsevalue="" truevalue="--ordered" checked="false" label="Preserve input record order" help="Deterministic output order, at a small cost in speed. Also makes header renaming deterministic"/>
-        <param argument="--summary" type="boolean" falsevalue="" truevalue="--summary '$json'" checked="false" label="Output a JSON summary file"/>
-        </inputs>
+        <param argument="--summary" type="boolean" truevalue="true" falsevalue="false" checked="false" label="Output a JSON summary file"/>
+        <param argument="--debug" type="boolean" truevalue="true" falsevalue="false" checked="false" label="Output per-record minimizer hits" help="Writes a TSV with one row per record (id, len, hits, minimizers, match, keep, hit_kmers). Disables early exit, so filtering is slower"/>
+    </inputs>
     <outputs>
         <data name="json" format="json" label="${tool.name} on ${on_string}: JSON summary file">
             <filter>summary</filter>
         </data>
+        <data name="debug_tsv" format="tabular" label="${tool.name} on ${on_string}: Per-record minimizer hits">
+            <filter>debug</filter>
+        </data>
         <data name="file_single" format_source="fastx_input|single_file" label="${tool.name} on ${on_string}: Single file">
-            <filter>fastx_input['is_select'] == "single"</filter>
+            <filter>fastx_input['is_select'] in ("single", "interleaved")</filter>
             <expand macro="discard_quality_format"/>
         </data>
         <collection name="pair_out" type="paired" format_source="fastx_input|pair" label="${tool.name} on ${on_string}: Paired output">
@@ -168,7 +199,12 @@
             <param name="rel_threshold" value="0.5"/>
             <param name="prefix_length" value="3"/>
             <output name="file_single" file="filter_single_setting.fasta.gz" ftype="fasta.gz" compare="sim_size"/>
-            <output name="json" file="test.json" ftype="json" compare="sim_size"/>
+            <output name="json" ftype="json">
+                <assert_contents>
+                    <has_text text="&quot;seqs_in&quot;: 1"/>
+                    <has_text text="&quot;abs_threshold&quot;: 5"/>
+                </assert_contents>
+            </output>
         </test>
         <test expect_num_outputs="3">
             <conditional name="index_type">
@@ -223,6 +259,84 @@
                 <element name="reverse" value="filter_checkpairs_second.fastq.gz" ftype="fastqsanger.gz" compare="sim_size"/>
             </output_collection>
         </test>
+        <!-- Interleaved input: mates stay together and output stays interleaved; debug TSV has one row per pair -->
+        <test expect_num_outputs="2">
+            <conditional name="index_type">
+                <param name="is_select" value="own"/>
+                <param name="index_file" value="test_fastq_gz.deacon.idx" ftype="deacon.idx"/>
+            </conditional>
+            <conditional name="fastx_input">
+                <param name="is_select" value="interleaved"/>
+                <param name="single_file" value="interleaved.fastqsanger.gz" ftype="fastqsanger.gz"/>
+                <param name="check_pairs" value="true"/>
+            </conditional>
+            <param name="debug" value="true"/>
+            <output name="file_single" ftype="fastqsanger.gz" decompress="true">
+                <assert_contents>
+                    <has_n_lines n="16"/>
+                    <has_line_matching expression="^@S0R10079/1$"/>
+                    <has_line_matching expression="^@S0R10079/2$"/>
+                    <has_line_matching expression="^@S0R6353/2$"/>
+                </assert_contents>
+            </output>
+            <output name="debug_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="3"/>
+                    <has_line_matching expression="^id\tlen\thits\tminimizers\tmatch\tkeep\thit_kmers$"/>
+                    <has_line_matching expression="^S0R10079/1\t300\t.*"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- A complexity threshold of 1.0 ignores every minimizer hit, so the otherwise matching record is dropped -->
+        <test expect_num_outputs="2">
+            <conditional name="index_type">
+                <param name="is_select" value="own"/>
+                <param name="index_file" value="A1.deacon.idx" ftype="deacon.idx"/>
+            </conditional>
+            <conditional name="fastx_input">
+                <param name="is_select" value="single"/>
+                <param name="single_file" value="A1_forward.fasta.gz" ftype="fasta.gz"/>
+            </conditional>
+            <param name="complexity_threshold" value="1.0"/>
+            <param name="summary" value="true"/>
+            <output name="file_single" ftype="fasta.gz" decompress="true">
+                <assert_contents>
+                    <has_size value="0"/>
+                </assert_contents>
+            </output>
+            <output name="json" ftype="json">
+                <assert_contents>
+                    <has_text text="&quot;seqs_in&quot;: 1"/>
+                    <has_text text="&quot;seqs_out&quot;: 0"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- No index + deplete: every record passes through, summary reports the counts -->
+        <test expect_num_outputs="2">
+            <conditional name="index_type">
+                <param name="is_select" value="none"/>
+            </conditional>
+            <conditional name="fastx_input">
+                <param name="is_select" value="single"/>
+                <param name="single_file" value="A1_forward.fasta.gz" ftype="fasta.gz"/>
+            </conditional>
+            <param name="deplete" value="true"/>
+            <param name="summary" value="true"/>
+            <output name="file_single" ftype="fasta.gz" decompress="true">
+                <assert_contents>
+                    <has_text text="&gt;S0R10079/1"/>
+                    <has_n_lines n="2"/>
+                </assert_contents>
+            </output>
+            <output name="json" ftype="json">
+                <assert_contents>
+                    <has_text text="&quot;index&quot;: &quot;-&quot;"/>
+                    <has_text text="&quot;seqs_in&quot;: 1"/>
+                    <has_text text="&quot;seqs_out&quot;: 1"/>
+                    <has_text text="&quot;bp_in&quot;: 150"/>
+                </assert_contents>
+            </output>
+        </test>
     </tests>
     <help>
         <![CDATA[
@@ -234,14 +348,17 @@
             **Input**
 
             - Index file which is used as base to filter out all sequences not contain in this file (Own file or a file from DM can be used)
+            - Alternatively, "No index" matches no sequences: with the deplete option every sequence passes through unchanged, which together with the JSON summary gives fast read and base counts (without deplete the output is empty)
             - A fasta/fastq file (gzip supported)
-            - Optional: A second fasta/fastq file when paired input is chosen 
+            - Optional: A second fasta/fastq file when paired input is chosen
+            - Alternatively, a single file with interleaved mates (pair 1 mate 1, pair 1 mate 2, ...). Mates are kept or discarded together and the output stays interleaved
             
             **Output**
 
             - A fasta/fastq file (gzip or not depend on the input) where matching sequences are stored. NOTE: when deplete option is used then this file contained all non-matching sequences
             - Optional: When paired input is chosen then there will be a second fasta/fastq output
-            - Optional: A summary file in JSON format            
+            - Optional: A summary file in JSON format
+            - Optional: A tabular file with per-record minimizer hits (debug output)
         
         ]]>
     </help>
