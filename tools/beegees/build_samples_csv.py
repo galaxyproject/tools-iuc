@@ -38,11 +38,25 @@ TAX_COLS = ['phylum', 'class', 'order', 'family', 'genus', 'species']
 # Sample IDs become Snakemake wildcards, file names and shell text. No underscores:
 # BeeGees splits file names on '_'.
 SAMPLE_ID = re.compile(r'[A-Za-z0-9.-]+')
+# File names in the CSVs, and so the names of the datasets they refer to. Galaxy rewrites
+# characters such as ' in the names of directly selected datasets (to __sq__), but not in
+# collection element names; it keeps these characters as they are in both.
+FILE_NAME = re.compile(r'[A-Za-z0-9._-]+')
 
 
 def err(stage, msg):
     print(f'[build_samples_csv] ERROR ({stage}): {msg}', file=sys.stderr)
     sys.exit(1)
+
+
+def check_file_names(names, stage):
+    """Stop if a file name given in a CSV (without any directory part) is not plain."""
+    bad = sorted({base_name(n) for n in names if n and n.strip() and not FILE_NAME.fullmatch(base_name(n))})
+    if bad:
+        err(stage,
+            'File names may only contain letters, digits, dots, hyphens and underscores '
+            '(no spaces or other characters). Rename these datasets in Galaxy and in the CSV: '
+            f'{", ".join(repr(n) for n in bad)}')
 
 
 def resolve_col(fieldnames, aliases):
@@ -150,6 +164,7 @@ def read_reference_csv(csv_path, names, paths, path_col, sample_ids, stage, what
     no_ref = [i for i in sample_ids if not (rows.get(i, {}).get(path_col) or '').strip()]
     if no_ref:
         err(stage, f'No {path_col} given for sample(s): {", ".join(no_ref)}' + missing_hint)
+    check_file_names([rows[i][path_col] for i in sample_ids], stage)
     return fieldnames, rows, path_map, stem_map
 
 
@@ -310,6 +325,8 @@ def main():
         err('sample IDs', f'Duplicate IDs: {", ".join(set(dupes))}')
 
     # ── Stage 5: resolve filenames to symlinks of the read datasets ──
+    check_file_names([r[col['forward']] for r in rows] + ([r.get(rev_col, '') for r in rows] if rev_col else []),
+                     'file names')
     os.makedirs(args.reads_dir, exist_ok=True)
 
     def resolve(filename, sid, read):
