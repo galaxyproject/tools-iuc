@@ -2,33 +2,27 @@
 
 The user provides a CSV with columns ID, forward, [reverse] and the taxonomy
 columns, where forward/reverse are bare filenames (not full paths). This
-script maps those filenames to datasets in the Galaxy collection, links each
+script maps those filenames to the selected Galaxy datasets, links each
 dataset under a fixed name built from the validated sample ID (reads/<ID>_R1.fastq.gz,
 references/<ID>_protein.fasta), then writes the resolved CSV that BeeGees expects.
-No name taken from the CSV or the collection reaches a path, because BeeGees puts
+No name taken from the CSV or a dataset reaches a path, because BeeGees puts
 paths into shell commands unquoted. All other columns are passed through unchanged.
 
 Usage:
-    python build_samples_csv.py
-        --samples-csv  /path/to/user_samples.csv
-        --output       samples.csv
-        --collection-names  name1 name2 ...
-        --collection-paths  /abs/path1 /abs/path2 ...
-        [--reads-dir   reads]
-        [--refs-csv    /path/to/user_sequence_references.csv
-         --ref-names   name1 ...  --ref-paths  /abs/path1 ...
-         --refs-output sequence_references.csv  --refs-dir  references]
-        [--filter-refs-csv  /path/to/user_filter_references.csv
-         --filter-ref-names name1 ...  --filter-ref-paths /abs/path1 ...
-         --filter-refs-dir  reference_filter]
+    python build_samples_csv.py --inputs beegees_inputs.json
+
+The inputs JSON is written by the Galaxy tool (a configfile). It holds the
+samples CSV, the read datasets as {"name", "path"} pairs, the sequence references
+CSV and protein references, and the optional reference filter settings.
 
 The optional filter references are DNA FASTAs for the reference-based filter
-(fasta_cleaner step 4). They are linked as <filter-refs-dir>/<ID>_reference.fasta,
+(fasta_cleaner step 4). They are linked as reference_filter/<ID>_reference.fasta,
 the name BeeGees looks for in its reference_dir.
 """
 
 import argparse
 import csv
+import json
 import os
 import re
 import sys
@@ -96,7 +90,7 @@ def strip_ext(name, exts):
 
 
 def build_path_map(names, paths, exts):
-    """Map collection element names, and their extension-less stems, to dataset paths."""
+    """Map dataset names, and their extension-less stems, to dataset paths."""
     exact = dict(zip(names, paths))
     stems = {}
     for name, path in exact.items():
@@ -109,37 +103,37 @@ def base_name(path):
 
     Users name files, not paths: Galaxy decides where datasets live. A path written
     by another tool on the user's own machine (e.g. gene-fetch's protein_reference_path)
-    is reduced to its file name and looked up in the collection like any other name.
+    is reduced to its file name and looked up among the datasets like any other name.
     """
     return re.split(r'[\\/]', path.strip())[-1]
 
 
 def resolve_file(filename, label, path_map, stem_map, exts, collection, link_dir, link_stem, link_ext):
-    """Find filename in a collection and return a symlink to it, named <link_stem><link_ext>, under link_dir."""
+    """Find filename among the datasets and return a symlink to it, named <link_stem><link_ext>, under link_dir."""
     filename = base_name(filename)
     if filename in path_map:
         return link_dataset(path_map[filename], link_dir, link_stem, link_ext)
-    # Galaxy collections often drop extensions (test_R1 vs test_R1.fastq.gz)
+    # Galaxy dataset and collection element names often drop extensions (test_R1 vs test_R1.fastq.gz)
     candidates = stem_map.get(strip_ext(filename, exts), [])
     if len(candidates) == 1:
         return link_dataset(candidates[0], link_dir, link_stem, link_ext)
     if len(candidates) > 1:
         err('file resolution',
-            f'{label}: "{filename}" matches more than one element of the {collection} collection; '
-            'make the collection element names unique.')
+            f'{label}: "{filename}" matches more than one of the {collection} datasets; '
+            'give the datasets unique names.')
     err('file resolution',
-        f'{label}: "{filename}" not found in the {collection} collection.\n'
+        f'{label}: "{filename}" not found among the {collection} datasets.\n'
         f'  Available: {", ".join(sorted(path_map))}')
 
 
 def read_reference_csv(csv_path, names, paths, path_col, sample_ids, stage, what, missing_hint=''):
-    """Read a per-sample references CSV (ID, <path_col>, ...) and its collection.
+    """Read a per-sample references CSV (ID, <path_col>, ...) and its datasets.
 
     Every sample needs a row with a non-empty path_col. Returns the CSV's field
-    names, its rows keyed by ID, and the collection's name and stem maps.
+    names, its rows keyed by ID, and the datasets' name and stem maps.
     """
     if len(names) != len(paths):
-        err(stage, f'{what} collection: {len(names)} names but {len(paths)} paths')
+        err(stage, f'{what} datasets: {len(names)} names but {len(paths)} paths')
     path_map, stem_map = build_path_map(names, paths, FASTA_EXTS)
 
     if not os.path.isfile(csv_path):
@@ -160,7 +154,7 @@ def read_reference_csv(csv_path, names, paths, path_col, sample_ids, stage, what
 
 
 def resolve_references(args, sample_ids):
-    """Write a sequence references CSV whose protein_reference_path points to collection datasets."""
+    """Write a sequence references CSV whose protein_reference_path points to the selected datasets."""
     fieldnames, rows, path_map, stem_map = read_reference_csv(
         args.refs_csv, args.ref_names, args.ref_paths, 'protein_reference_path',
         sample_ids, 'references', 'sequence references')
@@ -221,35 +215,51 @@ def resolve_filter_references(args, sample_ids):
     print(f'[build_samples_csv] resolved {len(sample_ids)} filter reference(s) into {args.filter_refs_dir}/')
 
 
+def load_inputs(path):
+    """Read the inputs JSON written by the Galaxy tool."""
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        err('inputs', f'Could not read {path}: {e}')
+
+
+def names_and_paths(datasets, what):
+    """Split [{"name": ..., "path": ...}, ...] into a list of names and a list of paths."""
+    if not isinstance(datasets, list) or not all(
+            isinstance(d, dict) and isinstance(d.get('name'), str) and isinstance(d.get('path'), str)
+            for d in datasets):
+        err('inputs', f'{what}: expected a list of {{"name", "path"}} entries')
+    return [d['name'] for d in datasets], [d['path'] for d in datasets]
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--samples-csv', required=True)
-    parser.add_argument('--output', required=True)
-    parser.add_argument('--collection-names', nargs='*', default=[])
-    parser.add_argument('--collection-paths', nargs='*', default=[])
+    parser.add_argument('--inputs', required=True, help='inputs JSON written by the Galaxy tool')
+    parser.add_argument('--output', default='samples.csv')
     parser.add_argument('--reads-dir', default='reads')
-    # References CSV + protein FASTA collection
-    parser.add_argument('--refs-csv', default=None)
     parser.add_argument('--refs-output', default='sequence_references.csv')
-    parser.add_argument('--ref-names', nargs='*', default=[])
-    parser.add_argument('--ref-paths', nargs='*', default=[])
     parser.add_argument('--refs-dir', default='references')
-    # Filter references CSV + DNA FASTA collection (reference-based filter)
-    parser.add_argument('--filter-refs-csv', default=None)
-    parser.add_argument('--filter-ref-names', nargs='*', default=[])
-    parser.add_argument('--filter-ref-paths', nargs='*', default=[])
     parser.add_argument('--filter-refs-dir', default='reference_filter')
     args = parser.parse_args()
+
+    inputs = load_inputs(args.inputs)
+    args.samples_csv = inputs['samples_csv']
+    args.collection_names, args.collection_paths = names_and_paths(inputs['reads'], 'reads')
+    args.refs_csv = inputs['sequence_references_csv']
+    args.ref_names, args.ref_paths = names_and_paths(inputs['protein_references'], 'protein references')
+    reference_filter = inputs['fasta_cleaner'].get('reference_filter')
+    args.filter_refs_csv = None
+    if reference_filter:
+        args.filter_refs_csv = reference_filter['references_csv']
+        args.filter_ref_names, args.filter_ref_paths = names_and_paths(
+            reference_filter['references'], 'filter references')
 
     # ── Stage 1: input file exists ──
     if not os.path.isfile(args.samples_csv):
         err('samples CSV', f'File not found: {args.samples_csv}')
 
-    # ── Stage 2: collection consistency ──
-    if len(args.collection_names) != len(args.collection_paths):
-        err('collection',
-            f'--collection-names ({len(args.collection_names)}) and '
-            f'--collection-paths ({len(args.collection_paths)}) have different counts')
+    # ── Stage 2: read datasets ──
     path_map, stem_map = build_path_map(args.collection_names, args.collection_paths, FASTQ_EXTS)
 
     # ── Stage 3: parse and validate CSV columns ──
@@ -299,7 +309,7 @@ def main():
     if dupes:
         err('sample IDs', f'Duplicate IDs: {", ".join(set(dupes))}')
 
-    # ── Stage 5: resolve filenames to symlinks of collection datasets ──
+    # ── Stage 5: resolve filenames to symlinks of the read datasets ──
     os.makedirs(args.reads_dir, exist_ok=True)
 
     def resolve(filename, sid, read):

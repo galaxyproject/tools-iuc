@@ -1,14 +1,17 @@
-"""Build config.yaml for BeeGees from Galaxy tool form parameters.
+"""Build config.yaml and a Snakemake profile for BeeGees from the Galaxy tool form.
 
-Called by the Galaxy wrapper before `beegees run`. All arguments are passed
-by the Cheetah command block as resolved strings/paths.
+Called by the Galaxy wrapper before `beegees run`. The form values come from the
+inputs JSON written by the tool (a configfile), so no user value passes through
+the shell. The job's CPU and memory budget come from GALAXY_SLOTS and
+GALAXY_MEMORY_MB.
 
 Usage:
-    python build_config_yaml.py --output config.yaml [options]
+    python build_config_yaml.py --inputs beegees_inputs.json
 """
 
 import argparse
 import glob
+import json
 import os
 import re
 import sys
@@ -41,6 +44,20 @@ def stage_blast_prefix(prefix, stage_dir='blast_db'):
     return placeholder
 
 
+def stage_blast_fasta(fasta, stage_dir='blast_db'):
+    """Link an uploaded BLAST database FASTA as <stage_dir>/blast_db.fasta.
+
+    tv_local_blast.py only runs makeblastdb for .fasta/.fa/.fas files, and writes
+    the index next to the file, so the dataset is linked under a .fasta name.
+    """
+    os.makedirs(stage_dir, exist_ok=True)
+    link = os.path.join(stage_dir, 'blast_db.fasta')
+    if os.path.lexists(link):
+        os.remove(link)
+    os.symlink(os.path.abspath(fasta), link)
+    return link
+
+
 def validate(args):
     # ── Stage 1: samples file ──
     if not os.path.isfile(args.samples_file):
@@ -52,7 +69,7 @@ def validate(args):
 
     # ── Stage 3: fastp adapters — both or neither, nucleotide codes only ──
     if bool(args.fastp_adapter_r1) != bool(args.fastp_adapter_r2):
-        err('fastp', 'Provide both --fastp-adapter-r1 and --fastp-adapter-r2, or neither')
+        err('fastp', 'Provide both adapter sequences (R1 and R2), or neither')
     # The form validates this too; checked again because BeeGees puts adapters in a shell command unquoted
     for name, seq in (('R1', args.fastp_adapter_r1), ('R2', args.fastp_adapter_r2)):
         if seq and not IUPAC_NUCLEOTIDES.fullmatch(seq):
@@ -60,11 +77,11 @@ def validate(args):
 
     # ── Stage 4: barcode recovery ──
     if not args.br_r:
-        err('barcode recovery', '--br-r must contain at least one value')
+        err('barcode recovery', 'Select at least one r value')
     if not args.br_s:
-        err('barcode recovery', '--br-s must contain at least one value')
+        err('barcode recovery', 'Select at least one s value')
     if not 0.0 <= args.br_t <= 1.0:
-        err('barcode recovery', f'--br-t must be between 0 and 1, got {args.br_t}')
+        err('barcode recovery', f'The consensus threshold t must be between 0 and 1, got {args.br_t}')
 
     # ── Stage 5: fasta_cleaner ──
     # The reference-based filter needs a directory of <ID>_reference.fasta files
@@ -74,13 +91,17 @@ def validate(args):
         args.fc_reference_dir = os.path.abspath(args.fc_reference_dir)
 
     # ── Stage 6: taxonomic validation ──
-    if not os.path.exists(args.tv_blast_db):
+    if args.tv_blast_db_source == 'history':
+        if not os.path.isfile(args.tv_blast_db):
+            err('taxonomic validation', f'BLAST database FASTA not found: {args.tv_blast_db}')
+        args.tv_blast_db = stage_blast_fasta(args.tv_blast_db)
+    else:
         # Pre-installed databases (blastdb data table) are a name prefix, not a file
         args.tv_blast_db = stage_blast_prefix(args.tv_blast_db)
     if not os.path.isfile(args.tv_db_taxonomy):
         err('taxonomic validation', f'Taxonomy TSV not found: {args.tv_db_taxonomy}')
     if not 0 <= args.tv_min_pident <= 100:
-        err('taxonomic validation', f'--tv-min-pident must be 0-100, got {args.tv_min_pident}')
+        err('taxonomic validation', f'The minimum percent identity must be 0-100, got {args.tv_min_pident}')
 
 
 # Rule resource defaults — not exposed in the Galaxy form.
@@ -110,65 +131,79 @@ RULE_DEFAULTS = {
 }
 
 
+def env_int(name, default):
+    """Integer from a Galaxy job environment variable, or default when unset or invalid."""
+    try:
+        return int(os.environ.get(name, ''))
+    except ValueError:
+        return default
+
+
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--output', required=True, metavar='PATH')
+    p.add_argument('--inputs', required=True, help='inputs JSON written by the Galaxy tool')
+    p.add_argument('--output', default='config.yaml')
+    p.add_argument('--samples-file', default='samples.csv')
+    p.add_argument('--sequence-reference-file', default='sequence_references.csv',
+                   help='references CSV written by build_samples_csv.py')
+    p.add_argument('--reference-filter-dir', default='reference_filter',
+                   help='directory of <ID>_reference.fasta links written by build_samples_csv.py')
+    p.add_argument('--output-dir', default='beegees_output')
+    p.add_argument('--profile-dir', default='galaxy_profile',
+                   help='write a Snakemake profile (config.yaml) sized to the Galaxy job here')
+    args = p.parse_args()
 
-    # Core
-    p.add_argument('--samples-file', default='./samples.csv')
-    p.add_argument('--output-dir', default='./beegees_output')
+    try:
+        with open(args.inputs) as f:
+            inputs = json.load(f)
+    except (OSError, ValueError) as e:
+        err('inputs', f'Could not read {args.inputs}: {e}')
 
-    # References: always user-provided in Galaxy (gene-fetch needs an NCBI API key)
-    p.add_argument('--sequence-reference-file', required=True)
+    fastp = inputs['fastp']
+    args.fastp_adapter_r1 = fastp['adapter_r1']
+    args.fastp_adapter_r2 = fastp['adapter_r2']
 
-    # fastp
-    p.add_argument('--fastp-adapter-r1', default='')
-    p.add_argument('--fastp-adapter-r2', default='')
+    downsampling = inputs['downsampling']
+    args.downsampling_enabled = bool(downsampling['enabled'])
+    args.downsampling_max_reads = int(downsampling['max_reads'])
 
-    # Downsampling
-    p.add_argument('--downsampling-enabled', action='store_true')
-    p.add_argument('--downsampling-max-reads', type=int, default=0)
+    br = inputs['barcode_recovery']
+    args.br_r = [float(v) for v in br['r']]
+    args.br_s = [int(v) for v in br['s']]
+    args.br_n = int(br['n'])
+    args.br_C = int(br['C'])
+    args.br_t = float(br['t'])
 
-    # Barcode recovery
-    p.add_argument('--br-r', nargs='+', type=float, default=[1, 1.3, 1.5])
-    p.add_argument('--br-s', nargs='+', type=int, default=[50, 100])
-    p.add_argument('--br-n', type=int, default=0)
-    p.add_argument('--br-C', type=int, default=5)
-    p.add_argument('--br-t', type=float, default=0.5)
+    fc = inputs['fasta_cleaner']
+    args.fc_consensus_threshold = float(fc['consensus_threshold'])
+    args.fc_at_difference = float(fc['at_difference'])
+    args.fc_at_mode = fc['at_mode']
+    args.fc_outlier_percentile = float(fc['outlier_percentile'])
+    reference_filter = fc.get('reference_filter')
+    args.fc_reference_dir = args.reference_filter_dir if reference_filter else None
+    args.fc_reference_filter_mode = reference_filter['mode'] if reference_filter else 'remove_similar'
+    if args.fc_reference_filter_mode not in ('remove_similar', 'keep_similar'):
+        err('fasta_cleaner', f'Unknown reference filter mode: {args.fc_reference_filter_mode}')
 
-    # fasta_cleaner
-    p.add_argument('--fc-consensus-threshold', type=float, default=0.5)
-    p.add_argument('--fc-at-difference', type=float, default=0.1)
-    p.add_argument('--fc-at-mode', default='absolute')
-    p.add_argument('--fc-outlier-percentile', type=float, default=90.0)
-    p.add_argument('--fc-reference-dir', default=None)
-    p.add_argument('--fc-reference-filter-mode', default='remove_similar', choices=['remove_similar', 'keep_similar'])
+    sv = inputs['structural_validation']
+    args.sv_target = sv['target']
+    args.sv_verbose = bool(sv['verbose'])
 
-    # Structural validation
-    p.add_argument('--sv-target', default='cox1')
-    p.add_argument('--sv-verbose', action='store_true')
+    tv = inputs['taxonomic_validation']
+    args.tv_blast_db_source = tv['blast_db']['source']
+    args.tv_blast_db = tv['blast_db']['path']
+    args.tv_db_taxonomy = tv['db_taxonomy']
+    args.tv_taxval_rank = tv['taxval_rank']
+    args.tv_verbose = bool(tv['verbose'])
+    args.tv_min_pident = int(tv['min_pident'])
+    args.tv_min_length = int(tv['min_length'])
 
-    # Taxonomic validation
-    p.add_argument('--tv-blast-db', required=True)
-    p.add_argument('--tv-db-taxonomy', required=True)
-    p.add_argument('--tv-taxval-rank', default='family')
-    p.add_argument('--tv-verbose', action='store_true')
-    p.add_argument('--tv-min-pident', type=int, default=80)
-    p.add_argument('--tv-min-length', type=int, default=100)
+    args.taxdump_dir = inputs.get('taxdump_dir') or ''
 
-    # Reporting
-    p.add_argument('--taxdump-dir', default='',
-                   help='Directory with NCBI nodes.dmp and names.dmp; empty = download during the run')
-
-    # Snakemake profile sized to the Galaxy job allocation
-    p.add_argument('--profile-dir', default='',
-                   help='Write a Snakemake profile here (config.yaml) using --cores and --mem-mb')
-    p.add_argument('--cores', type=int, default=1,
-                   help='CPU budget for the whole run, normally $GALAXY_SLOTS')
-    p.add_argument('--mem-mb', type=int, default=0,
-                   help='Memory budget in MB, normally $GALAXY_MEMORY_MB; 0 = not set by Galaxy')
-
-    return p.parse_args()
+    # CPU and memory budget of the Galaxy job
+    args.cores = env_int('GALAXY_SLOTS', 1)
+    args.mem_mb = env_int('GALAXY_MEMORY_MB', 0)
+    return args
 
 
 def build_config(args):
