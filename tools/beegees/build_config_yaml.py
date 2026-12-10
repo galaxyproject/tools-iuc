@@ -3,7 +3,8 @@
 Called by the Galaxy wrapper before `beegees run`. The form values come from the
 inputs JSON written by the tool (a configfile), so no user value passes through
 the shell. The job's CPU and memory budget come from GALAXY_SLOTS and
-GALAXY_MEMORY_MB.
+GALAXY_MEMORY_MB. The per-rule resources come from the config.yaml bundled with
+BeeGees, so they always match the installed version's rules.
 
 Usage:
     python build_config_yaml.py --inputs beegees_inputs.json
@@ -11,6 +12,7 @@ Usage:
 
 import argparse
 import glob
+import importlib.resources
 import json
 import os
 import re
@@ -104,31 +106,46 @@ def validate(args):
         err('taxonomic validation', f'The minimum percent identity must be 0-100, got {args.tv_min_pident}')
 
 
-# Rule resource defaults — not exposed in the Galaxy form.
-RULE_DEFAULTS = {
-    # gene-fetch never runs in Galaxy, but the Snakefile reads this entry's partition regardless
-    'gene_fetch': {'mem_mb': 8192, 'threads': 4, 'partition': 'long'},
-    'fastp_qc': {'mem_mb': 16384, 'threads': 4},
-    'clean_headers_merge': {'mem_mb': 8192, 'threads': 1},
-    'fastq_concat': {'mem_mb': 8192, 'threads': 1},
-    'quality_trim': {'mem_mb': 8192, 'threads': 4},
-    'downsample': {'mem_mb': 8192, 'threads': 4},
-    'MitoGeneExtractor': {'mem_mb': 32768, 'threads': 1, 'partition': 'himem'},
-    'rename_and_combine_cons': {'mem_mb': 8192, 'threads': 4},
-    'gzip_merged_clean': {'mem_mb': 8192, 'threads': 4},
-    'human_mitogenome_filter': {'mem_mb': 8192, 'threads': 4},
-    'at_content_filter': {'mem_mb': 16384, 'threads': 4},
-    'statistical_outlier_filter': {'mem_mb': 16384, 'threads': 4},
-    'reference_filter': {'mem_mb': 4096, 'threads': 1},
-    'consensus_generation': {'mem_mb': 8192, 'threads': 4},
-    'extract_stats_to_csv': {'mem_mb': 8192, 'threads': 1},
-    'structural_validation': {'mem_mb': 32768, 'threads': 1, 'partition': 'himem'},
-    'taxonomic_validation': {'mem_mb': 32768, 'threads': 16, 'partition': 'himem'},
-    'blast2taxonomy': {'mem_mb': 16384, 'threads': 4},
-    'download_taxdump': {'mem_mb': 4096, 'threads': 1},
-    'multiqc_plots': {'mem_mb': 8192, 'threads': 2},
-    'multiqc': {'mem_mb': 8192, 'threads': 1},
-}
+def load_bundled_config():
+    """Read the config.yaml shipped with BeeGees.
+
+    Its rules section gives every rule's resources: the Snakefile looks each one
+    up without a default, so the list must match the installed version's rules
+    exactly. Its setting names are checked against the ones this wrapper writes.
+    """
+    path = 'beegees/config/config.yaml'
+    try:
+        path = importlib.resources.files('beegees') / 'config' / 'config.yaml'
+        with path.open() as f:
+            cfg = yaml.safe_load(f)
+    except (ImportError, OSError, yaml.YAMLError) as e:
+        err('bundled config', f'Could not read the config.yaml bundled with BeeGees ({path}): {e}')
+    if not isinstance(cfg, dict) or not isinstance(cfg.get('rules'), dict):
+        err('bundled config', f'The config.yaml bundled with BeeGees ({path}) has no rules section')
+    print(f'[build_config_yaml] rule resources from the config bundled with BeeGees: {path}')
+    return cfg
+
+
+# Settings this wrapper writes that the bundled config.yaml only mentions in a comment
+NOT_IN_BUNDLED_CONFIG = {'taxdump_dir'}
+
+
+def unknown_settings(cfg, bundled, prefix=''):
+    """Return the setting names in cfg that the bundled config does not have.
+
+    BeeGees ignores settings it does not read, so after an upstream rename a form
+    value would be dropped without an error (e.g. the reference filter switched off).
+    """
+    unknown = []
+    for key, value in cfg.items():
+        name = prefix + key
+        if name in NOT_IN_BUNDLED_CONFIG:
+            continue
+        if key not in bundled:
+            unknown.append(name)
+        elif isinstance(value, dict) and isinstance(bundled[key], dict):
+            unknown.extend(unknown_settings(value, bundled[key], name + '.'))
+    return unknown
 
 
 def env_int(name, default):
@@ -206,7 +223,7 @@ def parse_args():
     return args
 
 
-def build_config(args):
+def build_config(args, rules):
     # Pipeline scripts join relative output paths onto their output dir, so paths must be absolute
     samples_file = os.path.abspath(args.samples_file)
     cfg = {
@@ -256,7 +273,7 @@ def build_config(args):
             'min_pident': args.tv_min_pident,
             'min_length': args.tv_min_length,
         },
-        'rules': RULE_DEFAULTS,
+        'rules': rules,
     }
 
     taxdump_dir = resolve_taxdump_dir(args.taxdump_dir)
@@ -299,7 +316,8 @@ def build_profile(args):
     """Snakemake profile mirroring the bundled "local" one, but sized to the Galaxy job.
 
     Snakemake clamps each rule's threads to --cores and each rule's mem_mb to the
-    global mem_mb, so the per-rule defaults above can stay as they are.
+    global mem_mb, so the bundled per-rule values can stay as they are. Their
+    partitions only set slurm_partition, which local runs ignore.
     """
     mem_mb = args.mem_mb if args.mem_mb > 0 else DEFAULT_MEM_MB
     return {
@@ -322,7 +340,13 @@ def write_yaml(path, data, what):
 def main():
     args = parse_args()
     validate(args)
-    write_yaml(args.output, build_config(args), 'output')
+    bundled = load_bundled_config()
+    cfg = build_config(args, bundled['rules'])
+    unknown = unknown_settings(cfg, bundled)
+    if unknown:
+        err('config', f'This BeeGees version has no setting {", ".join(unknown)}: '
+            'the Galaxy wrapper needs updating for it')
+    write_yaml(args.output, cfg, 'output')
     print(f'[build_config_yaml] wrote config to {args.output}')
     if args.profile_dir:
         os.makedirs(args.profile_dir, exist_ok=True)
