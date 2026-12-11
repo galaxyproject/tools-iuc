@@ -1,0 +1,134 @@
+<tool id="alphagenome2_enhancer_gradients" name="AlphaGenome 2 Enhancer Gradients" version="@V2_TOOL_VERSION@+galaxy@V2_VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>Target-gene TSS input gradients and 500-bp enhancer-to-gene (E2G) locus context</description>
+    <macros>
+        <import>macros_v2.xml</import>
+    </macros>
+    <expand macro="requirements_v2"/>
+    <version_command>python '$__tool_directory__/alphagenome2_enhancer_gradients.py' --version</version_command>
+    <command detect_errors="exit_code"><![CDATA[
+        python '$__tool_directory__/alphagenome2_enhancer_gradients.py'
+            --input '$input_variants'
+            --output '$output_tsv'
+            --organism '$organism'
+            --sequence-length '$sequence_length'
+            --model-version '$model_version'
+            --output-type '$output_type'
+            #if str($target_gene_id).strip()
+                --target-gene-id '$target_gene_id'
+            #end if
+            --max-variants $max_variants
+            --max-workers \${GALAXY_SLOTS:-4}
+            @CMD_V2_CONDITIONING@
+            @CMD_V2_REF_GUARD@
+            @CMD_V2_TEST_FIXTURE@
+    ]]></command>
+    <inputs>
+        <param name="input_variants" type="data" format="vcf,vcf_bgzip,tabular" label="Candidate variants (VCF or tabular)" help="Variants to annotate against target-gene TSS input gradients"/>
+        <expand macro="v2_organism_param"/>
+        <param name="target_gene_id" type="text" value="" optional="true" label="Target Ensembl gene ID (required unless per-row GENE=/gene_id is present)" help="Ensembl gene ID whose median TSS expression is differentiated (e.g. ENSG00000134243)">
+            <validator type="regex" message="Provide an Ensembl gene ID such as ENSG00000134243">^[A-Za-z0-9_.]*$</validator>
+        </param>
+        <expand macro="v2_conditioning_conditional"/>
+        <expand macro="v2_reference_fasta_conditional"/>
+        <param name="sequence_length" type="select" label="TSS gradient window size" help="Window centered on the target gene median TSS supported by predict_interval_gradients">
+            <option value="128KB">128 kb</option>
+            <option value="1MB" selected="true">1 Mb</option>
+        </param>
+        <expand macro="v2_model_version_param"/>
+        <param name="output_type" type="select" label="Expression head to differentiate">
+            <option value="AUTO" selected="true">Auto (RNA_SEQ for ontology CURIEs; SC_GENE_EXPRESSION_DENOISED for .h5ad)</option>
+            <option value="RNA_SEQ">RNA_SEQ</option>
+            <option value="SC_GENE_EXPRESSION">SC_GENE_EXPRESSION</option>
+            <option value="SC_GENE_EXPRESSION_DENOISED">SC_GENE_EXPRESSION_DENOISED (.h5ad mode only)</option>
+        </param>
+        <param name="max_variants" type="integer" value="1000" min="1" max="50000" label="Maximum variants to annotate"/>
+        <expand macro="v2_test_fixture_param"/>
+    </inputs>
+    <outputs>
+        <data name="output_tsv" format="tabular" label="${tool.name} on ${on_string}"/>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="1">
+            <param name="input_variants" value="test_v2_candidates.vcf"/>
+            <conditional name="conditioning">
+                <param name="mode" value="reference"/>
+                <param name="condition_curie" value="EFO:0002784"/>
+            </conditional>
+            <conditional name="ref_guard">
+                <param name="ref_source" value="history"/>
+                <param name="ref_fasta" value="test_chr22_40kb.fa"/>
+            </conditional>
+            <param name="sequence_length" value="1MB"/>
+            <param name="test_fixture" value="test-data/fixture_v2_enhancer_gradients.json"/>
+            <output name="output_tsv">
+                <assert_contents>
+                    <has_n_columns n="12"/>
+                    <has_n_lines n="4"/>
+                    <has_line_matching expression="^chr22:20001:G&gt;A\tchr22\t20001\tG\tA\tENSG00000100320\tchr22:0-1048576\treference\tEFO:0002784\tTrue\t0\.184\t0\.062$"/>
+                    <has_line_matching expression="^chr22:20101:C&gt;T\tchr22\t20101\tC\tT\tENSG00000100320\tchr22:25000-1073576\treference\tEFO:0002784\tFalse\t\t$"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="input_variants" value="test_v2_no_gene.vcf"/>
+            <param name="target_gene_id" value="ENSG00000100320.12"/>
+            <conditional name="conditioning">
+                <param name="mode" value="single_cell"/>
+                <param name="cell_h5ad" value="test_cells_valid.h5ad"/>
+                <param name="cell_condition_name" value="gm12878_lcl"/>
+            </conditional>
+            <conditional name="ref_guard">
+                <param name="ref_source" value="history"/>
+                <param name="ref_fasta" value="test_chr22_40kb.fa"/>
+            </conditional>
+            <param name="test_fixture" value="test-data/fixture_v2_enhancer_gradients_h5ad.json"/>
+            <output name="output_tsv">
+                <assert_contents>
+                    <has_n_columns n="12"/>
+                    <has_n_lines n="2"/>
+                    <has_line_matching expression="^chr22:20001:G&gt;A\tchr22\t20001\tG\tA\tENSG00000100320\tchr22:0-1048576\tsingle_cell\tgm12878_lcl\tTrue\t0\.219\t0\.074$"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_failure="true">
+            <param name="input_variants" value="test_v2_candidates.vcf"/>
+            <conditional name="conditioning">
+                <param name="mode" value="single_cell"/>
+                <param name="cell_h5ad" value="test_cells_lognorm_invalid.h5ad"/>
+                <param name="cell_condition_name" value="bad_float"/>
+            </conditional>
+            <param name="test_fixture" value="test-data/fixture_v2_enhancer_gradients_h5ad.json"/>
+            <assert_stderr>
+                <has_text text="counts must be raw integer UMI counts"/>
+            </assert_stderr>
+        </test>
+        <test expect_failure="true">
+            <param name="input_variants" value="test_v2_no_gene.vcf"/>
+            <conditional name="conditioning">
+                <param name="mode" value="reference"/>
+                <param name="condition_curie" value="EFO:0002784"/>
+            </conditional>
+            <param name="test_fixture" value="test-data/fixture_v2_enhancer_gradients.json"/>
+            <assert_stderr>
+                <has_text text="Missing target Ensembl gene_id"/>
+            </assert_stderr>
+        </test>
+    </tests>
+    <help><![CDATA[
+**AlphaGenome 2 Enhancer Gradients**
+
+Differentiates a target Ensembl gene's reference-genome TSS expression across a 128-kb or 1-Mb window (``predict_interval_gradients_batch``, deduplicated to one API call per unique ``ENSG``) and scores candidate positions with **enhancer-to-gene (E2G)** 500-bp tile scores (``enhancer_scoring.score_enhancers``) alongside 1-bp reference-allele ``grad_x_input`` nucleotide saliency.
+
+-----
+
+**Critical scope boundary -- E2G locus context, not SNV prioritization**
+
+- **Use for regulatory element context:** ``enh_tile500_score`` measures whether the 500-bp reference DNA element surrounding a candidate variant contributes to the target gene's expression in the conditioned cell state.
+- **Do not use in place of Variant Scorer for causal allele ranking:** ``InputGradientsOutput.gradients`` in ``alphagenome 2.1.0`` stores reference-genome ``grad_x_input`` (``0.0`` on non-reference channels) without running an alternate-allele forward pass. On distance-matched distal eQTL pairs, two-pass **AlphaGenome 2 Variant Scorer** reaches ``72.3%`` sensitivity at ``1%`` FPR (``AUROC = 0.902``), whereas 1-bp ``grad_ref_allele_abs`` reaches ``50.5%`` and 500-bp ``enh_tile500_score`` reaches ``18.8%`` because active bystander enhancers score high alongside causal SNVs.
+
+-----
+
+@HELP_V2_API_AND_CALIBRATION@
+    ]]></help>
+    <expand macro="citations_v2"/>
+</tool>
