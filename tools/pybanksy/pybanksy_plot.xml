@@ -1,0 +1,672 @@
+<tool id="pybanksy_plot" name="PyBANKSY Plot" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>visualize BANKSY spatial clustering, embeddings, and spatial graphs</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="bio_tools"/>
+    <expand macro="creators"/>
+    <expand macro="requirements"/>
+    <expand macro="version_command"/>
+    <command detect_errors="aggressive"><![CDATA[
+@CMD_RUN_SCRIPT@
+    ]]></command>
+    <configfiles>
+        <configfile name="script_file"><![CDATA[
+@CMD_MPL_INIT@
+import anndata
+import numpy as np
+import pandas as pd
+import matplotlib.ticker as ticker
+from sklearn.metrics.cluster import adjusted_rand_score
+
+from banksy.labels import Label, plot_connections
+from banksy.plot_banksy import _initialize_main_figure, _plot_labels
+from banksy_utils.plotting import (
+    plot_2d_embeddings,
+    plot_graph_weights,
+    plot_labels_seperately,
+)
+from banksy_utils.plot_utils import plot_edge_histograms
+
+anndata.settings.allow_write_nullable_strings = True
+adata = anndata.read_h5ad('input.h5ad')
+
+out_path = 'plot.$format'
+dpi = $dpi
+#if str($width).strip() and str($height).strip():
+custom_figsize = ($width, $height)
+#else:
+custom_figsize = None
+#end if
+
+def _obs_to_label(series):
+    cat = pd.Categorical(series.astype(str))
+    return Label(cat.codes.astype(np.int32), verbose=False), list(cat.categories)
+
+#if str($method.method) == 'plot_results':
+@CMD_SETUP_COORDS@
+cluster_key = '$method.cluster_key'
+if cluster_key not in adata.obs.columns:
+    raise KeyError(f"Cluster column '{cluster_key}' not found in adata.obs")
+labels, categories = _obs_to_label(adata.obs[cluster_key])
+max_num_labels = max(int(labels.max_id) + 1, 1)
+cmap_name = '$method.c_map'
+plot_title = '$method.title'.strip() if '$method.title'.strip() else f'BANKSY Labels ({cluster_key})'
+
+    #if str($method.layout.layout_mode) == 'full':
+pca_key = '$method.layout.pca_key'.strip()
+umap_key = '$method.layout.umap_key'.strip()
+weights_key = '$method.layout.weights_key'.strip()
+main_figsize = custom_figsize if custom_figsize is not None else (15, 9)
+fig, grid = _initialize_main_figure(main_figsize=main_figsize)
+_plot_labels(
+    adata,
+    key=spatial_key,
+    labels=labels,
+    cmap=cmap_name,
+    color_list=[],
+    max_num_labels=max_num_labels,
+    params_name=cluster_key,
+    fig=fig,
+    grid=grid,
+)
+ax_locs = fig.axes[0]
+ax_locs.set_title(plot_title, fontsize=16, fontweight='bold')
+        #if str($method.invert_yaxis) == 'True':
+ax_locs.invert_yaxis()
+        #end if
+
+if umap_key and umap_key in adata.obsm:
+    ax_umap = fig.add_subplot(grid[0, -2:])
+    plot_2d_embeddings(
+        np.asarray(adata.obsm[umap_key]),
+        labels.dense,
+        method_str='UMAP',
+        space_str='',
+        xlabel='UMAP 1',
+        ylabel='UMAP 2',
+        ax=ax_umap,
+        cmap_name=cmap_name,
+        plot_cmap=False,
+    )
+
+if pca_key and pca_key in adata.obsm and adata.obsm[pca_key].shape[1] >= 3:
+    pc_arr = np.asarray(adata.obsm[pca_key])
+    for ax_idx, (d1, d2) in enumerate([(0, 1), (1, 2)]):
+        ax_pc = fig.add_subplot(grid[1, 2 + ax_idx])
+        plot_2d_embeddings(
+            pc_arr[:, [d1, d2]],
+            labels.dense,
+            method_str=f'PCA {d1 + 1} / {d2 + 1}',
+            space_str='',
+            xlabel=f'PCA {d1 + 1}',
+            ylabel=f'PCA {d2 + 1}',
+            ax=ax_pc,
+            cmap_name=cmap_name,
+            plot_cmap=False,
+            title_fontsize=9,
+        )
+
+if weights_key and weights_key in adata.obsp:
+    ax_conn = fig.add_subplot(grid[-1, -2:])
+    plot_connections(
+        labels,
+        adata.obsp[weights_key],
+        ax_conn,
+        zero_self_connections=True,
+        title_str='Connections between labels',
+        colormap_name=cmap_name,
+    )
+
+fig.savefig(out_path, format='$format', dpi=dpi, bbox_inches='tight')
+plt.close('all')
+print(f"Saved full BANKSY summary plot for '{cluster_key}' to {out_path}")
+
+    #else:
+figsize = custom_figsize if custom_figsize is not None else (8, 8)
+fig, ax = plt.subplots(figsize=figsize, constrained_layout=True)
+sc_plot = ax.scatter(
+    adata.obsm[spatial_key][:, 0],
+    adata.obsm[spatial_key][:, 1],
+    c=labels.dense,
+    cmap=cmap_name,
+    vmin=0,
+    vmax=max(max_num_labels - 1, 1),
+    s=$method.layout.spot_size,
+    alpha=1.0,
+)
+ax.set_aspect('equal', 'datalim')
+ax.set_title(plot_title, fontsize=16, fontweight='bold')
+        #if str($method.invert_yaxis) == 'True':
+ax.invert_yaxis()
+        #end if
+ax.set(frame_on=False)
+ax.xaxis.set_major_locator(ticker.NullLocator())
+ax.yaxis.set_major_locator(ticker.NullLocator())
+cbar = fig.colorbar(sc_plot, boundaries=np.arange(max_num_labels + 1) - 0.5, ax=ax)
+cbar.set_ticks(labels.ids)
+cbar.set_ticklabels([categories[i] for i in labels.ids])
+fig.savefig(out_path, format='$format', dpi=dpi, bbox_inches='tight')
+plt.close('all')
+print(f"Saved spatial cluster plot for '{cluster_key}' to {out_path}")
+    #end if
+
+#elif str($method.method) == 'plot_labels_separately':
+@CMD_SETUP_COORDS@
+cluster_key = '$method.cluster_key'
+if cluster_key not in adata.obs.columns:
+    raise KeyError(f"Cluster column '{cluster_key}' not found in adata.obs")
+labels, categories = _obs_to_label(adata.obs[cluster_key])
+emb_key = '$method.embedding_key'.strip()
+cmap_name = '$method.cmap_name'
+
+if emb_key:
+    if emb_key not in adata.obsm:
+        raise KeyError(f"Embedding '{emb_key}' not found in adata.obsm")
+    plot_labels_seperately(
+        labels,
+        adata.obsm[spatial_key],
+        embeddings=np.asarray(adata.obsm[emb_key]),
+        embedding_str=emb_key,
+        plots_per_row=$method.plots_per_row,
+        cmap_name=cmap_name,
+        spot_size=$method.spot_size,
+        flip_axes=$method.flip_axes,
+        save_fig=False,
+    )
+    fig = plt.gcf()
+    if custom_figsize is not None:
+        fig.set_size_inches(*custom_figsize)
+    fig.savefig(out_path, format='$format', dpi=dpi, bbox_inches='tight')
+    plt.close('all')
+else:
+    ## Spatial-only per-cluster grid (avoids upstream UnboundLocalError when embeddings is None)
+    plots_per_row = $method.plots_per_row
+    n_labels = labels.num_labels
+    n_rows = int(np.ceil(n_labels / plots_per_row))
+    figsize = custom_figsize if custom_figsize is not None else (4 * plots_per_row, 4 * n_rows)
+    fig, axes = plt.subplots(n_rows, plots_per_row, figsize=figsize, constrained_layout=True)
+    axes_flat = np.atleast_1d(axes).ravel()
+    cmap = mpl.colormaps.get_cmap(cmap_name)
+    max_id = max(int(labels.max_id), 1)
+    locs = adata.obsm[spatial_key]
+    onehot = labels.get_onehot()
+    for idx, label_id in enumerate(labels.ids):
+        ax = axes_flat[idx]
+        mask = np.squeeze(onehot[idx, :].toarray().astype(bool))
+        c = np.expand_dims(cmap((label_id + 0.5) / (max_id + 1)), axis=0)
+        ax.scatter(locs[~mask, 0], locs[~mask, 1], c='whitesmoke', s=$method.spot_size, alpha=1.0)
+        ax.scatter(locs[mask, 0], locs[mask, 1], c=c, s=$method.spot_size, alpha=1.0)
+        #if str($method.flip_axes) == 'True':
+        ax.invert_yaxis()
+        #end if
+        ax.set_aspect('equal', 'datalim')
+        ax.set_title(str(categories[label_id]), fontsize=12, fontweight='bold')
+        ax.axis('off')
+    for idx in range(n_labels, len(axes_flat)):
+        axes_flat[idx].axis('off')
+    fig.savefig(out_path, format='$format', dpi=dpi, bbox_inches='tight')
+    plt.close('all')
+print(f"Saved per-cluster spatial plot for '{cluster_key}' to {out_path}")
+
+#elif str($method.method) == 'plot_connections':
+cluster_key = '$method.cluster_key'
+weights_key = '$method.weights_key'
+if cluster_key not in adata.obs.columns:
+    raise KeyError(f"Cluster column '{cluster_key}' not found in adata.obs")
+if weights_key not in adata.obsp:
+    raise KeyError(f"Spatial weights '{weights_key}' not found in adata.obsp (available: {list(adata.obsp.keys())})")
+labels, categories = _obs_to_label(adata.obs[cluster_key])
+figsize = custom_figsize if custom_figsize is not None else (7, 7)
+title_str = '$method.title'.strip() if '$method.title'.strip() else f'Inter-cluster connections ({cluster_key})'
+fig, ax = plt.subplots(figsize=figsize, constrained_layout=True)
+plot_connections(
+    labels,
+    adata.obsp[weights_key],
+    ax,
+    zero_self_connections=$method.zero_self_connections,
+    normalize_by_self_connections=$method.normalize_by_self_connections,
+    shapes_style=$method.shapes_style,
+    colormap_name='$method.colormap_name',
+    title_str=title_str,
+)
+ax.set_xticklabels([categories[i] for i in labels.ids])
+ax.set_yticklabels([categories[i] for i in labels.ids])
+fig.savefig(out_path, format='$format', dpi=dpi, bbox_inches='tight')
+plt.close('all')
+print(f"Saved inter-cluster connections plot for '{cluster_key}' to {out_path}")
+
+#elif str($method.method) == 'plot_graph_weights':
+@CMD_SETUP_COORDS@
+weights_key = '$method.weights_key'
+if weights_key not in adata.obsp:
+    raise KeyError(f"Spatial weights '{weights_key}' not found in adata.obsp")
+figsize = custom_figsize if custom_figsize is not None else (10, 8)
+title_str = '$method.title'.strip() if '$method.title'.strip() else f'Spatial Graph Weights ({weights_key})'
+plot_graph_weights(
+    adata.obsm[spatial_key],
+    adata.obsp[weights_key],
+    max_weight=$method.max_weight,
+    markersize=$method.markersize,
+    figsize=figsize,
+    title=title_str,
+    flip_yaxis=$method.flip_yaxis,
+)
+fig = plt.gcf()
+fig.savefig(out_path, format='$format', dpi=dpi, bbox_inches='tight')
+plt.close('all')
+print(f"Saved spatial graph weights plot to {out_path}")
+
+#elif str($method.method) == 'plot_edge_histograms':
+distances_key = '$method.distances_key'
+weights_key = '$method.weights_key'
+if distances_key not in adata.obsp:
+    raise KeyError(f"Spatial distances '{distances_key}' not found in adata.obsp")
+if weights_key not in adata.obsp:
+    raise KeyError(f"Spatial weights '{weights_key}' not found in adata.obsp")
+figsize = custom_figsize if custom_figsize is not None else (10, 5)
+decay_label = str(adata.uns.get('banksy', {}).get('decay', 'spatial'))
+plot_edge_histograms(
+    distance_graph=adata.obsp[distances_key],
+    weights_graph=adata.obsp[weights_key],
+    decay_type=decay_label,
+    m=0,
+    figsize=figsize,
+)
+fig = plt.gcf()
+    #if str($method.title).strip():
+fig.suptitle('$method.title')
+    #end if
+fig.savefig(out_path, format='$format', dpi=dpi, bbox_inches='tight')
+plt.close('all')
+print(f"Saved spatial edge histograms plot to {out_path}")
+
+    #elif str($method.method) == 'compare_clusters':
+@CMD_SETUP_COORDS@
+key1 = '$method.cluster_key_1'
+key2 = '$method.cluster_key_2'
+for k in (key1, key2):
+    if k not in adata.obs.columns:
+        raise KeyError(f"Cluster column '{k}' not found in adata.obs")
+lbl1, _ = _obs_to_label(adata.obs[key1])
+lbl2, _ = _obs_to_label(adata.obs[key2])
+max_lbl = max(int(lbl1.max_id), int(lbl2.max_id), 1)
+
+ann_codes = None
+    #if str($method.annotation_key).strip():
+ann_key = '$method.annotation_key'
+if ann_key not in adata.obs.columns:
+    raise KeyError(f"Annotation column '{ann_key}' not found in adata.obs")
+ann_codes = pd.Categorical(adata.obs[ann_key]).codes
+    #end if
+
+figsize = custom_figsize if custom_figsize is not None else (14, 7)
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=figsize, constrained_layout=True)
+locs = adata.obsm[spatial_key]
+for ax, key, lbl in [(ax1, key1, lbl1), (ax2, key2, lbl2)]:
+    title = key
+    if ann_codes is not None:
+        ari_val = adjusted_rand_score(ann_codes, lbl.dense)
+        title = f"{key}\nARI = {ari_val:.3f}"
+    ax.scatter(
+        locs[:, 0],
+        locs[:, 1],
+        c=lbl.dense,
+        cmap='$method.c_map',
+        vmin=0,
+        vmax=max_lbl,
+        s=$method.spot_size,
+        alpha=1.0,
+    )
+    ax.set_aspect('equal', 'datalim')
+    ax.set_title(title, fontsize=14, fontweight='bold')
+    #if str($method.invert_yaxis) == 'True':
+    ax.invert_yaxis()
+    #end if
+    ax.set(frame_on=False)
+    ax.xaxis.set_major_locator(ticker.NullLocator())
+    ax.yaxis.set_major_locator(ticker.NullLocator())
+
+fig.savefig(out_path, format='$format', dpi=dpi, bbox_inches='tight')
+plt.close('all')
+print(f"Saved cluster comparison plot ({key1} vs {key2}) to {out_path}")
+#end if
+        ]]></configfile>
+    </configfiles>
+    <inputs>
+        <expand macro="inputs_anndata"/>
+        <conditional name="method">
+            <param name="method" type="select" label="Plot type">
+                <option value="plot_results" selected="true">BANKSY clustering results (full summary or spatial map)</option>
+                <option value="plot_labels_separately">Individual per-cluster spatial (and optional embedding) grid</option>
+                <option value="plot_connections">Inter-cluster spatial connection strength matrix</option>
+                <option value="plot_graph_weights">Spatial neighbor graph edge weights</option>
+                <option value="plot_edge_histograms">Spatial edge distance and weight histograms</option>
+                <option value="compare_clusters">Side-by-side spatial comparison of two clusterings</option>
+            </param>
+            <when value="plot_results">
+                <expand macro="inputs_coord_source"/>
+                <param argument="cluster_key" type="text" value="" label="Cluster column in adata.obs">
+                    <expand macro="sanitize_query"/>
+                    <validator type="empty_field"/>
+                </param>
+                <conditional name="layout">
+                    <param name="layout_mode" type="select" label="Figure layout">
+                        <option value="full" selected="true">Full BANKSY summary (spatial + UMAP + PCA + connections)</option>
+                        <option value="spatial">Spatial cluster scatter plot only</option>
+                    </param>
+                    <when value="full">
+                        <param argument="pca_key" type="text" value="X_pca_banksy" optional="true" label="PCA embedding key in adata.obsm">
+                            <expand macro="sanitize_query"/>
+                        </param>
+                        <param argument="umap_key" type="text" value="X_umap_banksy" optional="true" label="UMAP embedding key in adata.obsm">
+                            <expand macro="sanitize_query"/>
+                        </param>
+                        <param argument="weights_key" type="text" value="banksy_spatial_weights" optional="true" label="Spatial weights key in adata.obsp">
+                            <expand macro="sanitize_query"/>
+                        </param>
+                    </when>
+                    <when value="spatial">
+                        <param argument="spot_size" type="float" value="15.0" min="0.1" label="Spot / cell marker size"/>
+                    </when>
+                </conditional>
+                <expand macro="param_cmap" argument="c_map" label="Cluster colormap"/>
+                <param name="invert_yaxis" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Invert Y axis?"/>
+                <param name="title" type="text" optional="true" label="Custom plot title">
+                    <expand macro="sanitize_query"/>
+                </param>
+            </when>
+            <when value="plot_labels_separately">
+                <expand macro="inputs_coord_source"/>
+                <param argument="cluster_key" type="text" value="" label="Cluster column in adata.obs">
+                    <expand macro="sanitize_query"/>
+                    <validator type="empty_field"/>
+                </param>
+                <param argument="embedding_key" type="text" optional="true" label="2D embedding key in adata.obsm (e.g. X_umap_banksy)" help="If provided, displays spatial and embedding highlight plots side-by-side for each cluster">
+                    <expand macro="sanitize_query"/>
+                </param>
+                <param argument="plots_per_row" type="integer" value="3" min="1" label="Clusters per row"/>
+                <param argument="spot_size" type="float" value="5.0" min="0.1" label="Spot / cell marker size"/>
+                <expand macro="param_cmap" argument="cmap_name" label="Cluster colormap"/>
+                <param argument="flip_axes" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Invert Y axis?"/>
+            </when>
+            <when value="plot_connections">
+                <param argument="cluster_key" type="text" value="" label="Cluster column in adata.obs">
+                    <expand macro="sanitize_query"/>
+                    <validator type="empty_field"/>
+                </param>
+                <param argument="weights_key" type="text" value="banksy_spatial_weights" label="Spatial weights key in adata.obsp">
+                    <expand macro="sanitize_query"/>
+                    <validator type="empty_field"/>
+                </param>
+                <param argument="shapes_style" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Use colored triangles style?" help="If unchecked, renders a standard heatmap"/>
+                <param argument="zero_self_connections" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Zero out self-connections (diagonal)?"/>
+                <param argument="normalize_by_self_connections" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Normalize rows by self-connections?"/>
+                <expand macro="param_cmap" argument="colormap_name" label="Cluster colormap"/>
+                <param name="title" type="text" optional="true" label="Custom plot title">
+                    <expand macro="sanitize_query"/>
+                </param>
+            </when>
+            <when value="plot_graph_weights">
+                <expand macro="inputs_coord_source"/>
+                <param argument="weights_key" type="text" value="banksy_spatial_weights" label="Spatial weights key in adata.obsp">
+                    <expand macro="sanitize_query"/>
+                    <validator type="empty_field"/>
+                </param>
+                <param argument="max_weight" type="float" value="0.5" min="0.01" label="Maximum edge line width"/>
+                <param argument="markersize" type="float" value="1.5" min="0.1" label="Cell marker size"/>
+                <param argument="flip_yaxis" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Invert Y axis?"/>
+                <param name="title" type="text" optional="true" label="Custom plot title">
+                    <expand macro="sanitize_query"/>
+                </param>
+            </when>
+            <when value="plot_edge_histograms">
+                <param argument="distances_key" type="text" value="banksy_spatial_distances" label="Spatial distances key in adata.obsp">
+                    <expand macro="sanitize_query"/>
+                    <validator type="empty_field"/>
+                </param>
+                <param argument="weights_key" type="text" value="banksy_spatial_weights" label="Spatial weights key in adata.obsp">
+                    <expand macro="sanitize_query"/>
+                    <validator type="empty_field"/>
+                </param>
+                <param name="title" type="text" optional="true" label="Custom figure title">
+                    <expand macro="sanitize_query"/>
+                </param>
+            </when>
+            <when value="compare_clusters">
+                <expand macro="inputs_coord_source"/>
+                <param name="cluster_key_1" type="text" value="" label="First cluster column in adata.obs">
+                    <expand macro="sanitize_query"/>
+                    <validator type="empty_field"/>
+                </param>
+                <param name="cluster_key_2" type="text" value="" label="Second cluster column in adata.obs">
+                    <expand macro="sanitize_query"/>
+                    <validator type="empty_field"/>
+                </param>
+                <param argument="annotation_key" type="text" optional="true" label="Ground-truth annotation column in adata.obs" help="Optional column in adata.obs to display ARI in subplot titles">
+                    <expand macro="sanitize_query"/>
+                </param>
+                <expand macro="param_cmap" argument="c_map" label="Cluster colormap"/>
+                <param name="spot_size" type="float" value="15.0" min="0.1" label="Spot / cell marker size"/>
+                <param name="invert_yaxis" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Invert Y axis?"/>
+            </when>
+        </conditional>
+        <expand macro="param_plot_format"/>
+        <expand macro="param_figsize"/>
+        <expand macro="inputs_common_advanced"/>
+    </inputs>
+    <outputs>
+        <data name="out_png" format="png" from_work_dir="plot.png" label="${tool.name} (${method.method}) on ${on_string}: PNG">
+            <filter>format == 'png'</filter>
+        </data>
+        <data name="out_pdf" format="pdf" from_work_dir="plot.pdf" label="${tool.name} (${method.method}) on ${on_string}: PDF">
+            <filter>format == 'pdf'</filter>
+        </data>
+        <data name="out_svg" format="svg" from_work_dir="plot.svg" label="${tool.name} (${method.method}) on ${on_string}: SVG">
+            <filter>format == 'svg'</filter>
+        </data>
+        <data name="hidden_output" format="txt" label="${tool.name} (${method.method}) on ${on_string}: Log">
+            <filter>advanced_common['show_log']</filter>
+        </data>
+    </outputs>
+    <tests>
+        <!-- Test 1: plot_results full summary (PNG) -->
+        <test expect_num_outputs="1">
+            <param name="adata" value="starmap_clustered.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="plot_results"/>
+                <conditional name="coord_source">
+                    <param name="source" value="obsm"/>
+                    <param name="spatial_key" value="spatial"/>
+                </conditional>
+                <param name="cluster_key" value="banksy_cluster"/>
+                <conditional name="layout">
+                    <param name="layout_mode" value="full"/>
+                    <param name="pca_key" value="X_pca_banksy"/>
+                    <param name="umap_key" value="X_umap_banksy"/>
+                    <param name="weights_key" value="banksy_spatial_weights"/>
+                </conditional>
+                <param name="c_map" value="tab20"/>
+            </conditional>
+            <param name="format" value="png"/>
+            <assert_stdout>
+                <has_text text="Saved full BANKSY summary plot"/>
+            </assert_stdout>
+            <output name="out_png" ftype="png">
+                <assert_contents>
+                    <has_size min="5000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 2: plot_labels_separately with embedding (PDF) -->
+        <test expect_num_outputs="1">
+            <param name="adata" value="starmap_clustered.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="plot_labels_separately"/>
+                <conditional name="coord_source">
+                    <param name="source" value="obsm"/>
+                    <param name="spatial_key" value="spatial"/>
+                </conditional>
+                <param name="cluster_key" value="banksy_cluster"/>
+                <param name="embedding_key" value="X_umap_banksy"/>
+                <param name="plots_per_row" value="2"/>
+                <param name="spot_size" value="4.0"/>
+            </conditional>
+            <param name="format" value="pdf"/>
+            <assert_stdout>
+                <has_text text="Saved per-cluster spatial plot"/>
+            </assert_stdout>
+            <output name="out_pdf" ftype="pdf">
+                <assert_contents>
+                    <has_text text="%PDF"/>
+                    <has_size min="2000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 3: plot_connections (SVG) -->
+        <test expect_num_outputs="1">
+            <param name="adata" value="starmap_clustered.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="plot_connections"/>
+                <param name="cluster_key" value="banksy_cluster"/>
+                <param name="weights_key" value="banksy_spatial_weights"/>
+                <param name="shapes_style" value="true"/>
+                <param name="colormap_name" value="Spectral"/>
+            </conditional>
+            <param name="format" value="svg"/>
+            <assert_stdout>
+                <has_text text="Saved inter-cluster connections plot"/>
+            </assert_stdout>
+            <output name="out_svg" ftype="svg">
+                <assert_contents>
+                    <has_text text="&lt;svg"/>
+                    <has_size min="2000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 4: plot_graph_weights (PNG) -->
+        <test expect_num_outputs="1">
+            <param name="adata" value="starmap_clustered.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="plot_graph_weights"/>
+                <conditional name="coord_source">
+                    <param name="source" value="obsm"/>
+                    <param name="spatial_key" value="spatial"/>
+                </conditional>
+                <param name="weights_key" value="banksy_spatial_weights"/>
+                <param name="max_weight" value="0.5"/>
+                <param name="markersize" value="2.0"/>
+            </conditional>
+            <param name="format" value="png"/>
+            <assert_stdout>
+                <has_text text="Saved spatial graph weights plot"/>
+            </assert_stdout>
+            <output name="out_png" ftype="png">
+                <assert_contents>
+                    <has_size min="5000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 5: plot_edge_histograms (PDF) -->
+        <test expect_num_outputs="1">
+            <param name="adata" value="starmap_clustered.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="plot_edge_histograms"/>
+                <param name="distances_key" value="banksy_spatial_distances"/>
+                <param name="weights_key" value="banksy_spatial_weights"/>
+            </conditional>
+            <param name="format" value="pdf"/>
+            <assert_stdout>
+                <has_text text="Saved spatial edge histograms plot"/>
+            </assert_stdout>
+            <output name="out_pdf" ftype="pdf">
+                <assert_contents>
+                    <has_text text="%PDF"/>
+                    <has_size min="2000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 6: compare_clusters with ARI (SVG) -->
+        <test expect_num_outputs="1">
+            <param name="adata" value="starmap_clustered.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="compare_clusters"/>
+                <conditional name="coord_source">
+                    <param name="source" value="obsm"/>
+                    <param name="spatial_key" value="spatial"/>
+                </conditional>
+                <param name="cluster_key_1" value="banksy_cluster"/>
+                <param name="cluster_key_2" value="banksy_cluster_refined"/>
+                <param name="annotation_key" value="manual_annotations"/>
+            </conditional>
+            <param name="format" value="svg"/>
+            <assert_stdout>
+                <has_text text="Saved cluster comparison plot"/>
+            </assert_stdout>
+            <output name="out_svg" ftype="svg">
+                <assert_contents>
+                    <has_text text="&lt;svg"/>
+                    <has_size min="2000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 7: plot_labels_separately spatial-only (no embedding) + log output (PNG) -->
+        <test expect_num_outputs="2">
+            <param name="adata" value="starmap_clustered.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="plot_labels_separately"/>
+                <conditional name="coord_source">
+                    <param name="source" value="obsm"/>
+                    <param name="spatial_key" value="spatial"/>
+                </conditional>
+                <param name="cluster_key" value="banksy_cluster"/>
+                <param name="plots_per_row" value="2"/>
+                <param name="spot_size" value="6.0"/>
+            </conditional>
+            <param name="format" value="png"/>
+            <section name="advanced_common">
+                <param name="show_log" value="true"/>
+            </section>
+            <assert_stdout>
+                <has_text text="Saved per-cluster spatial plot"/>
+            </assert_stdout>
+            <output name="out_png" ftype="png">
+                <assert_contents>
+                    <has_size min="5000"/>
+                </assert_contents>
+            </output>
+            <output name="hidden_output" ftype="txt">
+                <assert_contents>
+                    <has_text text="Saved per-cluster spatial plot"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+    <help format="markdown"><![CDATA[
+**PyBANKSY Plot** generates publication-ready spatial, embedding, and graph QC figures from AnnData objects produced by **PyBANKSY**.
+
+-----
+
+**Plot Types**
+
+- **BANKSY clustering results** (`plot_results`): Multi-panel summary (spatial map, UMAP, PCA 1/2 & 2/3, and inter-cluster connections) or a standalone spatial cluster scatter plot.
+- **Individual per-cluster grid** (`plot_labels_separately`): Highlights each cluster individually in spatial coordinates and optionally alongside a 2D embedding (e.g. UMAP).
+- **Inter-cluster spatial connections** (`plot_connections`): Visualizes spatial neighborhood connectivity between clusters using colored triangles or a heatmap.
+- **Spatial neighbor graph weights** (`plot_graph_weights`): Plots spatial neighbor edges with line width proportional to edge weight.
+- **Spatial edge histograms** (`plot_edge_histograms`): Histograms of spatial neighbor distances and distance-decayed edge weights.
+- **Side-by-side cluster comparison** (`compare_clusters`): Compares two cluster columns in `adata.obs` (e.g. spatial vs. non-spatial or raw vs. refined) with optional ARI scores.
+
+-----
+
+**Inputs**
+
+- AnnData (`.h5ad`) containing spatial coordinates, cluster labels in `adata.obs`, and (where applicable) embeddings in `adata.obsm` and spatial graphs in `adata.obsp`.
+
+-----
+
+**Outputs**
+
+- Plot image in `PNG`, `PDF`, or `SVG` format.
+    ]]></help>
+    <expand macro="citations"/>
+</tool>

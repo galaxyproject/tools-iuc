@@ -1,0 +1,821 @@
+<tool id="pybanksy_cluster" name="PyBANKSY" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>spatial clustering, feature embedding, and cluster refinement on AnnData</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="bio_tools"/>
+    <expand macro="creators"/>
+    <expand macro="requirements"/>
+    <expand macro="version_command"/>
+    <command detect_errors="aggressive"><![CDATA[
+@CMD_RUN_SCRIPT@
+    ]]></command>
+    <configfiles>
+        <configfile name="script_file"><![CDATA[
+import os
+import random
+import warnings
+
+## Wrapper uses Leiden only; mclust (rpy2/R) is intentionally not installed,
+## so silence banksy's import-time rpy2 UserWarning.
+warnings.filterwarnings("ignore", message="No rpy2 installed")
+
+import anndata
+import leidenalg
+import numpy as np
+import pandas as pd
+from sklearn.metrics.cluster import adjusted_rand_score
+
+from banksy.main import (
+    LeidenPartition,
+    concatenate_all,
+    generate_spatial_weights_fixed_nbrs,
+    median_dist_to_nearest_neighbour,
+)
+from banksy.embed_banksy import create_mat_list, create_nbr_matrix
+from banksy.cluster_methods import find_resolutions
+from banksy.labels import Label, match_label_series
+from banksy_utils.umap_pca import pca_umap
+from banksy_utils.refine_clusters import refine_once
+
+anndata.settings.allow_write_nullable_strings = True
+adata = anndata.read_h5ad('input.h5ad')
+
+#if str($method.method) == 'run_banksy':
+seed = $method.partition_seed
+np.random.seed(seed)
+random.seed(seed)
+
+@CMD_SETUP_COORDS@
+@CMD_STAGGER_COORDS@
+
+## Select expression layer if requested
+adata_work = adata.copy()
+    #if str($method.layer).strip():
+layer_key = '$method.layer'
+if layer_key not in adata_work.layers:
+    raise KeyError(f"Layer '{layer_key}' not found in adata.layers")
+adata_work.X = adata_work.layers[layer_key].copy()
+    #end if
+
+@CMD_BUILD_SPATIAL_GRAPH@
+
+lambda_list = [float(x.strip()) for x in '$method.lambda_list'.split(',') if x.strip()]
+pca_dims = [int(x.strip()) if x.strip().isdigit() else float(x.strip()) for x in '$method.pca_dims'.split(',') if x.strip()]
+
+## Build BANKSY matrices via create_nbr_matrix (passing variance_balance by keyword for pybanksy 1.3.5)
+nbr_matrices = create_nbr_matrix(
+    adata_work,
+    banksy_dict,
+    '$method.nbr_weight_decay',
+    $method.max_m,
+    center=True,
+    variance_balance=$method.variance_balance,
+    verbose=True,
+)
+mat_list, concatenated = create_mat_list(adata_work, nbr_matrices, $method.max_m)
+banksy_dict['$method.nbr_weight_decay']['norm_counts_concatenated'] = concatenated
+last_banksy_adata = None
+for _lam in lambda_list:
+    last_banksy_adata = concatenate_all(mat_list, _lam, adata_work)
+    banksy_dict['$method.nbr_weight_decay'][_lam] = {'adata': last_banksy_adata}
+
+    #if str($method.add_nonspatial) == 'True':
+banksy_dict['nonspatial'] = {0.0: {'adata': concatenate_all([adata_work.X], 0.0, adata=adata_work)}}
+    #end if
+
+pca_umap(
+    banksy_dict,
+    pca_dims=pca_dims,
+    plt_remaining_var=False,
+    add_umap=$method.add_umap,
+)
+
+annotations = None
+    #if str($method.annotation_key).strip():
+ann_key = '$method.annotation_key'
+if ann_key not in adata.obs.columns:
+    raise KeyError(f"Annotation column '{ann_key}' not found in adata.obs")
+annotations = Label(pd.Categorical(adata.obs[ann_key]).codes.tolist(), verbose=False)
+    #end if
+
+records = []
+labels_list = []
+for decay_key, decay_val in banksy_dict.items():
+    for lam_key, lam_val in decay_val.items():
+        if isinstance(lam_key, str):
+            continue
+        adata_temp = lam_val['adata']
+        for pca_dim in pca_dims:
+            emb = adata_temp.obsm[f'reduced_pc_{pca_dim}']
+            partitioner = LeidenPartition(
+                emb,
+                num_nn=$method.num_nn,
+                nns_have_weights=True,
+                compute_shared_nn=True,
+                filter_shared_nn=True,
+                shared_nn_max_rank=$method.shared_nn_max_rank,
+                shared_nn_min_shared_nbrs=$method.shared_nn_min_shared_nbrs,
+                verbose=False,
+            )
+            #if str($method.resolution_mode.mode) == 'max_labels':
+            res_list = find_resolutions(
+                partitioner,
+                max_labels=$method.resolution_mode.max_labels,
+                num_iterations=$method.num_iterations,
+                partition_seed=seed,
+                starting_resolution=$method.resolution_mode.starting_resolution,
+                step=$method.resolution_mode.step,
+                max_iter=$method.resolution_mode.max_iter,
+            )
+            #else:
+            res_list = [float(x.strip()) for x in '$method.resolution_mode.resolutions'.split(',') if x.strip()]
+            #end if
+            for res in res_list:
+                label, modularity = partitioner.partition(
+                    resolution=res,
+                    partition_metric=leidenalg.RBConfigurationVertexPartition,
+                    n_iterations=$method.num_iterations,
+                    seed=seed,
+                )
+                param_name = f"{decay_key}_pc{pca_dim}_nc{lam_key:.2f}_r{res:.2f}"
+                obs_key = f"${method.key_prefix}_{param_name}"
+                rec = {
+                    'param_name': param_name,
+                    'obs_key': obs_key,
+                    'decay': decay_key,
+                    'lambda_param': lam_key,
+                    'num_pcs': pca_dim,
+                    'resolution': res,
+                    'num_labels': int(label.num_labels),
+                    'modularity': round(float(modularity), 6),
+                }
+                if annotations is not None:
+                    rec['ari'] = round(float(adjusted_rand_score(annotations.dense, label.dense)), 6)
+                records.append(rec)
+                labels_list.append(label)
+
+    #if str($method.match_labels) == 'True':
+if len(labels_list) > 1:
+    labels_list, _ = match_label_series(labels_list, extra_labels_assignment='greedy', verbose=False)
+    #end if
+
+    #if str($method.output_matrix_mode) == 'banksy_matrix':
+adata_out = last_banksy_adata.copy()
+    #else:
+adata_out = adata.copy()
+    #end if
+
+adata_out.obsm[spatial_key] = orig_spatial_coords
+if staggered_coords is not None:
+    adata_out.obsm[f'{spatial_key}_staggered'] = staggered_coords
+adata_out.obsp['banksy_spatial_weights'] = weights_graphs[0]
+adata_out.obsp['banksy_spatial_distances'] = distance_graph_m0
+
+primary_pca = None
+primary_umap = None
+for decay_key, decay_val in banksy_dict.items():
+    for lam_key, lam_val in decay_val.items():
+        if isinstance(lam_key, str):
+            continue
+        adata_temp = lam_val['adata']
+        for pca_dim in pca_dims:
+            pc_arr = np.asarray(adata_temp.obsm[f'reduced_pc_{pca_dim}'])
+            adata_out.obsm[f'banksy_pc_{decay_key}_nc{lam_key:.2f}_pc{pca_dim}'] = pc_arr
+            if decay_key != 'nonspatial':
+                primary_pca = pc_arr
+            #if str($method.add_umap) == 'True':
+            umap_arr = np.asarray(adata_temp.obsm[f'reduced_pc_{pca_dim}_umap'])
+            adata_out.obsm[f'banksy_umap_{decay_key}_nc{lam_key:.2f}_pc{pca_dim}'] = umap_arr
+            if decay_key != 'nonspatial':
+                primary_umap = umap_arr
+            #end if
+
+if primary_pca is not None:
+    adata_out.obsm['X_pca_banksy'] = primary_pca
+if primary_umap is not None:
+    adata_out.obsm['X_umap_banksy'] = primary_umap
+
+for rec, lbl in zip(records, labels_list):
+    adata_out.obs[rec['obs_key']] = pd.Categorical(lbl.dense.astype(str))
+
+adata_out.uns['banksy'] = {
+    'decay': '$method.nbr_weight_decay',
+    'num_neighbours': $method.num_neighbours,
+    'max_m': $method.max_m,
+    'lambda_list': lambda_list,
+    'spatial_key': spatial_key,
+    'obs_keys': [r['obs_key'] for r in records],
+}
+
+results_df = pd.DataFrame(records)
+results_df.to_csv('banksy_results.tsv', sep='\t', index=False)
+print('--- BANKSY clustering results ---')
+print(results_df.to_string(index=False))
+
+@CMD_CLEANUP_TEMP_COORDS@
+@CMD_WRITE_ANNDATA@
+
+#elif str($method.method) == 'generate_matrix':
+np.random.seed(1234)
+random.seed(1234)
+
+@CMD_SETUP_COORDS@
+@CMD_STAGGER_COORDS@
+
+adata_work = adata.copy()
+    #if str($method.layer).strip():
+layer_key = '$method.layer'
+if layer_key not in adata_work.layers:
+    raise KeyError(f"Layer '{layer_key}' not found in adata.layers")
+adata_work.X = adata_work.layers[layer_key].copy()
+    #end if
+
+@CMD_BUILD_SPATIAL_GRAPH@
+
+nbr_matrices = create_nbr_matrix(
+    adata_work,
+    banksy_dict,
+    '$method.nbr_weight_decay',
+    $method.max_m,
+    center=True,
+    variance_balance=$method.variance_balance,
+    verbose=True,
+)
+mat_list, concatenated = create_mat_list(adata_work, nbr_matrices, $method.max_m)
+banksy_dict['$method.nbr_weight_decay']['norm_counts_concatenated'] = concatenated
+adata_out = concatenate_all(mat_list, $method.lambda_param, adata_work)
+banksy_dict['$method.nbr_weight_decay'][$method.lambda_param] = {'adata': adata_out}
+
+    #if str($method.pca_cond.run_pca) == 'yes':
+pca_dim = $method.pca_cond.pca_dims
+pca_umap(
+    banksy_dict,
+    pca_dims=[pca_dim],
+    plt_remaining_var=False,
+    add_umap=$method.pca_cond.add_umap,
+)
+adata_out = banksy_dict['$method.nbr_weight_decay'][$method.lambda_param]['adata'].copy()
+adata_out.obsm['X_pca'] = np.asarray(adata_out.obsm[f'reduced_pc_{pca_dim}'])
+        #if str($method.pca_cond.add_umap) == 'True':
+adata_out.obsm['X_umap'] = np.asarray(adata_out.obsm[f'reduced_pc_{pca_dim}_umap'])
+        #end if
+    #end if
+
+adata_out.obsm[spatial_key] = orig_spatial_coords
+if staggered_coords is not None:
+    adata_out.obsm[f'{spatial_key}_staggered'] = staggered_coords
+adata_out.obsp['banksy_spatial_weights'] = weights_graphs[0]
+adata_out.obsp['banksy_spatial_distances'] = distance_graph_m0
+adata_out.uns['banksy'] = {
+    'decay': '$method.nbr_weight_decay',
+    'num_neighbours': $method.num_neighbours,
+    'max_m': $method.max_m,
+    'lambda_param': $method.lambda_param,
+    'spatial_key': spatial_key,
+}
+
+@CMD_CLEANUP_TEMP_COORDS@
+@CMD_WRITE_ANNDATA@
+
+#elif str($method.method) == 'leiden_partition':
+seed = $method.partition_seed
+np.random.seed(seed)
+random.seed(seed)
+
+use_rep = '$method.use_rep'
+if use_rep not in adata.obsm:
+    raise KeyError(f"Representation '{use_rep}' not found in adata.obsm (available: {list(adata.obsm.keys())})")
+emb = np.asarray(adata.obsm[use_rep])
+
+annotations = None
+    #if str($method.annotation_key).strip():
+ann_key = '$method.annotation_key'
+if ann_key not in adata.obs.columns:
+    raise KeyError(f"Annotation column '{ann_key}' not found in adata.obs")
+annotations = Label(pd.Categorical(adata.obs[ann_key]).codes.tolist(), verbose=False)
+    #end if
+
+partitioner = LeidenPartition(
+    emb,
+    num_nn=$method.num_nn,
+    nns_have_weights=True,
+    compute_shared_nn=True,
+    filter_shared_nn=True,
+    shared_nn_max_rank=$method.shared_nn_max_rank,
+    shared_nn_min_shared_nbrs=$method.shared_nn_min_shared_nbrs,
+    verbose=True,
+)
+
+    #if str($method.resolution_mode.mode) == 'max_labels':
+res_list = find_resolutions(
+    partitioner,
+    max_labels=$method.resolution_mode.max_labels,
+    num_iterations=$method.num_iterations,
+    partition_seed=seed,
+    starting_resolution=$method.resolution_mode.starting_resolution,
+    step=$method.resolution_mode.step,
+    max_iter=$method.resolution_mode.max_iter,
+)
+    #else:
+res_list = [float(x.strip()) for x in '$method.resolution_mode.resolutions'.split(',') if x.strip()]
+    #end if
+
+records = []
+labels_list = []
+for res in res_list:
+    label, modularity = partitioner.partition(
+        resolution=res,
+        partition_metric=leidenalg.RBConfigurationVertexPartition,
+        n_iterations=$method.num_iterations,
+        seed=seed,
+    )
+    obs_key = f"${method.key_prefix}_r{res:.2f}"
+    rec = {
+        'use_rep': use_rep,
+        'obs_key': obs_key,
+        'resolution': res,
+        'num_labels': int(label.num_labels),
+        'modularity': round(float(modularity), 6),
+    }
+    if annotations is not None:
+        rec['ari'] = round(float(adjusted_rand_score(annotations.dense, label.dense)), 6)
+    records.append(rec)
+    labels_list.append(label)
+
+    #if str($method.match_labels) == 'True':
+if len(labels_list) > 1:
+    labels_list, _ = match_label_series(labels_list, extra_labels_assignment='greedy', verbose=False)
+    #end if
+
+adata_out = adata.copy()
+for rec, lbl in zip(records, labels_list):
+    adata_out.obs[rec['obs_key']] = pd.Categorical(lbl.dense.astype(str))
+
+results_df = pd.DataFrame(records)
+results_df.to_csv('banksy_results.tsv', sep='\t', index=False)
+print('--- BANKSY Leiden partition results ---')
+print(results_df.to_string(index=False))
+
+@CMD_WRITE_ANNDATA@
+
+#elif str($method.method) == 'refine_clusters':
+@CMD_SETUP_COORDS@
+
+cluster_key = '$method.cluster_key'
+if cluster_key not in adata.obs.columns:
+    raise KeyError(f"Cluster column '{cluster_key}' not found in adata.obs")
+
+key_added = '$method.key_added'.strip() if '$method.key_added'.strip() else f'{cluster_key}_refined'
+
+threshold_pct = None
+    #if str($method.threshold_percentile).strip():
+threshold_pct = $method.threshold_percentile
+    #end if
+
+ann_key = '$method.annotation_key'.strip()
+if ann_key and ann_key not in adata.obs.columns:
+    raise KeyError(f"Annotation column '{ann_key}' not found in adata.obs")
+
+sample_key = '$method.sample_key'.strip()
+if sample_key and sample_key not in adata.obs.columns:
+    raise KeyError(f"Sample column '{sample_key}' not found in adata.obs")
+
+def _run_refine_subset(adata_sub, raw_codes, truth_codes):
+    current = list(raw_codes)
+    iters = 0
+    total_entropy = 0.0
+    refined_ari = -1.0
+    #if str($method.refine_mode.refine_method) == 'once':
+    current, refined_ari, total_entropy = refine_once(
+        adata_sub, current, truth_codes, coord_keys, num_neigh=$method.num_neigh, threshold_percentile=threshold_pct
+    )
+    iters = 1
+    #elif str($method.refine_mode.refine_method) == 'num_iter':
+    for _ in range($method.refine_mode.refine_iterations):
+        current, refined_ari, total_entropy = refine_once(
+            adata_sub, current, truth_codes, coord_keys, num_neigh=$method.num_neigh, threshold_percentile=threshold_pct
+        )
+        iters += 1
+    #elif str($method.refine_mode.refine_method) == 'auto':
+    total_entropy = 1.0
+    while (total_entropy * 100 > 5.0) and (iters < 20):
+        current, refined_ari, total_entropy = refine_once(
+            adata_sub, current, truth_codes, coord_keys, num_neigh=$method.num_neigh, threshold_percentile=threshold_pct
+        )
+        iters += 1
+    #end if
+    return np.asarray(current), iters, float(total_entropy)
+
+raw_cat = pd.Categorical(adata.obs[cluster_key])
+categories = raw_cat.categories
+raw_codes_all = raw_cat.codes.copy()
+truth_codes_all = pd.Categorical(adata.obs[ann_key]).codes if ann_key else None
+
+refined_codes_all = raw_codes_all.copy()
+summary_rows = []
+
+if sample_key:
+    sample_values = adata.obs[sample_key].astype(str).unique()
+    for sv in sample_values:
+        mask = (adata.obs[sample_key].astype(str).values == sv)
+        sub = adata[mask].copy()
+        rc = raw_codes_all[mask]
+        tc = truth_codes_all[mask].tolist() if truth_codes_all is not None else None
+        ref_c, iters, ent = _run_refine_subset(sub, rc, tc)
+        refined_codes_all[mask] = ref_c
+        n_changed = int(np.sum(ref_c != rc))
+        n_clusters = max(int(len(np.unique(rc))), 2)
+        row = {
+            'sample': sv,
+            'cluster_key': cluster_key,
+            'refined_key': key_added,
+            'refine_method': '$method.refine_mode.refine_method',
+            'iterations_run': iters,
+            'num_changed': n_changed,
+            'changed_ratio': round(n_changed / len(rc), 6),
+            'final_entropy': round(ent, 6),
+            'normalized_entropy': round(ent / np.log(n_clusters), 6),
+        }
+        if truth_codes_all is not None:
+            row['raw_ari'] = round(float(adjusted_rand_score(truth_codes_all[mask], rc)), 6)
+            row['refined_ari'] = round(float(adjusted_rand_score(truth_codes_all[mask], ref_c)), 6)
+        summary_rows.append(row)
+else:
+    tc = truth_codes_all.tolist() if truth_codes_all is not None else None
+    ref_c, iters, ent = _run_refine_subset(adata, raw_codes_all, tc)
+    refined_codes_all = ref_c
+    n_changed = int(np.sum(ref_c != raw_codes_all))
+    n_clusters = max(int(len(np.unique(raw_codes_all))), 2)
+    row = {
+        'sample': 'all',
+        'cluster_key': cluster_key,
+        'refined_key': key_added,
+        'refine_method': '$method.refine_mode.refine_method',
+        'iterations_run': iters,
+        'num_changed': n_changed,
+        'changed_ratio': round(n_changed / len(raw_codes_all), 6),
+        'final_entropy': round(ent, 6),
+        'normalized_entropy': round(ent / np.log(n_clusters), 6),
+    }
+    if truth_codes_all is not None:
+        row['raw_ari'] = round(float(adjusted_rand_score(truth_codes_all, raw_codes_all)), 6)
+        row['refined_ari'] = round(float(adjusted_rand_score(truth_codes_all, ref_c)), 6)
+    summary_rows.append(row)
+
+adata_out = adata.copy()
+adata_out.obs[key_added] = pd.Categorical.from_codes(refined_codes_all, categories=categories)
+
+results_df = pd.DataFrame(summary_rows)
+results_df.to_csv('banksy_results.tsv', sep='\t', index=False)
+print('--- BANKSY refinement summary ---')
+print(results_df.to_string(index=False))
+
+@CMD_CLEANUP_TEMP_COORDS@
+@CMD_WRITE_ANNDATA@
+#end if
+        ]]></configfile>
+    </configfiles>
+    <inputs>
+        <expand macro="inputs_anndata"/>
+        <conditional name="method">
+            <param name="method" type="select" label="BANKSY operation">
+                <option value="run_banksy" selected="true">Run full BANKSY clustering pipeline (graph, matrix, PCA/UMAP, Leiden)</option>
+                <option value="generate_matrix">Build BANKSY spatial graph and augmented feature matrix</option>
+                <option value="leiden_partition">Leiden clustering on pre-computed embedding (e.g. PCA / Harmony)</option>
+                <option value="refine_clusters">Refine spatial cluster labels by neighborhood majority voting</option>
+            </param>
+            <when value="run_banksy">
+                <expand macro="inputs_coord_source"/>
+                <expand macro="param_sample_stagger"/>
+                <expand macro="params_spatial_graph"/>
+                <param argument="lambda_list" type="text" value="0.2" label="Neighborhood contribution (lambda)" help="Single value or comma-separated list in [0, 1] (e.g. 0.2 for cell typing, 0.8 for domain segmentation)">
+                    <expand macro="sanitize_numbers"/>
+                    <validator type="empty_field"/>
+                </param>
+                <param argument="add_nonspatial" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Include non-spatial clustering (lambda = 0.0)?" help="Runs an additional baseline clustering without neighborhood features"/>
+                <param argument="variance_balance" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Balance variance between self and neighbor matrices?"/>
+                <param argument="layer" type="text" optional="true" label="Expression layer in adata.layers" help="Optional layer to use instead of adata.X">
+                    <expand macro="sanitize_query"/>
+                </param>
+                <param argument="pca_dims" type="text" value="20" label="PCA dimensions" help="Integer PC count, cumulative variance float in (0, 1), or comma-separated list (e.g. 20 or 15, 20)">
+                    <expand macro="sanitize_numbers"/>
+                    <validator type="empty_field"/>
+                </param>
+                <param argument="add_umap" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Compute UMAP embedding?"/>
+                <expand macro="params_leiden"/>
+                <param name="key_prefix" type="text" value="banksy" label="Prefix for cluster columns added to adata.obs">
+                    <expand macro="sanitize_query"/>
+                    <validator type="empty_field"/>
+                </param>
+                <param name="output_matrix_mode" type="select" label="Output AnnData matrix">
+                    <option value="annotate_input" selected="true">Original expression AnnData annotated with clusters, embeddings, and spatial graph</option>
+                    <option value="banksy_matrix">BANKSY neighbor-augmented feature matrix AnnData</option>
+                </param>
+            </when>
+            <when value="generate_matrix">
+                <expand macro="inputs_coord_source"/>
+                <expand macro="param_sample_stagger"/>
+                <expand macro="params_spatial_graph"/>
+                <param argument="lambda_param" type="float" value="0.2" min="0.0" max="1.0" label="Neighborhood contribution (lambda)" help="0.2 is recommended for cell typing; 0.8 for tissue domain segmentation"/>
+                <param argument="variance_balance" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Balance variance between self and neighbor matrices?"/>
+                <param argument="layer" type="text" optional="true" label="Expression layer in adata.layers" help="Optional layer to use instead of adata.X">
+                    <expand macro="sanitize_query"/>
+                </param>
+                <conditional name="pca_cond">
+                    <param name="run_pca" type="select" label="Compute PCA on BANKSY matrix?" help="Stores PCs in adata.obsm['X_pca'] and adata.obsm['reduced_pc_{n}'] for downstream Harmony or Leiden">
+                        <option value="yes" selected="true">Yes</option>
+                        <option value="no">No</option>
+                    </param>
+                    <when value="yes">
+                        <param argument="pca_dims" type="integer" value="20" min="2" label="Number of principal components"/>
+                        <param argument="add_umap" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Compute UMAP embedding?"/>
+                    </when>
+                    <when value="no"/>
+                </conditional>
+            </when>
+            <when value="leiden_partition">
+                <param argument="use_rep" type="text" value="X_pca" label="Representation key in adata.obsm" help="Embedding to cluster (e.g. X_pca, X_pca_harmony, X_pca_banksy, reduced_pc_20)">
+                    <expand macro="sanitize_query"/>
+                    <validator type="empty_field"/>
+                </param>
+                <expand macro="params_leiden"/>
+                <param name="key_prefix" type="text" value="banksy_leiden" label="Prefix for cluster columns added to adata.obs">
+                    <expand macro="sanitize_query"/>
+                    <validator type="empty_field"/>
+                </param>
+            </when>
+            <when value="refine_clusters">
+                <expand macro="inputs_coord_source"/>
+                <param argument="cluster_key" type="text" value="" label="Cluster column in adata.obs to refine">
+                    <expand macro="sanitize_query"/>
+                    <validator type="empty_field"/>
+                </param>
+                <param argument="key_added" type="text" optional="true" label="Output refined column name in adata.obs" help="Defaults to '{cluster_key}_refined'">
+                    <expand macro="sanitize_query"/>
+                </param>
+                <conditional name="refine_mode">
+                    <param argument="refine_method" type="select" label="Refinement mode">
+                        <option value="once" selected="true">Once (single pass)</option>
+                        <option value="num_iter">Fixed number of iterations</option>
+                        <option value="auto">Automatic (stop when entropy criterion met, max 20 iterations)</option>
+                    </param>
+                    <when value="once"/>
+                    <when value="num_iter">
+                        <param argument="refine_iterations" type="integer" value="3" min="1" max="50" label="Number of refinement iterations"/>
+                    </when>
+                    <when value="auto"/>
+                </conditional>
+                <param argument="num_neigh" type="integer" value="6" min="1" label="Spatial nearest neighbors for majority vote"/>
+                <param argument="threshold_percentile" type="float" min="0.0" max="1.0" optional="true" label="Edge distance quantile cutoff" help="Optional quantile in (0, 1) to prune long-range edges before refinement"/>
+                <param argument="sample_key" type="text" optional="true" label="Sample column in adata.obs" help="Optional column to refine each sample independently">
+                    <expand macro="sanitize_query"/>
+                </param>
+                <param argument="annotation_key" type="text" optional="true" label="Ground-truth annotation column in adata.obs" help="Optional column in adata.obs for computing raw and refined ARI">
+                    <expand macro="sanitize_query"/>
+                </param>
+            </when>
+        </conditional>
+        <expand macro="inputs_common_advanced"/>
+    </inputs>
+    <outputs>
+        <data name="anndata_out" format="h5ad" from_work_dir="anndata.h5ad" label="${tool.name} (${method.method}) on ${on_string}: AnnData"/>
+        <data name="results_summary" format="tabular" from_work_dir="banksy_results.tsv" label="${tool.name} (${method.method}) on ${on_string}: Summary">
+            <filter>method['method'] != 'generate_matrix'</filter>
+        </data>
+        <data name="hidden_output" format="txt" label="${tool.name} (${method.method}) on ${on_string}: Log">
+            <filter>advanced_common['show_log']</filter>
+        </data>
+    </outputs>
+    <tests>
+        <!-- Test 1: run_banksy multiparam sweep with nonspatial, match_labels, ARI, and log -->
+        <test expect_num_outputs="3">
+            <param name="adata" value="starmap_mini.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="run_banksy"/>
+                <conditional name="coord_source">
+                    <param name="source" value="obsm"/>
+                    <param name="spatial_key" value="spatial"/>
+                </conditional>
+                <param name="num_neighbours" value="10"/>
+                <param name="nbr_weight_decay" value="scaled_gaussian"/>
+                <param name="max_m" value="1"/>
+                <param name="lambda_list" value="0.2, 0.8"/>
+                <param name="add_nonspatial" value="true"/>
+                <param name="pca_dims" value="15"/>
+                <param name="add_umap" value="true"/>
+                <conditional name="resolution_mode">
+                    <param name="mode" value="resolutions"/>
+                    <param name="resolutions" value="0.8"/>
+                </conditional>
+                <param name="num_nn" value="20"/>
+                <param name="partition_seed" value="1234"/>
+                <param name="match_labels" value="true"/>
+                <param name="annotation_key" value="manual_annotations"/>
+            </conditional>
+            <section name="advanced_common">
+                <param name="show_log" value="true"/>
+            </section>
+            <assert_stdout>
+                <has_text text="create_nbr_matrix"/>
+                <has_text text="BANKSY clustering results"/>
+                <has_text text="Output AnnData summary"/>
+            </assert_stdout>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="obs/banksy_scaled_gaussian_pc15_nc0.20_r0.80,obs/banksy_scaled_gaussian_pc15_nc0.80_r0.80,obs/banksy_nonspatial_pc15_nc0.00_r0.80"/>
+                    <has_h5_keys keys="obsm/X_pca_banksy,obsm/X_umap_banksy,obsm/spatial"/>
+                    <has_h5_keys keys="obsp/banksy_spatial_weights,obsp/banksy_spatial_distances"/>
+                    <has_h5_keys keys="uns/banksy"/>
+                </assert_contents>
+            </output>
+            <output name="results_summary" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="4"/>
+                    <has_text text="param_name"/>
+                    <has_text text="ari"/>
+                    <has_text text="scaled_gaussian_pc15_nc0.80_r0.80"/>
+                    <has_text text="nonspatial_pc15_nc0.00_r0.80"/>
+                </assert_contents>
+            </output>
+            <output name="hidden_output" ftype="txt">
+                <assert_contents>
+                    <has_text text="BANKSY clustering results"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 2: run_banksy with obs coordinates, multi-sample staggering, max_labels search -->
+        <test expect_num_outputs="2">
+            <param name="adata" value="starmap_mini.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="run_banksy"/>
+                <conditional name="coord_source">
+                    <param name="source" value="obs"/>
+                    <param name="x_coord" value="x"/>
+                    <param name="y_coord" value="y"/>
+                    <param name="spatial_key" value="spatial"/>
+                </conditional>
+                <conditional name="multisample">
+                    <param name="stagger" value="yes"/>
+                    <param name="sample_key" value="sample"/>
+                    <param name="stagger_factor" value="1.5"/>
+                </conditional>
+                <param name="num_neighbours" value="10"/>
+                <param name="max_m" value="0"/>
+                <param name="lambda_list" value="0.8"/>
+                <param name="pca_dims" value="10"/>
+                <param name="add_umap" value="false"/>
+                <conditional name="resolution_mode">
+                    <param name="mode" value="max_labels"/>
+                    <param name="max_labels" value="4"/>
+                    <param name="starting_resolution" value="0.6"/>
+                    <param name="step" value="0.1"/>
+                    <param name="max_iter" value="15"/>
+                </conditional>
+                <param name="num_nn" value="20"/>
+            </conditional>
+            <assert_stdout>
+                <has_text text="Staggered spatial coordinates across 2 samples"/>
+                <has_text text="Resolution found"/>
+            </assert_stdout>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="obsm/spatial,obsm/spatial_staggered,obsm/X_pca_banksy"/>
+                    <has_h5_keys keys="obsp/banksy_spatial_weights"/>
+                </assert_contents>
+            </output>
+            <output name="results_summary" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="2"/>
+                    <has_text text="scaled_gaussian"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 3: generate_matrix for modular workflow (e.g. Harmony / Scanpy) -->
+        <test expect_num_outputs="1">
+            <param name="adata" value="starmap_mini.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="generate_matrix"/>
+                <conditional name="coord_source">
+                    <param name="source" value="obsm"/>
+                    <param name="spatial_key" value="spatial"/>
+                </conditional>
+                <param name="num_neighbours" value="10"/>
+                <param name="nbr_weight_decay" value="reciprocal"/>
+                <param name="max_m" value="1"/>
+                <param name="lambda_param" value="0.2"/>
+                <param name="variance_balance" value="true"/>
+                <conditional name="pca_cond">
+                    <param name="run_pca" value="yes"/>
+                    <param name="pca_dims" value="15"/>
+                    <param name="add_umap" value="false"/>
+                </conditional>
+            </conditional>
+            <assert_stdout>
+                <has_text text="Performed Variance Balancing"/>
+                <has_text text="180 × 240"/>
+            </assert_stdout>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="var/is_nbr,var/k"/>
+                    <has_h5_keys keys="obsm/X_pca,obsm/reduced_pc_15,obsm/spatial"/>
+                    <has_h5_keys keys="obsp/banksy_spatial_weights,obsp/banksy_spatial_distances"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 4: leiden_partition on pre-computed embedding -->
+        <test expect_num_outputs="2">
+            <param name="adata" value="starmap_clustered.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="leiden_partition"/>
+                <param name="use_rep" value="X_pca_banksy"/>
+                <conditional name="resolution_mode">
+                    <param name="mode" value="resolutions"/>
+                    <param name="resolutions" value="0.5, 0.9"/>
+                </conditional>
+                <param name="num_nn" value="20"/>
+                <param name="partition_seed" value="42"/>
+                <param name="match_labels" value="true"/>
+                <param name="annotation_key" value="manual_annotations"/>
+                <param name="key_prefix" value="custom_leiden"/>
+            </conditional>
+            <assert_stdout>
+                <has_text text="BANKSY Leiden partition results"/>
+            </assert_stdout>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="obs/custom_leiden_r0.50,obs/custom_leiden_r0.90"/>
+                </assert_contents>
+            </output>
+            <output name="results_summary" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="3"/>
+                    <has_text text="custom_leiden_r0.50"/>
+                    <has_text text="custom_leiden_r0.90"/>
+                    <has_text text="ari"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 5: refine_clusters per-sample with ARI -->
+        <test expect_num_outputs="2">
+            <param name="adata" value="starmap_clustered.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="refine_clusters"/>
+                <conditional name="coord_source">
+                    <param name="source" value="obsm"/>
+                    <param name="spatial_key" value="spatial"/>
+                </conditional>
+                <param name="cluster_key" value="banksy_cluster"/>
+                <param name="key_added" value="banksy_smooth"/>
+                <conditional name="refine_mode">
+                    <param name="refine_method" value="num_iter"/>
+                    <param name="refine_iterations" value="2"/>
+                </conditional>
+                <param name="num_neigh" value="6"/>
+                <param name="sample_key" value="sample"/>
+                <param name="annotation_key" value="manual_annotations"/>
+            </conditional>
+            <assert_stdout>
+                <has_text text="BANKSY refinement summary"/>
+            </assert_stdout>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="obs/banksy_smooth"/>
+                </assert_contents>
+            </output>
+            <output name="results_summary" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="3"/>
+                    <has_text text="banksy_smooth"/>
+                    <has_text text="refined_ari"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+    <help format="markdown"><![CDATA[
+**PyBANKSY** performs spatially aware cell typing and tissue domain segmentation by augmenting each cell's expression profile with spatial neighborhood mean expression and Azimuthal Gabor Filter (AGF) features.
+
+-----
+
+**Methods**
+
+- **Run full BANKSY clustering pipeline** (`run_banksy`): Constructs the spatial neighbor graph (`generate_spatial_weights_fixed_nbrs`), computes neighbor-augmented BANKSY matrices (`generate_banksy_matrix`) across one or more `lambda` values (with optional non-spatial `lambda = 0.0` baseline), runs PCA/UMAP (`pca_umap`), and performs shared-nearest-neighbor Leiden clustering (`LeidenPartition`). Use `lambda ~ 0.2` for cell typing and `lambda ~ 0.8` for tissue domain segmentation.
+- **Build BANKSY spatial graph and augmented feature matrix** (`generate_matrix`): Builds the spatial graph, neighbor-augmented BANKSY AnnData (`n_cells x (2 + max_m) * n_genes`), and optional PCA (`obsm['X_pca']`). Useful for custom multi-sample pipelines (e.g. Harmony batch integration with Scanpy before clustering).
+- **Leiden clustering on pre-computed embedding** (`leiden_partition`): Runs BANKSY's Giotto-style shared-nearest-neighbor Leiden clustering on any existing embedding in `adata.obsm` (such as `X_pca`, `X_pca_harmony`, or `X_pca_banksy`).
+- **Refine spatial cluster labels** (`refine_clusters`): Smooths noisy domain labels via spatial neighborhood majority voting (`once`, fixed `num_iter`, or `auto`), optionally per sample.
+
+-----
+
+**Inputs**
+
+- Preprocessed AnnData (`.h5ad`) with 2D spatial coordinates in `adata.obsm` (e.g. `spatial`) or in two `adata.obs` columns.
+
+-----
+
+**Outputs**
+
+- **AnnData (`.h5ad`)**: Annotated AnnData with cluster labels in `adata.obs`, PCA/UMAP embeddings in `adata.obsm`, and spatial weights/distances in `adata.obsp['banksy_spatial_weights']` and `adata.obsp['banksy_spatial_distances']`.
+- **Summary (`.tabular`)**: Per-setting cluster counts, modularity, and optional Adjusted Rand Index (ARI) or refinement metrics (produced by `run_banksy`, `leiden_partition`, and `refine_clusters`).
+    ]]></help>
+    <expand macro="citations"/>
+</tool>
