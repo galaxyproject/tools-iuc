@@ -1,0 +1,604 @@
+<tool id="beegees" name="BeeGees" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>DNA barcoding from genome skims</description>
+    <macros>
+        <import>macros.xml</import>
+        <!-- Inputs shared by the expected-failure test -->
+        <xml name="failure_test_inputs">
+            <param name="reads" value="test_R1.fastq.gz,test_R2.fastq.gz" ftype="fastqsanger.gz"/>
+            <param name="sequence_reference_file" value="sequence_references.csv" ftype="csv"/>
+            <param name="protein_references" value="test_protein.fasta" ftype="fasta"/>
+            <section name="taxval">
+                <conditional name="blast_db_source">
+                    <param name="source" value="history"/>
+                    <param name="blast_db_file" value="blast_db.fasta" ftype="fasta"/>
+                </conditional>
+                <param name="db_taxonomy" value="taxonomy.tsv" ftype="tabular"/>
+            </section>
+        </xml>
+    </macros>
+    <!-- EDAM topics and operations come from the bio.tools entry -->
+    <xrefs>
+        <xref type="bio.tools">beegees</xref>
+    </xrefs>
+    <expand macro="requirements"/>
+    <!-- Helper scripts called through __tool_directory__: staged with the job for
+         remote execution (e.g. Pulsar) -->
+    <required_files>
+        <include path="build_samples_csv.py"/>
+        <include path="build_config_yaml.py"/>
+        <include path="show_failed_rule_logs.py"/>
+    </required_files>
+    <version_command>beegees --version</version_command>
+    <!-- Galaxy manages its own job scheduling: run Snakemake locally with a profile
+         sized to the job's allocation (GALAXY_SLOTS / GALAXY_MEMORY_MB), written by
+         build_config_yaml.py. The path needs a '/' so beegees uses it as-is. -->
+    <!-- Galaxy joins command lines into one, so steps must be separated with ';' / '&&' -->
+    <!-- detect_errors="exit_code", not "aggressive": Snakemake writes progress and words
+         like "error" to stderr in normal runs, and a failing step already exits non-zero -->
+    <command detect_errors="exit_code"><![CDATA[
+        echo '[BeeGees] Step 1/3: resolving the samples and references CSVs against the input datasets' &&
+        python3 '${__tool_directory__}/build_samples_csv.py' --inputs '$beegees_inputs'
+        || { echo '[BeeGees] FAILED at step 1/3 (build_samples_csv.py): check the samples CSV, references CSVs and dataset names' >&2; exit 1; };
+
+        echo '[BeeGees] Step 2/3: building config.yaml' &&
+        python3 '${__tool_directory__}/build_config_yaml.py' --inputs '$beegees_inputs'
+        || { echo '[BeeGees] FAILED at step 2/3 (build_config_yaml.py): check the tool form parameters' >&2; exit 1; };
+
+        echo '[BeeGees] Step 3/3: running the BeeGees Snakemake pipeline' &&
+        beegees run
+            --config config.yaml
+            --profile ./galaxy_profile
+            #if $log_file
+            --log-file '$log_out'
+            #end if
+        || { echo '[BeeGees] FAILED at step 3/3 (beegees run): the failing rule and its log are shown below' >&2; python3 '${__tool_directory__}/show_failed_rule_logs.py'; exit 1; }
+    ]]></command>
+    <environment_variables>
+        <!-- Snakemake looks up the user name when a run starts. In containers the
+             job user often has no account and no USER is set, so the run fails. -->
+        <environment_variable name="USER">galaxy</environment_variable>
+    </environment_variables>
+    <!-- All form values and dataset names go to the helper scripts through this JSON file,
+         written by Galaxy with json.dumps: nothing a user can name or type reaches the shell. -->
+    <configfiles>
+        <configfile name="beegees_inputs" filename="beegees_inputs.json"><![CDATA[#slurp
+#import json
+#set $reads_list = []
+#for $el in $reads
+#silent $reads_list.append({'name': str($el.element_identifier), 'path': str($el)})
+#end for
+#set $protein_list = []
+#for $el in $protein_references
+#silent $protein_list.append({'name': str($el.element_identifier), 'path': str($el)})
+#end for
+#set $reference_filter = None
+#if $fasta_cleaner.reference_filter.use_ref_filter == 'true'
+#set $filter_list = []
+#for $el in $fasta_cleaner.reference_filter.filter_references
+#silent $filter_list.append({'name': str($el.element_identifier), 'path': str($el)})
+#end for
+#set $reference_filter = {'references_csv': str($fasta_cleaner.reference_filter.filter_reference_file), 'references': $filter_list, 'mode': str($fasta_cleaner.reference_filter.reference_filter_mode)}
+#end if
+#if $taxval.blast_db_source.source == 'data_table'
+#set $blast_db = {'source': 'data_table', 'path': str($taxval.blast_db_source.blast_db.fields.path)}
+#else
+#set $blast_db = {'source': 'history', 'path': str($taxval.blast_db_source.blast_db_file)}
+#end if
+#set $taxdump_dir = None
+#if $reporting.ncbi_taxonomy
+#set $taxdump_dir = str($reporting.ncbi_taxonomy.fields.path)
+#end if
+#set $r_values = []
+#for $v in $barcode_recovery.r_values
+#silent $r_values.append(float($v))
+#end for
+#set $s_values = []
+#for $v in $barcode_recovery.s_values
+#silent $s_values.append(int($v))
+#end for
+#set $max_reads = 0
+#if $downsampling.enabled == 'true'
+#set $max_reads = int($downsampling.max_reads)
+#end if
+#set $inputs = {'samples_csv': str($samples_file), 'reads': $reads_list, 'sequence_references_csv': str($sequence_reference_file), 'protein_references': $protein_list}
+#silent $inputs.update({'fastp': {'adapter_r1': str($fastp.adapter_r1), 'adapter_r2': str($fastp.adapter_r2)}})
+#silent $inputs.update({'downsampling': {'enabled': $downsampling.enabled == 'true', 'max_reads': $max_reads}})
+#silent $inputs.update({'barcode_recovery': {'r': $r_values, 's': $s_values, 'n': int($barcode_recovery.n), 'C': int($barcode_recovery.C), 't': float($barcode_recovery.t)}})
+#silent $inputs.update({'fasta_cleaner': {'consensus_threshold': float($fasta_cleaner.consensus_threshold), 'at_difference': float($fasta_cleaner.at_difference), 'at_mode': str($fasta_cleaner.at_mode), 'outlier_percentile': float($fasta_cleaner.outlier_percentile), 'reference_filter': $reference_filter}})
+#silent $inputs.update({'structural_validation': {'target': str($structural_validation.target), 'verbose': bool($structural_validation.verbose)}})
+#silent $inputs.update({'taxonomic_validation': {'blast_db': $blast_db, 'db_taxonomy': str($taxval.db_taxonomy), 'taxval_rank': str($taxval.taxval_rank), 'verbose': bool($taxval.verbose), 'min_pident': int($taxval.min_pident), 'min_length': int($taxval.min_length)}})
+#silent $inputs.update({'taxdump_dir': $taxdump_dir})
+#echo json.dumps($inputs, indent=2)
+]]></configfile>
+    </configfiles>
+    <inputs>
+        <!-- ── Core inputs ── -->
+        <param name="analysis_name" type="text" label="Analysis name" help="Used in the labels of all outputs: {analysis name}_beegees_{output}. Letters, digits, hyphens and underscores only.">
+            <validator type="empty_field"/>
+            <validator type="regex" message="Use only letters, digits, hyphens and underscores">^[A-Za-z0-9_-]+$</validator>
+        </param>
+        <param name="samples_file" type="data" format="csv" label="Samples CSV" help="Columns: ID, forward, [reverse], phylum, class, order, family, genus, species. forward/reverse are bare file names matching the names of the FASTQ datasets below. The taxonomy columns are used as the expected taxonomy for taxonomic validation."/>
+        <param name="reads" type="data" multiple="true" format="fastq,fastq.gz,fastqsanger,fastqsanger.gz" label="FASTQ files" help="Select all read files, or a list collection of them. The wrapper matches the file names in the samples CSV to the names of these datasets."/>
+        <param name="log_file" type="boolean" checked="false" label="Save Snakemake log as output"/>
+        <!-- ── References ──
+             Galaxy runs only use user-provided references; retrieving them from NCBI with
+             gene-fetch needs an NCBI API key, which is left to the BeeGees CLI. -->
+        <param name="sequence_reference_file" type="data" format="csv" label="Sequence references CSV" help="Columns: ID, protein_reference_path, [matched_rank], [ncbi_taxonomy]. protein_reference_path names one of the protein reference datasets below; only the file name is used, so any folder in front of it is ignored. Every sample ID needs a row. The sequence_references.csv written by gene-fetch can be uploaded as is."/>
+        <param name="protein_references" type="data" multiple="true" format="fasta" label="Protein reference FASTA files" help="Select the protein reference FASTA files, or a list collection of them. The wrapper matches the file names in the references CSV to the names of these datasets."/>
+        <!-- ── fastp ── -->
+        <!-- Values reach the fastp shell command unquoted, so only nucleotide codes are
+             accepted, and there is no free-text extra-arguments field. -->
+        <section name="fastp" title="fastp QC settings" expanded="false">
+            <param name="adapter_r1" type="text" value="" label="R1 adapter sequence (PE; leave empty for Illumina default)" help="IUPAC nucleotide codes only. Give both adapters or neither.">
+                <validator type="regex" message="Only IUPAC nucleotide codes (A, C, G, T, U, R, Y, S, W, K, M, B, D, H, V, N)">^[ACGTURYSWKMBDHVNacgturyswkmbdhvn]*$</validator>
+            </param>
+            <param name="adapter_r2" type="text" value="" label="R2 adapter sequence (PE; leave empty for Illumina default)" help="IUPAC nucleotide codes only. Give both adapters or neither.">
+                <validator type="regex" message="Only IUPAC nucleotide codes (A, C, G, T, U, R, Y, S, W, K, M, B, D, H, V, N)">^[ACGTURYSWKMBDHVNacgturyswkmbdhvn]*$</validator>
+            </param>
+        </section>
+        <!-- ── Downsampling ── -->
+        <conditional name="downsampling">
+            <param name="enabled" type="select" label="Enable read downsampling">
+                <option value="false" selected="true">No</option>
+                <option value="true">Yes</option>
+            </param>
+            <when value="true">
+                <param name="max_reads" type="integer" value="100000" min="1" label="Maximum read pairs to process"/>
+            </when>
+            <when value="false"/>
+        </conditional>
+        <!-- ── Barcode recovery ── -->
+        <section name="barcode_recovery" title="Barcode recovery (MitoGeneExtractor)" expanded="false">
+            <param name="r_values" type="select" multiple="true" optional="false" label="Exonerate relative score thresholds (r)" help="Pipeline sweeps all selected values. Select at least one.">
+                <option value="1" selected="true">1</option>
+                <option value="1.3" selected="true">1.3</option>
+                <option value="1.5" selected="true">1.5</option>
+            </param>
+            <param name="s_values" type="select" multiple="true" optional="false" label="Exonerate minimum score thresholds (s)" help="Pipeline sweeps all selected values. Select at least one.">
+                <option value="50" selected="true">50</option>
+                <option value="100" selected="true">100</option>
+            </param>
+            <param name="n" type="integer" value="0" min="0" label="bp to extend beyond Exonerate alignment (n)"/>
+            <param name="C" type="integer" value="5" min="1" label="Genetic code table (C)" help="NCBI genetic code number; 5 = invertebrate mitochondrial."/>
+            <param name="t" type="float" value="0.5" min="0.0" max="1.0" label="Consensus threshold (t)"/>
+        </section>
+        <!-- ── fasta_cleaner ── -->
+        <section name="fasta_cleaner" title="Sequence cleaning" expanded="false">
+            <param name="consensus_threshold" type="float" value="0.5" min="0.0" max="1.0" label="Consensus base agreement threshold"/>
+            <param name="at_difference" type="float" value="0.1" min="0.0" max="1.0" label="AT-content deviation threshold"/>
+            <param name="at_mode" type="select" label="AT-content filter mode">
+                <option value="absolute" selected="true">Absolute</option>
+                <option value="higher">Higher only</option>
+                <option value="lower">Lower only</option>
+            </param>
+            <param name="outlier_percentile" type="float" value="90.0" min="0.0" max="100.0" label="Statistical outlier percentile threshold"/>
+            <conditional name="reference_filter">
+                <param name="use_ref_filter" type="select" label="Enable reference-based sequence filter (step 4)">
+                    <option value="false" selected="true">No</option>
+                    <option value="true">Yes</option>
+                </param>
+                <when value="true">
+                    <param name="filter_reference_file" type="data" format="csv" label="Filter references CSV" help="Columns: ID, filter_reference_path. filter_reference_path names one of the filter reference datasets below; only the file name is used. Every sample ID needs a row: when the filter is on, BeeGees drops samples without a reference."/>
+                    <param name="filter_references" type="data" multiple="true" format="fasta" label="Filter reference FASTA files" help="DNA sequences (not proteins), such as a known contaminant or the expected species, depending on the filter mode. Several samples can use the same file."/>
+                    <param name="reference_filter_mode" type="select" label="Filter mode">
+                        <option value="remove_similar" selected="true">Remove similar to reference (contaminant removal)</option>
+                        <option value="keep_similar">Keep similar to reference (keep the expected species)</option>
+                    </param>
+                </when>
+                <when value="false"/>
+            </conditional>
+        </section>
+        <!-- ── Structural validation ── -->
+        <section name="structural_validation" title="Structural validation" expanded="false">
+            <param name="target" type="select" label="Target gene for HMM validation">
+                <option value="cox1" selected="true">COX1 / COI</option>
+                <option value="rbcl">rbcL</option>
+            </param>
+            <param name="verbose" type="boolean" checked="false" label="Verbose logging"/>
+        </section>
+        <!-- ── Taxonomic validation ── -->
+        <section name="taxval" title="Taxonomic validation" expanded="true">
+            <!-- BLAST database source -->
+            <conditional name="blast_db_source">
+                <param name="source" type="select" label="BLAST database source">
+                    <option value="history" selected="true">Upload FASTA from history</option>
+                    <option value="data_table">Pre-installed database (data table)</option>
+                </param>
+                <when value="data_table">
+                    <param name="blast_db" type="select" label="BLAST database">
+                        <options from_data_table="blastdb">
+                            <filter type="sort_by" column="1"/>
+                            <validator type="no_options" message="No BLAST databases are installed. Ask your Galaxy admin, or switch to 'Upload FASTA from history'."/>
+                        </options>
+                    </param>
+                </when>
+                <when value="history">
+                    <param name="blast_db_file" type="data" format="fasta" label="BLAST database FASTA file" help="Will be used directly as the BLASTn subject database."/>
+                </when>
+            </conditional>
+            <!-- Taxonomy TSV source -->
+            <param name="db_taxonomy" type="data" format="tabular,tsv" label="Taxonomy TSV for the BLAST database" help="Lineage of each sequence in the BLAST database. Must contain columns: ID, phylum, class, order, family, genus, species (tab-separated), where ID matches the sequence IDs in the database."/>
+            <param name="taxval_rank" type="select" label="Validation taxonomic rank">
+                <option value="family" selected="true">Family (recommended)</option>
+                <option value="genus">Genus</option>
+                <option value="order">Order</option>
+                <option value="species">Species</option>
+            </param>
+            <param name="verbose" type="boolean" checked="false" label="Verbose logging"/>
+            <param name="min_pident" type="integer" value="80" min="0" max="100" label="Minimum BLASTn percent identity"/>
+            <param name="min_length" type="integer" value="100" min="0" label="Minimum BLASTn alignment length"/>
+        </section>
+        <!-- ── Reporting ── -->
+        <section name="reporting" title="Reporting" expanded="false">
+            <!-- No no_options validator: an empty table means "download", not an error -->
+            <param name="ncbi_taxonomy" type="select" optional="true" label="NCBI taxonomy" help="Pre-installed NCBI taxdump (nodes.dmp, names.dmp) used to name phyla in the summary plots. If none is selected or installed, the current taxdump is downloaded from NCBI during the run, which needs internet access on the compute node.">
+                <options from_data_table="ncbi_taxonomy">
+                    <filter type="sort_by" column="1"/>
+                </options>
+            </param>
+        </section>
+    </inputs>
+    <outputs>
+        <!-- Final summary outputs -->
+        <data name="final_metrics" format="csv" label="${analysis_name}_beegees_final_metrics" from_work_dir="beegees_output/galaxy_run_final_metrics.csv"/>
+        <data name="barcoding_outcome" format="tabular" label="${analysis_name}_beegees_barcoding_outcome" from_work_dir="beegees_output/05_barcoding_outcome/barcoding_outcome.tsv"/>
+        <!-- Consensus sequences -->
+        <data name="all_consensus" format="fasta" label="${analysis_name}_beegees_all_consensus_sequences" from_work_dir="beegees_output/03_barcode_recovery/galaxy_run_all_cons_combined.fasta"/>
+        <!-- Structural validation -->
+        <data name="structural_validated" format="fasta" label="${analysis_name}_beegees_structurally_validated_barcodes" from_work_dir="beegees_output/04_barcode_validation/structural/output_barcode_all_passing.fasta"/>
+        <data name="structural_validation_csv" format="csv" label="${analysis_name}_beegees_structural_validation_metrics" from_work_dir="beegees_output/04_barcode_validation/structural/structural_validation.csv"/>
+        <!-- Taxonomic validation -->
+        <data name="taxonomic_validated" format="fasta" label="${analysis_name}_beegees_taxonomically_validated_barcodes" from_work_dir="beegees_output/04_barcode_validation/taxonomic/validated_barcodes.fasta"/>
+        <data name="taxonomic_validation_csv" format="csv" label="${analysis_name}_beegees_taxonomic_validation_metrics" from_work_dir="beegees_output/04_barcode_validation/taxonomic/metrics/02_taxonomic_validation.csv"/>
+        <!-- MultiQC report -->
+        <data name="multiqc_report" format="html" label="${analysis_name}_beegees_multiqc_report" from_work_dir="beegees_output/05_barcoding_outcome/multiqc_report/multiqc_report.html"/>
+        <!-- Diagnostic plots -->
+        <collection name="plots" type="list" label="${analysis_name}_beegees_diagnostic_plots">
+            <discover_datasets pattern="(?P&lt;designation&gt;.+)\.png" format="png" directory="beegees_output/05_barcoding_outcome/plots"/>
+        </collection>
+        <!-- Optional Snakemake log -->
+        <data name="log_out" format="txt" label="${analysis_name}_beegees_snakemake_log">
+            <filter>log_file</filter>
+        </data>
+    </outputs>
+    <tests>
+        <!-- No test downloads anything: the taxdump download fallback (no NCBI taxonomy
+             selected) needs internet access and is deliberately untested. -->
+        <!-- Pre-installed BLAST database and NCBI taxonomy from the data tables -->
+        <test expect_num_outputs="9">
+            <param name="analysis_name" value="test"/>
+            <param name="samples_file" value="samples.csv" ftype="csv"/>
+            <param name="reads" value="test_R1.fastq.gz,test_R2.fastq.gz" ftype="fastqsanger.gz"/>
+            <param name="sequence_reference_file" value="sequence_references.csv" ftype="csv"/>
+            <param name="protein_references" value="test_protein.fasta" ftype="fasta"/>
+            <section name="taxval">
+                <conditional name="blast_db_source">
+                    <param name="source" value="data_table"/>
+                    <param name="blast_db" value="test_blastdb"/>
+                </conditional>
+                <param name="db_taxonomy" value="taxonomy.tsv" ftype="tabular"/>
+            </section>
+            <section name="reporting">
+                <param name="ncbi_taxonomy" value="test_taxdump"/>
+            </section>
+            <output name="structural_validation_csv" ftype="csv">
+                <assert_contents>
+                    <has_line_matching expression="^file,seq_id,process_id,.*"/>
+                    <has_text text="test_r_1.0_s_50_test_merge"/>
+                </assert_contents>
+            </output>
+            <output name="barcoding_outcome" ftype="tabular">
+                <assert_contents>
+                    <has_text text="barcode_outcome"/>
+                    <has_line_matching expression="^test\t.*"/>
+                </assert_contents>
+            </output>
+            <output name="final_metrics" ftype="csv">
+                <assert_contents>
+                    <has_text text="test"/>
+                </assert_contents>
+            </output>
+            <output name="multiqc_report" ftype="html">
+                <assert_contents>
+                    <has_text text="BeeGees Pipeline Report"/>
+                </assert_contents>
+            </output>
+            <output_collection name="plots" type="list" count="12"/>
+            <assert_stdout>
+                <has_text text="linked 8 BLAST database file(s)"/>
+                <has_text text="rule resources from the config bundled with BeeGees"/>
+                <has_text text="NCBI taxonomy: using pre-installed taxdump in"/>
+            </assert_stdout>
+        </test>
+        <!-- BLAST database uploaded as FASTA, NCBI taxonomy from the data table -->
+        <test expect_num_outputs="9">
+            <param name="analysis_name" value="test"/>
+            <param name="samples_file" value="samples.csv" ftype="csv"/>
+            <param name="reads" value="test_R1.fastq.gz,test_R2.fastq.gz" ftype="fastqsanger.gz"/>
+            <param name="sequence_reference_file" value="sequence_references.csv" ftype="csv"/>
+            <param name="protein_references" value="test_protein.fasta" ftype="fasta"/>
+            <section name="taxval">
+                <conditional name="blast_db_source">
+                    <param name="source" value="history"/>
+                    <param name="blast_db_file" value="blast_db.fasta" ftype="fasta"/>
+                </conditional>
+                <param name="db_taxonomy" value="taxonomy.tsv" ftype="tabular"/>
+            </section>
+            <section name="reporting">
+                <param name="ncbi_taxonomy" value="test_taxdump"/>
+            </section>
+            <output name="multiqc_report" ftype="html">
+                <assert_contents>
+                    <has_text text="BeeGees Pipeline Report"/>
+                </assert_contents>
+            </output>
+            <output_collection name="plots" type="list" count="12"/>
+            <assert_stdout>
+                <has_text text="NCBI taxonomy: using pre-installed taxdump in"/>
+            </assert_stdout>
+        </test>
+        <!-- References CSV written by hand or copied from gene-fetch: protein_reference_path is a
+             path on the user's own machine (only its file name is used) and there is no
+             ncbi_taxonomy column (added empty, so the plots run without phylum/order groups) -->
+        <test expect_num_outputs="9">
+            <param name="analysis_name" value="test"/>
+            <param name="samples_file" value="samples.csv" ftype="csv"/>
+            <param name="reads" value="test_R1.fastq.gz,test_R2.fastq.gz" ftype="fastqsanger.gz"/>
+            <param name="sequence_reference_file" value="sequence_references_local_path.csv" ftype="csv"/>
+            <param name="protein_references" value="test_protein.fasta" ftype="fasta"/>
+            <section name="taxval">
+                <conditional name="blast_db_source">
+                    <param name="source" value="history"/>
+                    <param name="blast_db_file" value="blast_db.fasta" ftype="fasta"/>
+                </conditional>
+                <param name="db_taxonomy" value="taxonomy.tsv" ftype="tabular"/>
+            </section>
+            <section name="reporting">
+                <param name="ncbi_taxonomy" value="test_taxdump"/>
+            </section>
+            <output name="barcoding_outcome" ftype="tabular">
+                <assert_contents>
+                    <has_text text="barcode_outcome"/>
+                    <has_line_matching expression="^test\t.*"/>
+                </assert_contents>
+            </output>
+            <output name="multiqc_report" ftype="html">
+                <assert_contents>
+                    <has_text text="BeeGees Pipeline Report"/>
+                </assert_contents>
+            </output>
+            <assert_stdout>
+                <has_text text="resolved 1 sample(s)"/>
+                <has_text text="references CSV has no matched_rank, ncbi_taxonomy column(s), added empty"/>
+                <has_text text="resolved 1 protein reference(s)"/>
+            </assert_stdout>
+        </test>
+        <!-- Reference-based filter: the human mitogenome (as packaged with BeeGees) as a contaminant
+             reference. The test reads do not map to it, so the barcode is still recovered. Also
+             covers the optional Snakemake log output. -->
+        <test expect_num_outputs="10">
+            <param name="analysis_name" value="test"/>
+            <param name="samples_file" value="samples.csv" ftype="csv"/>
+            <param name="reads" value="test_R1.fastq.gz,test_R2.fastq.gz" ftype="fastqsanger.gz"/>
+            <param name="log_file" value="true"/>
+            <param name="sequence_reference_file" value="sequence_references.csv" ftype="csv"/>
+            <param name="protein_references" value="test_protein.fasta" ftype="fasta"/>
+            <section name="fasta_cleaner">
+                <conditional name="reference_filter">
+                    <param name="use_ref_filter" value="true"/>
+                    <param name="filter_reference_file" value="filter_references.csv" ftype="csv"/>
+                    <param name="filter_references" value="human_mitogenome.fasta" ftype="fasta"/>
+                    <param name="reference_filter_mode" value="remove_similar"/>
+                </conditional>
+            </section>
+            <section name="taxval">
+                <conditional name="blast_db_source">
+                    <param name="source" value="history"/>
+                    <param name="blast_db_file" value="blast_db.fasta" ftype="fasta"/>
+                </conditional>
+                <param name="db_taxonomy" value="taxonomy.tsv" ftype="tabular"/>
+            </section>
+            <section name="reporting">
+                <param name="ncbi_taxonomy" value="test_taxdump"/>
+            </section>
+            <output name="barcoding_outcome" ftype="tabular">
+                <assert_contents>
+                    <has_line_matching expression="^test\t.*"/>
+                </assert_contents>
+            </output>
+            <output name="log_out" ftype="txt">
+                <assert_contents>
+                    <has_text text="reference_filter_merge"/>
+                    <has_text text="reference_filter_concat"/>
+                </assert_contents>
+            </output>
+            <assert_stdout>
+                <has_text text="resolved 1 filter reference(s) into reference_filter/"/>
+            </assert_stdout>
+        </test>
+        <!-- Expected failure: a sample ID with an underscore stops step 1 of the job. Hostile
+             values in form fields (analysis name, adapters) cannot be tested here: the form
+             validators reject them, and planemo lint refuses test values that fail validation. -->
+        <test expect_failure="true">
+            <param name="analysis_name" value="test"/>
+            <param name="samples_file" value="samples_bad_id.csv" ftype="csv"/>
+            <expand macro="failure_test_inputs"/>
+            <assert_stderr>
+                <has_text text="Sample IDs may only contain letters, digits, hyphens and dots"/>
+                <has_text text="'bad_id'"/>
+            </assert_stderr>
+        </test>
+        <!-- Expected failure: a dataset named with a quote and a space, referenced from the
+             references CSV, stops step 1 of the job. Only plain file names are accepted, so
+             names never depend on how Galaxy rewrites special characters. -->
+        <test expect_failure="true">
+            <param name="analysis_name" value="test"/>
+            <param name="samples_file" value="samples.csv" ftype="csv"/>
+            <param name="reads" value="test_R1.fastq.gz,test_R2.fastq.gz" ftype="fastqsanger.gz"/>
+            <param name="sequence_reference_file" value="sequence_references_awkward_name.csv" ftype="csv"/>
+            <param name="protein_references" value="test protein's reference.fasta" ftype="fasta"/>
+            <section name="taxval">
+                <conditional name="blast_db_source">
+                    <param name="source" value="history"/>
+                    <param name="blast_db_file" value="blast_db.fasta" ftype="fasta"/>
+                </conditional>
+                <param name="db_taxonomy" value="taxonomy.tsv" ftype="tabular"/>
+            </section>
+            <assert_stderr>
+                <has_text text="File names may only contain letters, digits, dots, hyphens and underscores"/>
+                <has_text text="test protein's reference.fasta"/>
+            </assert_stderr>
+        </test>
+    </tests>
+    <help><![CDATA[
+**BeeGees** recovers DNA barcodes from low-coverage genome skim data.
+
+It wraps the following pipeline steps:
+
+1. **fastp** — adapter trimming and QC (paired-end merge + concat, or single-end)
+2. **MitoGeneExtractor** — protein-guided barcode extraction across an r×s parameter sweep, using the reference proteins you provide
+3. **fasta_cleaner** — removes human contamination (by mapping reads to the human mitogenome), AT outliers, statistical outliers, and optionally reads matching (or not matching) a per-sample DNA reference
+4. **Structural validation** — HMM + reading-frame + stop-codon checks
+5. **Taxonomic validation** — BLASTn against a local database with hierarchical taxonomic matching
+6. **MultiQC** — aggregated QC report
+
+**Resources** (for Galaxy admins): the pipeline runs inside one Galaxy job and uses the job's
+cores (``GALAXY_SLOTS``) and memory (``GALAXY_MEMORY_MB``). If ``GALAXY_MEMORY_MB`` is not set,
+8 GB is assumed, so fewer steps run at once; set it in the job configuration to match the
+memory given to this tool.
+
+**Samples CSV** (the file you upload)
+
+.. warning::
+
+   Sample IDs may only contain **letters, digits, hyphens and dots**: no underscores,
+   spaces or other characters. Use hyphens instead (e.g. ``sample-001``).
+
+   File names in the CSVs, and the names of the datasets they refer to, may only contain
+   **letters, digits, dots, hyphens and underscores**: no spaces or other characters.
+   Rename datasets that do not (in the dataset's attributes, or with *Relabel identifiers*
+   for the elements of a collection).
+
+Provide a CSV with the following exact column names. ``forward`` and ``reverse`` are
+bare file names — the wrapper matches them to the names of the selected FASTQ datasets
+(or the elements of a list collection).
+PE/SE mode is auto-detected: include ``reverse`` for paired-end, omit it for single-end.
+The taxonomy columns (``phylum`` to ``species``) are required and serve as the expected taxonomy
+for taxonomic validation.
+
+
+*Paired-end example*:
+
+.. csv-table::
+   :header: ID,forward,reverse,phylum,class,order,family,genus,species
+
+   sample-001,sample-001-R1.fastq.gz,sample-001-R2.fastq.gz,Arthropoda,Insecta,Coleoptera,Carabidae,Carabus,Carabus coriaceus
+   sample-002,sample-002-R1.fastq.gz,sample-002-R2.fastq.gz,Arthropoda,Insecta,Lepidoptera,Nymphalidae,Vanessa,Vanessa atalanta
+   sample-003,sample-003-R1.fastq.gz,sample-003-R2.fastq.gz,Arthropoda,Insecta,Diptera,Drosophilidae,Drosophila,Drosophila melanogaster
+
+Any extra columns are passed through unchanged.
+
+----
+
+**Reference sequences**
+
+MitoGeneExtractor needs a protein reference for each sample. Upload a **sequence references CSV**
+with one row per sample ID, and select the protein FASTA files it names (individually or as a
+list collection).
+
+- ``ID``: the sample ID, as in the samples CSV
+- ``protein_reference_path``: the file name of the sample's protein FASTA dataset.
+  Only the file name is used: a folder in front of it (for example a path on your own computer)
+  is ignored, and the file is looked up among the selected datasets.
+- ``matched_rank`` (optional): the rank at which the reference matched the sample's taxonomy,
+  e.g. ``genus:Chorebus``, as written by gene-fetch. Used only for the reference rank plot.
+- ``ncbi_taxonomy`` (optional): the reference's NCBI lineage, ``;``-separated. If given, the
+  summary plots are grouped by phylum and order.
+
+Neither optional column is used for taxonomic validation, which relies on the taxonomy columns
+of the samples CSV and the taxonomy TSV of the BLAST database.
+
+.. csv-table::
+   :header: ID,protein_reference_path,ncbi_taxonomy
+
+   sample-001,carabus.fasta,Eukaryota; Metazoa; Ecdysozoa; Arthropoda; Hexapoda; Insecta; Pterygota; Coleoptera; Carabidae; Carabus
+
+The ``sequence_references.csv`` and protein FASTA files written by
+`gene-fetch <https://github.com/bge-barcoding/gene_fetch>`_ can be uploaded as they are; gene-fetch
+also fills in ``ncbi_taxonomy``. This Galaxy tool does not run gene-fetch itself, because that needs
+a personal NCBI API key. For large numbers of samples, run the BeeGees command-line pipeline, which
+can retrieve references with gene-fetch as part of the run.
+
+----
+
+**Filter references** (optional reference-based filter)
+
+The reference-based filter (sequence cleaning step 4) maps each sample's extracted reads to a
+DNA reference with BWA, then:
+
+- *Remove similar* drops reads that map, to remove a known contaminant (for example a host or
+  parasite).
+- *Keep similar* keeps only reads that map, to keep the expected species.
+
+To use it, upload a **filter references CSV** and select the DNA FASTA files it names
+(individually or as a list collection). These are DNA sequences, not the protein references
+used for barcode recovery.
+
+- ``ID``: the sample ID, as in the samples CSV
+- ``filter_reference_path``: the file name of the sample's DNA FASTA dataset. As for
+  protein references, only the file name is used.
+
+Every sample needs a row: when the filter is on, BeeGees keeps only the samples it could filter,
+so a sample without a reference would get no barcode.
+
+- Several samples can use the same file, for example one host or lab contaminant shared by
+  many samples. Upload it once; the wrapper links it for each sample.
+- A filter reference can contain several sequences (multi-FASTA). With *Remove similar*, reads
+  matching any of them are removed, so one file can hold all known contaminants.
+- If only some samples need filtering, either give all samples the shared contaminant file (with
+  *Remove similar*, samples that do not contain it lose nothing), or run the other samples in a
+  separate job with the filter off.
+
+.. csv-table::
+   :header: ID,filter_reference_path
+
+   sample-001,shared_contaminants.fasta
+   sample-002,shared_contaminants.fasta
+   sample-003,sample-003_host_COI.fasta
+
+The filter is off by default; the filter references are only needed when it is switched on.
+
+----
+
+**BLAST database**
+
+Select a database pre-installed by your Galaxy admin, or upload a FASTA file from your history
+(the pipeline will build the BLAST index automatically). The sequence IDs in the database must
+match those in the taxonomy TSV below.
+
+See `docs/README_custom_blast_dbs.md <https://github.com/bge-barcoding/BeeGees/blob/main/docs/README_custom_blast_dbs.md>`_
+for instructions on building a custom database.
+
+**Taxonomy TSV** (``.tsv``, tab-separated)
+
+Two formats are accepted — see the
+`custom BLAST DB docs <https://github.com/bge-barcoding/BeeGees/blob/main/docs/README_custom_blast_dbs.md#taxonomy-tsv-file-formats>`_
+for full details.
+
+*Format A — generic (``Feature ID`` + semicolon-delimited lineage)*::
+
+    Feature ID	Taxon
+    MH021436.1	k__Viridiplantae;p__Streptophyta;c__Magnoliopsida;o__Solanales;f__Solanaceae;g__Solanum;s__Solanum bukasovii
+
+*Format B — BOLDistilled-style (one column per rank)*::
+
+    bin	kingdom	phylum	class	order	family	genus	species
+    MH021436.1	Viridiplantae	Streptophyta	Magnoliopsida	Solanales	Solanaceae	Solanum	Solanum bukasovii
+
+The sequence ID in the taxonomy file must exactly match the hit ID returned by BLAST (``sseqid``).
+    ]]></help>
+    <expand macro="citations"/>
+    <creator>
+        <organization name="bge-barcoding" url="https://github.com/bge-barcoding"/>
+    </creator>
+</tool>
