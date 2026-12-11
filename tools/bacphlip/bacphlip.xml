@@ -1,0 +1,128 @@
+<tool id="bacphlip" name="BACPHLIP" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="25.1">
+    <description>predict bacteriophage lifestyle</description>
+    <macros>
+        <token name="@TOOL_VERSION@">0.9.6</token>
+        <token name="@VERSION_SUFFIX@">0</token>
+    </macros>
+    <edam_operations>
+        <edam_operation>operation_2995</edam_operation>
+    </edam_operations>
+    <requirements>
+        <requirement type="package" version="@TOOL_VERSION@">bacphlip</requirement>
+        <requirement type="package" version="3.4">hmmer</requirement>
+        <!-- scikit-learn 0.23.1 uses np.float, removed in NumPy 1.24. -->
+        <requirement type="package" version="1.23.5">numpy</requirement>
+    </requirements>
+    <!-- BACPHLIP 0.9.6 does not provide a version flag. -->
+    <version_command>echo @TOOL_VERSION@</version_command>
+    <command detect_errors="exit_code"><![CDATA[
+#if $input_fasta.is_of_type('fasta.gz')
+    gunzip -c '$input_fasta' > genomes.fna &&
+#else
+    ln -s '$input_fasta' genomes.fna &&
+#end if
+LC_ALL=C awk '
+    /^>/ {
+        count++;
+        id = substr(\$0, 2);
+        sub(/^[[:space:]]+/, "", id);
+        sub(/[[:space:]].*$/, "", id);
+        if (id !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ ||
+            id ~ /[.]6frame|[.]hmmsearch[.]tsv/) {
+            print "Invalid FASTA identifier: " id > "/dev/stderr";
+            exit 1;
+        }
+    }
+    END {
+        if (count == 0) {
+            print "No FASTA records found." > "/dev/stderr";
+            exit 1;
+        }
+    }
+' genomes.fna &&
+if [ "\$(grep -c '^>' genomes.fna)" -eq 1 ]; then
+    bacphlip -i genomes.fna -f &&
+    awk -F '\t' -v OFS='\t' '
+        FNR == NR {
+            if (/^>/) {
+                id = substr(\$0, 2);
+                sub(/^[[:space:]]+/, "", id);
+                sub(/[[:space:]].*$/, "", id);
+            }
+            next;
+        }
+        FNR == 2 { \$1 = id }
+        { print }
+    ' genomes.fna genomes.fna.bacphlip > '$predictions';
+else
+    bacphlip -i genomes.fna --multi_fasta -f &&
+    cp genomes.fna.bacphlip '$predictions';
+fi
+]]></command>
+    <inputs>
+        <param name="input_fasta" type="data" format="fasta,fasta.gz" label="Phage genome sequences" help="Nucleotide FASTA with one complete phage genome per uniquely named record."/>
+    </inputs>
+    <outputs>
+        <data name="predictions" format="tabular" label="${tool.name} on ${on_string}: Lifestyle probabilities"/>
+    </outputs>
+    <tests>
+        <test>
+            <param name="input_fasta" value="phage_genomes.fasta"/>
+            <output name="predictions" file="expected_predictions.tsv" sort="true"/>
+        </test>
+        <test>
+            <param name="input_fasta" value="phage_genomes.fasta.gz" ftype="fasta.gz"/>
+            <output name="predictions" file="expected_predictions.tsv" sort="true"/>
+        </test>
+        <test>
+            <param name="input_fasta" value="single_phage.fasta"/>
+            <output name="predictions" file="expected_single_prediction.tsv"/>
+        </test>
+        <test expect_failure="true">
+            <param name="input_fasta" value="invalid_identifier.fasta"/>
+            <assert_stderr>
+                <has_text text="Invalid FASTA identifier:"/>
+            </assert_stderr>
+        </test>
+    </tests>
+    <help><![CDATA[
+**What it does**
+
+BACPHLIP predicts bacteriophage lifestyle using conserved protein domains and a pretrained random forest model.
+
+**Input**
+
+A nucleotide FASTA file containing one or more complete phage genomes. Both uncompressed and gzip-compressed FASTA files are supported.
+
+Each record must have a unique, filename-safe identifier,
+such as ``NC_000866.4``.
+
+Identifiers must start with an alphanumeric character and
+contain only ASCII letters, digits, underscores, hyphens
+and periods. Identifiers containing ``.6frame`` or
+``.hmmsearch.tsv`` are not supported.
+
+The identifier is the first whitespace-delimited token
+of the FASTA header. Descriptions following the identifier
+are allowed.
+
+Do not supply fragments of the same genome as separate records. Predictions for incomplete genomes should be interpreted with caution.
+
+**Output**
+
+A tab-separated prediction table containing genome identifiers
+and probabilities for virulent and temperate lifestyles.
+
+For single-genome inputs, the original FASTA identifier is
+restored in the output table. Prediction probabilities are
+retained unchanged. No additional classification thresholds
+are applied.
+    ]]></help>
+    <citations>
+        <citation type="doi">10.7717/peerj.11396</citation>
+    </citations>
+    <creator>
+        <person givenName="Asaad" familyName="Ataa" identifier="https://orcid.org/0000-0002-0399-0615" url="https://github.com/AboJoan"/>
+        <organization name="Department Computational Biology and Chemistry (COMPBC), Helmholtz Centre for Environmental Research (UFZ)"/>
+    </creator>
+</tool>
