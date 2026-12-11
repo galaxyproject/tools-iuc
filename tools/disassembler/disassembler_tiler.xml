@@ -1,0 +1,241 @@
+<tool id="disassembler_tiler" name="disassembler tile" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>tile LexicMap hits onto a reference, as one alignment across accessions</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="requirements"/>
+    <expand macro="version_command"/>
+    <command detect_errors="exit_code"><![CDATA[
+        disassembler tile
+            --ref '$ref'
+            --input '$input'
+            -o alignment.fasta
+            #if str($rows.mode) == 'uncollapsed':
+                --no-merge
+            #else:
+                $rows.emit_catalogue
+                --samples-per-haplotype $rows.samples_per_haplotype
+                $rows.emit_a2m
+            #end if
+            $allow_empty
+            --min-cov $tiling.min_cov
+            --min-cov-partial $tiling.min_cov_partial
+            --min-pident $tiling.min_pident
+            $tiling.allow_mixed
+            --min-conflict-hsp-bp $tiling.min_conflict_hsp_bp
+            #if str($tiling.max_records):
+                --max-records $tiling.max_records
+            #end if
+            @CLEAN_RULES@
+            #if str($output_options.per_accession) == 'full_length':
+                --per-accession
+            #elif str($output_options.per_accession) == 'with_partials':
+                --per-accession --include-partials
+            #end if
+            $output_options.emit_accession_table
+            $output_options.emit_flagged
+            $output_options.emit_summary
+    ]]></command>
+    <inputs>
+        <param argument="--ref" type="data" format="fasta,fasta.gz" label="Reference CDS" help="The gene that was searched, in frame. Only the first record is read; its length sets the coordinates every hit is placed on."/>
+        <!-- LexicMap search writes tabular, or gz when its output is compressed. -->
+        <param argument="--input" type="data" format="tabular,tabular.gz,gz" label="LexicMap search result" help="From LexicMap search with 'Output all columns' on, raw or filtered by disassembler stratify. Each genome's hits must be on consecutive lines, as LexicMap writes them."/>
+        <conditional name="rows">
+            <param name="mode" type="select" label="Alignment rows" help="@ROWS_HELP@">
+                <expand macro="rows_options"/>
+            </param>
+            <when value="collapsed">
+                <param name="emit_catalogue" type="boolean" truevalue="--catalogue" falsevalue="" checked="false" label="Haplotype catalogue" help="One line per haplotype: count, frequency, nucleotide and amino-acid changes, class and sample accessions."/>
+                <param argument="--samples-per-haplotype" type="integer" min="1" value="10" label="Accessions listed per haplotype in the catalogue"/>
+                <param name="emit_a2m" type="boolean" truevalue="--a2m" falsevalue="" checked="false" label="Alignment as A2M" help="The alignment in nucleotide A2M, for protein language models or EVcouplings."/>
+            </when>
+            <when value="uncollapsed"/>
+        </conditional>
+        <expand macro="allow_empty" what="alignment"/>
+        <section name="tiling" title="Tiling" expanded="false">
+            <param argument="--min-cov" type="float" min="0" max="1" value="0.80" label="Fraction of the reference a full-length row must cover"/>
+            <param argument="--min-cov-partial" type="float" min="0" max="1" value="0.50" label="Fraction of the reference a partial row must cover" help="At most the full-length fraction. Partial rows can be added to the per-accession alignment; the alignment itself holds full-length rows only."/>
+            <param argument="--min-pident" type="float" min="0" max="100" value="60.0" label="Minimum percent identity of a hit" help="Hits below it are dropped before tiling."/>
+            <param argument="--allow-mixed" type="boolean" truevalue="--allow-mixed" falsevalue="" checked="false" label="Keep accessions whose own hits disagree about a base" help="By default such an accession is flagged."/>
+            <param argument="--min-conflict-hsp-bp" type="integer" min="0" value="100" label="Count a disagreement only when one of the two hits spans this many bases" help="Capped at a tenth of the reference. 0 counts every pair."/>
+            <param argument="--max-records" type="integer" min="1" value="" optional="true" label="Stop after this many table rows" help="For a preview of a large table. Leave empty to read all of it."/>
+        </section>
+        <expand macro="clean_rules"/>
+        <section name="output_options" title="Optional outputs" expanded="false">
+            <param name="per_accession" type="select" label="Per-accession alignment" help="The alignment before collapsing: the reference row, then one row per clean accession.">
+                <option value="none" selected="true">No</option>
+                <option value="full_length">Full-length rows</option>
+                <option value="with_partials">Full-length and partial rows</option>
+            </param>
+            <param name="emit_accession_table" type="boolean" truevalue="--accession-table" falsevalue="" checked="false" label="Accession table" help="One line per accession, whatever became of it: coverage, identity, status and tier, stops, indels, conflict sites and haplotype."/>
+            <param name="emit_flagged" type="boolean" truevalue="--flagged" falsevalue="" checked="false" label="Flagged rows" help="The rows the clean rules kept out of the alignment, each labelled with why."/>
+            <expand macro="summary_param"/>
+        </section>
+    </inputs>
+    <outputs>
+        <data name="alignment" format="fasta" from_work_dir="alignment.fasta" label="${tool.name} on ${on_string}: alignment"/>
+        <data name="catalogue" format="tabular" from_work_dir="alignment.haplotypes.tsv" label="${tool.name} on ${on_string}: haplotype catalogue">
+            <filter>rows['mode'] == 'collapsed' and rows['emit_catalogue']</filter>
+        </data>
+        <data name="a2m" format="a2m" from_work_dir="alignment.a2m" label="${tool.name} on ${on_string}: alignment (A2M)">
+            <filter>rows['mode'] == 'collapsed' and rows['emit_a2m']</filter>
+        </data>
+        <data name="per_accession_alignment" format="fasta" from_work_dir="alignment.accessions.fasta" label="${tool.name} on ${on_string}: per-accession alignment">
+            <filter>output_options['per_accession'] != 'none'</filter>
+        </data>
+        <data name="accession_table" format="tabular" from_work_dir="alignment.accessions.tsv" label="${tool.name} on ${on_string}: accession table">
+            <filter>output_options['emit_accession_table']</filter>
+        </data>
+        <data name="flagged" format="fasta" from_work_dir="alignment.flagged.fasta" label="${tool.name} on ${on_string}: flagged rows">
+            <filter>output_options['emit_flagged']</filter>
+        </data>
+        <expand macro="summary_output" stem="alignment"/>
+    </outputs>
+    <tests>
+        <!-- erg11_hits.tabular: 11 C. auris accessions from a LexicMap search of ERG11, all 24
+             columns. Clean and full length: two each carrying Y132F, K143R and V125A+F126L (one
+             of the Y132F pair tiled from two hits), and one wild type. Kept out: a partial, a
+             premature stop, a frameshift and a fragment. -->
+        <test expect_num_outputs="1">
+            <param name="ref" value="erg11.fasta" ftype="fasta"/>
+            <param name="input" value="erg11_hits.tabular" ftype="tabular"/>
+            <output name="alignment" file="tile_erg11.fasta" ftype="fasta"/>
+        </test>
+        <test expect_num_outputs="6">
+            <param name="ref" value="erg11.fasta" ftype="fasta"/>
+            <param name="input" value="erg11_hits.tabular.gz" ftype="gz"/>
+            <conditional name="rows">
+                <param name="mode" value="collapsed"/>
+                <param name="emit_catalogue" value="true"/>
+                <param name="samples_per_haplotype" value="1"/>
+                <param name="emit_a2m" value="true"/>
+            </conditional>
+            <section name="clean_rules">
+                <param name="genetic_code" value="12"/>
+            </section>
+            <section name="output_options">
+                <param name="per_accession" value="with_partials"/>
+                <param name="emit_accession_table" value="true"/>
+                <param name="emit_flagged" value="true"/>
+            </section>
+            <output name="alignment" file="tile_erg11.fasta" ftype="fasta"/>
+            <output name="catalogue" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="5"/>
+                    <has_line_matching expression="^haplotype_id\trank\tcount\t.*\trepresentative_samples$"/>
+                    <has_line_matching expression="^haplotype_00001\t1\t2\t.*\t395A&gt;T\t1\tY132F\tMissense\tERR1519359$"/>
+                    <has_line_matching expression="^haplotype_00002\t2\t2\t.*\t428A&gt;G\t1\tK143R\tMissense\tERR1519357$"/>
+                    <has_line_matching expression="^haplotype_00004\t4\t1\t.*\tWT\t0\tWT\tWT\tSRR10059687$"/>
+                </assert_contents>
+            </output>
+            <output name="a2m" ftype="a2m">
+                <assert_contents>
+                    <has_n_lines n="10"/>
+                    <has_line line="&gt;candida_auris_erg11/1-1575"/>
+                    <has_line line="&gt;hap_4_count_1/1-1575"/>
+                </assert_contents>
+            </output>
+            <output name="per_accession_alignment" ftype="fasta">
+                <assert_contents>
+                    <has_n_lines n="18"/>
+                    <has_line_matching expression="^&gt;ERR10298679 .*status=CLEAN_PARTIAL$"/>
+                    <has_line_matching expression="^&gt;ERR3503255 .*status=CLEAN_FULL_LENGTH$"/>
+                </assert_contents>
+            </output>
+            <output name="accession_table" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="12"/>
+                    <has_line_matching expression="^SRR12659402\t1\.0000\t.*\tFLAGGED_PREMATURE_STOPS\t.*"/>
+                    <has_line_matching expression="^DRR032473\t.*\tLOW_COVERAGE_FRAGMENT\t.*"/>
+                    <has_line_matching expression="^ERR3503255\t.*\tCLEAN_FULL_LENGTH\t1\t.*\thaplotype_00001$"/>
+                </assert_contents>
+            </output>
+            <output name="flagged" ftype="fasta">
+                <assert_contents>
+                    <has_n_lines n="6"/>
+                    <has_line_matching expression="^&gt;SRR12659402 .*flag=PREMATURE_STOPS stops=1 codons=429$"/>
+                    <has_line_matching expression="^&gt;ERR10298675 .*flag=FRAMESHIFT .*"/>
+                    <has_line_matching expression="^&gt;DRR032473 .*flag=LOW_COVERAGE$"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <!-- One piece of a split cohort: a row per clean accession, for disassembler merge -->
+            <param name="ref" value="erg11.fasta.gz" ftype="fasta.gz"/>
+            <param name="input" value="erg11_hits_part_2.tabular" ftype="tabular"/>
+            <conditional name="rows">
+                <param name="mode" value="uncollapsed"/>
+            </conditional>
+            <section name="output_options">
+                <param name="emit_summary" value="true"/>
+            </section>
+            <output name="alignment" file="tile_erg11_part_2.fasta" ftype="fasta"/>
+            <output name="summary" ftype="json">
+                <assert_contents>
+                    <has_json_property_with_value property="merge" value="false"/>
+                    <has_json_property_with_value property="n_ok" value="1"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="ref" value="erg11.fasta" ftype="fasta"/>
+            <param name="input" value="lexicmap_header.tabular" ftype="tabular"/>
+            <param name="allow_empty" value="true"/>
+            <output name="alignment" ftype="fasta">
+                <assert_contents>
+                    <has_n_lines n="2"/>
+                    <has_line line="&gt;REFERENCE_candida_auris_erg11 len=1575 count=0 type=reference"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_failure="true">
+            <param name="ref" value="erg11.fasta" ftype="fasta"/>
+            <param name="input" value="lexicmap_header.tabular" ftype="tabular"/>
+            <assert_stderr>
+                <has_text text="the alignment (no clean full-length accession) is empty"/>
+            </assert_stderr>
+        </test>
+    </tests>
+    <help format="markdown"><![CDATA[
+@HELP_SUITE@
+
+-----
+
+**What it does**
+
+Reads a **LexicMap search** result and places each accession's hits on the reference's
+coordinates: hits from one genome are tiled into one row, insertions are recorded in the row's
+header, and the row is judged by the clean rules (in frame, no premature stop, covering enough
+of the reference, its hits agreeing with each other). The clean full-length rows are collapsed
+into distinct haplotypes.
+
+-----
+
+**Input**
+
+- **Reference CDS**: the gene that was searched, in frame. Only the first record is read.
+- **LexicMap search result**: run LexicMap search with *Output all columns* on, since the
+  aligned sequences are what is tiled. Plain or gzip-compressed, as LexicMap wrote it, or the
+  filtered table written by **disassembler stratify**.
+
+-----
+
+**Output**
+
+The alignment (FASTA): the reference row, then each distinct clean haplotype with the number
+of accessions carrying it (`count=`), most common first. The wild type is tagged `tag=WT`.
+With **Alignment rows** set to one row per accession, it holds one row per clean full-length
+accession instead, for **disassembler merge**.
+
+Everything else is on request, under *Optional outputs*; the catalogue and the A2M need the
+collapsed alignment, so they are offered only with it. The accession table joins each
+accession to its row through `haplotype_id`.
+
+To compare the two routes on the same accessions, give this tool and **disassembler walk** the
+same filtered table from **disassembler stratify**, with the same reference.
+    ]]></help>
+    <expand macro="citations">
+        <citation type="doi">10.1101/2024.08.30.610459</citation>
+        <citation type="doi">10.1101/2024.07.30.605881</citation>
+    </expand>
+</tool>

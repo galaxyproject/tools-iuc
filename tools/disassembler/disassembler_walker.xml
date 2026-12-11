@@ -1,340 +1,401 @@
-<tool id="disassembler_walker" name="disassembler walker" version="@WALKER_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
-    <description>reconstruct coding haplotypes from Logan unitigs</description>
+<tool id="disassembler_walker" name="disassembler walk" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>reconstruct a gene from Logan unitigs and align it across accessions</description>
     <macros>
         <import>macros.xml</import>
     </macros>
-    <expand macro="walker_requirements"/>
-    <version_command>logan-walker --version</version_command>
-    <command detect_errors="exit_code"><![CDATA[
-        ## Worst-case resident memory of the pinned walker is
-        ##     (4 queued + fetch workers + compute workers) x --max-size-mb
-        ## plus roughly 43 MB per compute worker for the CSR graph; see
-        ## Config::peak_compressed_buffers and max_compressed_resident_bytes in the
-        ## walker source. The 4 queued buffers are fixed there, so the floor is six
-        ## payload buffers however few workers we ask for: on a small allocation,
-        ## trimming workers cannot get under the budget on its own and the payload cap
-        ## has to come down with them. (With 4 slots, 4096 MB and the 1024 MB default,
-        ## one fetch worker still bounds at (4+1+4) x 1024 = 9216 MB.) So trim in that
-        ## order, fetch workers first, then compute workers, then the cap, and keep a
-        ## fifth of the allocation back for GraphAligner, transient growth inside the
-        ## parser and allocator slack.
-        workers=\${GALAXY_SLOTS:-1} &&
-        fetch_workers=\$workers &&
-        max_size_mb=\${DISASSEMBLER_WALKER_MAX_SIZE_MB} &&
-        if [ -n "\${GALAXY_MEMORY_MB:-}" ]; then
-            budget=\$(( GALAXY_MEMORY_MB * 4 / 5 ));
-            fit=\$(( (budget - 43 * workers) / max_size_mb - 4 - workers ));
-            if [ "\$fit" -lt "\$fetch_workers" ]; then fetch_workers=\$fit; fi;
-            if [ "\$fetch_workers" -lt 1 ]; then
-                fetch_workers=1;
-                fit=\$(( (budget - 5 * max_size_mb) / (max_size_mb + 43) ));
-                if [ "\$fit" -lt "\$workers" ]; then workers=\$fit; fi;
-                if [ "\$workers" -lt 1 ]; then
-                    workers=1;
-                    max_size_mb=\$(( (budget - 43) / 6 ));
-                fi;
-            fi;
-            if [ "\$max_size_mb" -lt 64 ]; then
-                echo "disassembler walker: GALAXY_MEMORY_MB=\${GALAXY_MEMORY_MB} is too small to run safely. The walker keeps at least six payload buffers resident, so even a 64 MB cap needs roughly 500 MB. Raise the job's memory allocation, or lower DISASSEMBLER_WALKER_MAX_SIZE_MB for this destination in job_conf.yml." 1>&2;
-                exit 1;
-            fi;
-            if [ "\$workers" -ne "\${GALAXY_SLOTS:-1}" ] || [ "\$max_size_mb" -ne "\${DISASSEMBLER_WALKER_MAX_SIZE_MB}" ]; then
-                echo "disassembler walker: trimmed to \$workers compute and \$fetch_workers fetch worker(s) with a \${max_size_mb} MB payload cap, to stay inside GALAXY_MEMORY_MB=\${GALAXY_MEMORY_MB}. Accessions larger than the cap are skipped." 1>&2;
-            fi;
+    <expand macro="requirements"/>
+    <!-- Exit 4: the alignment was written, but some accessions failed with an error. The job
+         keeps it, with a warning; 3 (every accession errored) and the rest fail it. -->
+    <stdio>
+        <exit_code range=":-1" level="fatal"/>
+        <exit_code range="1:3" level="fatal"/>
+        <exit_code range="4" level="warning" description="Some accessions failed with an error. The alignment holds the others; the accession table lists the failures, and their messages are on stderr."/>
+        <exit_code range="5:" level="fatal"/>
+    </stdio>
+    <expand macro="version_command"/>
+    <command><![CDATA[
+        ## Downloads and graph spills go to the job directory, not to /dev/shm or a shared /tmp.
+        mkdir -p scratch spool &&
+
+        ## An admin can lower the size cap for a destination by setting this variable.
+        max_size_mb=$walking.max_size_mb &&
+        if [ -n "\${DISASSEMBLER_WALKER_MAX_SIZE_MB:-}" ] && [ "\$max_size_mb" -gt "\$DISASSEMBLER_WALKER_MAX_SIZE_MB" ]; then
+            echo "disassembler walk: --max-size-mb lowered from \$max_size_mb to \$DISASSEMBLER_WALKER_MAX_SIZE_MB, this server's limit" 1>&2;
+            max_size_mb="\$DISASSEMBLER_WALKER_MAX_SIZE_MB";
         fi &&
 
-        ## The walker names the reference after its file stem (summary file, multi-anchor
-        ## haplotype tags), so it is linked (or decompressed, for fasta.gz) under the
-        ## dataset name instead of Galaxy's dataset_<uuid>.dat. The regex strips a trailing
-        ## .gz too so a reference_name derived from foo.fasta.gz is just foo, not foo.fasta.
-        #import re
-        #set $reference_name = re.sub(r'\.(fasta|fas|fa|fna)(\.gz)?$', '', re.sub(r'[^\w.\-]', '_', str($query.element_identifier)))
-        #if $query.is_of_type('fasta.gz'):
-            gunzip -c '$query' > '${reference_name}.fasta' &&
-        #else:
-            ln -s '$query' '${reference_name}.fasta' &&
-        #end if
-
-        logan-walker
-            #if $input.mode == 'accession':
-                --accession '$input.accession'
+        disassembler walk
+            --ref '$ref'
+            #if str($cohort.source) == 'dataset':
+                --input '$cohort.input'
             #else:
-                --accession-list '$input.accession_list'
+                --accession '$cohort.accession'
             #end if
-            --query '${reference_name}.fasta'
-            --out-dir walker_out
-            --out-fasta reconstructed.fasta
-            ## Scratch dir for shard payloads. The CLI default, /dev/shm/logan-walker, is
-            ## shared by every job on the node and is only 64 MB inside a default Docker
-            ## container, so we point it at the job's working directory instead.
-            --scratch-dir walker_scratch
-            --workers "\$workers"
-            --fetch-workers "\$fetch_workers"
-            --max-size-mb "\$max_size_mb"
-            --min-cov $min_cov
-            --prune-frac $prune_frac
-            $prefer_majority
+            -o alignment.fasta
+            #if str($rows) == 'uncollapsed':
+                --no-merge
+            #end if
             $allow_empty
-            --k $anchoring.k
-            --hops $anchoring.hops
-            --min-shared-kmers $anchoring.min_shared_kmers
-            --primary-metric $anchoring.primary_metric
+            #if str($references.grid_ref).strip():
+                --grid-ref '$references.grid_ref'
+            #end if
+            --primary-metric '$references.primary_metric'
+            --primary-tie-eps $references.primary_tie_eps
+            --k $walking.k
+            --min-shared-kmers $walking.min_shared_kmers
+            --hops $walking.hops
+            --min-cov $walking.min_cov
+            --max-size-mb "\$max_size_mb"
+            --prune-frac $walking.prune_frac
+            --prune-min-abund $walking.prune_min_abund
             --min-abund $variants.min_abund
             --min-vaf $variants.min_vaf
             --min-abund-frac $variants.min_abund_frac
             --alt-max-detour $variants.alt_max_detour
+            --max-alts $variants.max_alts
             --max-alt-indel $variants.max_alt_indel
+            $variants.no_prefer_majority
+            $variants.rescue_minority
             $variants.no_indel_alts
             $variants.allow_frameshift_alts
+            $clean_rules.align_aa
+            @CLEAN_RULES@
+            $output_options.emit_per_accession
+            $output_options.emit_accession_table
+            $output_options.emit_flagged
+            $output_options.emit_reconstructed
             $output_options.emit_alts
-            $output_options.emit_vcf
-            $output_options.emit_snv_table &&
-
-        ## The summary is named after the reference file.
-        mv walker_out/*_walker_summary.json walker_summary.json
+            $output_options.emit_bubbles
+            $output_options.emit_snv_table
+            #if $output_options.emit_vcfs:
+                --vcf-dir vcfs
+            #end if
+            $output_options.emit_summary
+            --workers "\${GALAXY_SLOTS:-1}"
+            --scratch-dir scratch
+            --spool-dir spool
     ]]></command>
-    <environment_variables>
-        <!-- Per-accession compressed unitig size cap in MB. Accessions whose Logan
-             payload is larger are skipped. 1024 MB is a safe default for a generic
-             Galaxy node; admins can override per destination in job_conf.yml. -->
-        <environment_variable name="DISASSEMBLER_WALKER_MAX_SIZE_MB">1024</environment_variable>
-    </environment_variables>
     <inputs>
-        <conditional name="input">
-            <param name="mode" type="select" label="Accessions to reconstruct">
-                <option value="list" selected="true">A list of accessions (dataset)</option>
-                <option value="accession">A single accession</option>
+        <param argument="--ref" type="data" format="fasta,fasta.gz" label="Reference CDS" help="The gene, in frame. A FASTA with several records, strains of one gene, reconstructs each accession against the record that fits it best."/>
+        <conditional name="cohort">
+            <param name="source" type="select" label="Accessions">
+                <option value="dataset" selected="true">From a dataset</option>
+                <option value="accession">One accession</option>
             </param>
-            <when value="list">
-                <param argument="--accession-list" type="data" format="txt" label="Accession list" help="One SRA run accession per line, for example an output of disassembler harvest or stratify. Running the tool over a collection of lists spreads the accessions across jobs (see the help below)."/>
+            <when value="dataset">
+                <param argument="--input" type="data" format="txt,tabular,tabular.gz,gz,json" label="Accession list or discovery result" help="One SRA accession per line, a kmindex query result (JSON), a LexicMap search result, or any tab-separated table with an accession column. Which one it is is read from its content. Accessions are walked highest score first."/>
             </when>
             <when value="accession">
                 <param argument="--accession" type="text" value="" label="SRA run accession" help="For example SRR8209082.">
                     <validator type="empty_field"/>
-                    <validator type="regex" message="Letters, digits, underscores and hyphens only">^[A-Za-z0-9_-]+$</validator>
+                    <validator type="regex" message="Letters, digits, underscores and hyphens only">^[A-Za-z0-9_-]{1,64}$</validator>
                 </param>
             </when>
         </conditional>
-        <param argument="--query" type="data" format="fasta,fasta.gz" label="Reference CDS" help="In-frame coding sequence of the target gene, optionally gzip-compressed. A FASTA with more than one record switches on multi-anchor mode: every record contributes anchors, and each accession's primary haplotype comes from the reference that aligns best."/>
-        <param argument="--min-cov" type="float" value="0.85" min="0" max="1" label="Minimum reference coverage" help="Fraction of the reference a reconstruction must cover to be reported."/>
-        <param argument="--prune-frac" type="float" value="0.01" min="0" max="0.99" label="Pruning depth fraction" help="Unitigs below this fraction of the gene's depth are dropped and the path is realigned, which removes the aligner's pull toward the reference. 0 disables pruning."/>
-        <param argument="--prefer-majority" type="boolean" truevalue="--prefer-majority" falsevalue="--no-prefer-majority" checked="true" label="Prefer the majority allele" help="At two-allele sites, put the more abundant allele on the primary haplotype. When off, the primary keeps the allele that matches the reference."/>
-        <param argument="--allow-empty" type="boolean" truevalue="--allow-empty" falsevalue="" checked="false" label="Succeed even if nothing is reconstructed" help="By default the job fails when no accession reconstructs, so an empty result is not mistaken for a good one. Turn this on when an empty result is acceptable, for example when running over many single-accession lists."/>
-        <section name="anchoring" title="Anchoring and subgraph extraction" expanded="false">
-            <param argument="--k" type="integer" value="21" min="1" max="32" label="Anchor k-mer size"/>
-            <param argument="--hops" type="integer" value="5" min="0" label="Hop radius for subgraph expansion" help="How far from the anchored unitigs the local graph is grown."/>
-            <param argument="--min-shared-kmers" type="integer" value="3" min="1" max="5" label="Minimum shared k-mers for an anchor" help="k-mers a unitig must share with the reference to anchor the subgraph."/>
-            <param argument="--primary-metric" type="select" label="Primary haplotype selection (multi-anchor mode)" help="How the winning reference is chosen when the reference FASTA has more than one record. Ignored for a single reference.">
-                <option value="cov" selected="true">Reference coverage (cov)</option>
+        <param name="rows" type="select" label="Alignment rows" help="@ROWS_HELP@">
+            <expand macro="rows_options"/>
+        </param>
+        <expand macro="allow_empty" what="alignment"/>
+        <section name="references" title="Several reference records" expanded="false">
+            <param argument="--grid-ref" type="text" value="" label="Reference whose coordinates the alignment uses" help="The record id of the reference that sets the coordinates of the alignment, the SNV table and the VCFs, and that the clean rules read. Leave empty for the first record.">
+                <validator type="regex" message="A record id, without spaces">^\S*$</validator>
+            </param>
+            <param argument="--primary-metric" type="select" label="How the best reference is chosen" help="Used only when the reference has two or more records.">
+                <option value="matched" selected="true">Matched bases (matched)</option>
+                <option value="cov">Reference coverage (cov)</option>
                 <option value="pident">Percent identity (pident)</option>
                 <option value="cov_x_pident">Coverage times identity (cov_x_pident)</option>
             </param>
+            <param argument="--primary-tie-eps" type="float" min="0" max="1" value="0.002" label="Scores counted as tied" help="Scores within this of the best are tied, and the tie goes to the deepest route. At 0 the first record wins a tie."/>
+        </section>
+        <section name="walking" title="Walking" expanded="false">
+            <param argument="--k" type="integer" min="1" max="32" value="21" label="Anchor k-mer size"/>
+            <param argument="--min-shared-kmers" type="integer" min="1" max="5" value="3" label="k-mers a unitig must share with the reference to anchor"/>
+            <param argument="--hops" type="integer" min="0" value="5" label="Hop radius of the subgraph around the anchors"/>
+            <param argument="--min-cov" type="float" min="0" max="1" value="0.85" label="Fraction of the reference a reconstruction must span"/>
+            <param argument="--max-size-mb" type="integer" min="1" value="4096" label="Largest accession to walk (MB, compressed)" help="An accession whose Logan unitigs are larger is skipped before anything is downloaded, and reported as too_large. This decides which accessions are in the result, and bounds the disk the job uses. The server may set a lower limit."/>
+            <param argument="--prune-frac" type="float" min="0" max="0.99" value="0.01" label="Pruning depth fraction" help="Unitigs below this fraction of the gene's depth are dropped and the path is realigned. 0 disables pruning."/>
+            <param argument="--prune-min-abund" type="float" min="0" value="5.0" label="Abundance that always survives pruning"/>
         </section>
         <section name="variants" title="Intra-host variants" expanded="false">
-            <param argument="--min-abund" type="float" value="5.0" min="0" label="Minimum k-mer abundance for a variant" help="Minimum ka:f (mean k-mer abundance) of an alternative branch."/>
-            <param argument="--min-vaf" type="float" value="0.10" min="0" max="1" label="Minimum variant allele frequency"/>
-            <param argument="--min-abund-frac" type="float" value="0.0" min="0" max="0.99" label="Minimum abundance as a fraction of gene depth" help="Raises the abundance floor to this fraction of the median ka:f on the walked path. 0 disables it."/>
-            <param argument="--alt-max-detour" type="integer" value="100" min="0" label="Maximum detour length (unitigs)" help="How many unitigs an alternative allele may traverse before it must rejoin the main route."/>
-            <param argument="--no-indel-alts" type="boolean" truevalue="--no-indel-alts" falsevalue="" checked="false" label="Substitution alleles only" help="Refuse any alternative allele that changes the sequence length."/>
-            <param argument="--allow-frameshift-alts" type="boolean" truevalue="--allow-frameshift-alts" falsevalue="" checked="false" label="Allow frameshifting indel alleles" help="Also accept indel alleles whose length change is not a multiple of 3. These shift the reading frame."/>
-            <param argument="--max-alt-indel" type="integer" value="30" min="0" label="Largest indel allele (nt)" help="Larger length changes are treated as a rerouting, not an indel allele."/>
+            <param argument="--min-abund" type="float" min="0" value="5.0" label="Minimum abundance (ka:f) of a variant allele"/>
+            <param argument="--min-vaf" type="float" min="0" max="1" value="0.10" label="Minimum frequency of an alternative allele"/>
+            <param argument="--min-abund-frac" type="float" min="0" max="0.99" value="0.0" label="Raise the abundance floor to this fraction of the gene's depth" help="0 leaves the floor where it is."/>
+            <param argument="--alt-max-detour" type="integer" min="0" value="100" label="Unitigs an alternative allele may traverse before it rejoins"/>
+            <param argument="--max-alts" type="integer" min="0" value="32" label="Most alternative alleles kept per accession"/>
+            <param argument="--max-alt-indel" type="integer" min="0" value="30" label="Largest length change treated as an indel allele (nt)" help="A larger change is a rerouting, not an allele."/>
+            <param argument="--no-prefer-majority" type="boolean" truevalue="--no-prefer-majority" falsevalue="" checked="false" label="Keep the reference allele on the primary" help="By default the more abundant allele goes on the primary at two-allele sites."/>
+            <param argument="--rescue-minority" type="boolean" truevalue="--rescue-minority" falsevalue="" checked="false" label="Move the primary off a minority branch the aligner walked"/>
+            <param argument="--no-indel-alts" type="boolean" truevalue="--no-indel-alts" falsevalue="" checked="false" label="Substitution alleles only"/>
+            <param argument="--allow-frameshift-alts" type="boolean" truevalue="--allow-frameshift-alts" falsevalue="" checked="false" label="Allow indel alleles that shift the frame"/>
         </section>
-        <section name="output_options" title="Optional outputs" expanded="true">
-            <param argument="--emit-alts" type="boolean" truevalue="--emit-alts" falsevalue="--no-emit-alts" checked="true" label="Output alternative haplotypes"/>
-            <param argument="--emit-vcf" type="boolean" truevalue="--emit-vcf" falsevalue="--no-emit-vcf" checked="false" label="Output intra-host SNVs as VCF" help="One VCF per accession that has at least one recovered SNV, in reference coordinates."/>
-            <param argument="--emit-snv-table" type="boolean" truevalue="--emit-snv-table" falsevalue="--no-emit-snv-table" checked="false" label="Output an intra-host SNV table" help="One long table of every intra-host SNV across the run, one row per accession, site and allele."/>
+        <expand macro="clean_rules">
+            <param argument="--align-aa" type="boolean" truevalue="--align-aa" falsevalue="" checked="false" label="Place gaps by aligning translations" help="Every gap is then whole codons. A primary that cannot be read in one frame keeps its nucleotide alignment. Needs a coding reference."/>
+        </expand>
+        <section name="output_options" title="Optional outputs" expanded="false">
+            <param name="emit_per_accession" type="boolean" truevalue="--per-accession" falsevalue="" checked="false" label="Per-accession alignment" help="The alignment before collapsing: the reference row, then one row per clean accession."/>
+            <param name="emit_accession_table" type="boolean" truevalue="--accession-table" falsevalue="" checked="false" label="Accession table" help="One line per accession, whatever became of it: outcome, coverage, identity, depth, clean verdict, haplotype, and the size, sha256 and ETag of its Logan object."/>
+            <param name="emit_flagged" type="boolean" truevalue="--flagged" falsevalue="" checked="false" label="Flagged rows" help="The rows the clean rules kept out of the alignment, each labelled with why."/>
+            <param name="emit_reconstructed" type="boolean" truevalue="--reconstructed" falsevalue="" checked="false" label="Haplotypes as reconstructed" help="Insertions included, and not on the reference's coordinates."/>
+            <param name="emit_alts" type="boolean" truevalue="--alts" falsevalue="" checked="false" label="Alternative alleles" help="At two-allele sites, with their frequencies."/>
+            <param name="emit_bubbles" type="boolean" truevalue="--bubbles" falsevalue="" checked="false" label="Bubbles (JSON)" help="Every bubble with its branches. The largest output."/>
+            <param name="emit_snv_table" type="boolean" truevalue="--snv-table" falsevalue="" checked="false" label="Intra-host SNV table" help="A row per accession, site and allele. The variant output that scales to large cohorts."/>
+            <param name="emit_vcfs" type="boolean" checked="false" label="Intra-host SNVs as VCF" help="A collection with one VCF per accession that has intra-host SNVs."/>
+            <expand macro="summary_param"/>
         </section>
     </inputs>
     <outputs>
-        <data name="reconstructed" format="fasta" from_work_dir="reconstructed.fasta" label="${tool.name} on ${on_string}: reconstructed haplotypes"/>
-        <data name="alt_haplotypes" format="fasta" from_work_dir="walker_out/alt_haplotypes.fasta" label="${tool.name} on ${on_string}: alternative haplotypes">
+        <data name="alignment" format="fasta" from_work_dir="alignment.fasta" label="${tool.name} on ${on_string}: alignment"/>
+        <data name="per_accession" format="fasta" from_work_dir="alignment.accessions.fasta" label="${tool.name} on ${on_string}: per-accession alignment">
+            <filter>output_options['emit_per_accession']</filter>
+        </data>
+        <data name="accession_table" format="tabular" from_work_dir="alignment.accessions.tsv" label="${tool.name} on ${on_string}: accession table">
+            <filter>output_options['emit_accession_table']</filter>
+        </data>
+        <data name="flagged" format="fasta" from_work_dir="alignment.flagged.fasta" label="${tool.name} on ${on_string}: flagged rows">
+            <filter>output_options['emit_flagged']</filter>
+        </data>
+        <data name="reconstructed" format="fasta" from_work_dir="alignment.reconstructed.fasta" label="${tool.name} on ${on_string}: haplotypes as reconstructed">
+            <filter>output_options['emit_reconstructed']</filter>
+        </data>
+        <data name="alts" format="fasta" from_work_dir="alignment.alts.fasta" label="${tool.name} on ${on_string}: alternative alleles">
             <filter>output_options['emit_alts']</filter>
         </data>
-        <collection name="vcfs" type="list" label="${tool.name} on ${on_string}: intra-host SNVs (VCF)">
-            <discover_datasets pattern="(?P&lt;designation&gt;.+)\.vcf$" directory="walker_out" format="vcf"/>
-            <filter>output_options['emit_vcf']</filter>
-        </collection>
-        <data name="snv_table" format="tabular" from_work_dir="walker_out/snvs.tsv" label="${tool.name} on ${on_string}: intra-host SNV table">
+        <data name="bubbles" format="json" from_work_dir="alignment.bubbles.json" label="${tool.name} on ${on_string}: bubbles">
+            <filter>output_options['emit_bubbles']</filter>
+        </data>
+        <data name="snv_table" format="tabular" from_work_dir="alignment.snvs.tsv" label="${tool.name} on ${on_string}: intra-host SNV table">
             <filter>output_options['emit_snv_table']</filter>
         </data>
-        <data name="bubbles" format="json" from_work_dir="walker_out/bubbles.json" label="${tool.name} on ${on_string}: bubbles"/>
-        <data name="summary" format="json" from_work_dir="walker_summary.json" label="${tool.name} on ${on_string}: summary"/>
+        <collection name="vcfs" type="list" label="${tool.name} on ${on_string}: intra-host SNVs (VCF)">
+            <discover_datasets pattern="(?P&lt;designation&gt;.+)\.vcf$" directory="vcfs" format="vcf"/>
+            <filter>output_options['emit_vcfs']</filter>
+        </collection>
+        <expand macro="summary_output" stem="alignment"/>
     </outputs>
     <tests>
-        <!-- These tests stream Logan unitigs from the public S3 bucket. SRR8209082 is 1.8 MB
-             compressed. SRR0000001 has no Logan unitigs and fails at the fetch (HTTP 404). -->
-        <test expect_num_outputs="4">
-            <conditional name="input">
-                <param name="mode" value="accession"/>
+        <!-- The only test that needs the network: it streams SRR8209082 (1.8 MB) from the public
+             Logan bucket. The others walk an empty cohort, or stop at a usage error, offline. -->
+        <test expect_num_outputs="10">
+            <param name="ref" value="hiv1_pol.fasta" ftype="fasta"/>
+            <conditional name="cohort">
+                <param name="source" value="accession"/>
                 <param name="accession" value="SRR8209082"/>
             </conditional>
-            <param name="query" value="hiv1_pol.fasta" ftype="fasta"/>
-            <output name="reconstructed">
-                <assert_contents>
-                    <has_n_lines n="2"/>
-                    <has_line_matching expression="^>SRR8209082_primary cov=1\.000 .*"/>
-                    <has_text text="ATGAATTTGCCAGGAAGATGGAAACC"/>
-                </assert_contents>
-            </output>
-            <output name="alt_haplotypes">
-                <assert_contents>
-                    <has_text text=">SRR8209082_alt"/>
-                </assert_contents>
-            </output>
-            <output name="bubbles">
-                <assert_contents>
-                    <has_text text="SRR8209082"/>
-                </assert_contents>
-            </output>
-            <output name="summary">
-                <assert_contents>
-                    <has_json_property_with_value property="success" value="1"/>
-                </assert_contents>
-            </output>
-        </test>
-        <test expect_num_outputs="5">
-            <conditional name="input">
-                <param name="mode" value="list"/>
-                <param name="accession_list" value="walker_accessions.txt" ftype="txt"/>
-            </conditional>
-            <param name="query" value="hiv1_pol.fasta" ftype="fasta"/>
             <section name="output_options">
-                <param name="emit_alts" value="false"/>
-                <param name="emit_vcf" value="true"/>
+                <param name="emit_per_accession" value="true"/>
+                <param name="emit_accession_table" value="true"/>
+                <param name="emit_flagged" value="true"/>
+                <param name="emit_reconstructed" value="true"/>
+                <param name="emit_alts" value="true"/>
+                <param name="emit_bubbles" value="true"/>
                 <param name="emit_snv_table" value="true"/>
+                <param name="emit_vcfs" value="true"/>
+                <param name="emit_summary" value="true"/>
             </section>
-            <output name="reconstructed">
+            <output name="alignment" ftype="fasta">
+                <assert_contents>
+                    <has_n_lines n="4"/>
+                    <has_line line="&gt;REFERENCE_hiv1_pol len=2739 count=1 type=reference"/>
+                    <has_line line="&gt;haplotype_00001 count=1 freq=1.00000 tag=variant_rank_1"/>
+                </assert_contents>
+            </output>
+            <output name="per_accession" ftype="fasta">
+                <assert_contents>
+                    <has_n_lines n="4"/>
+                    <has_line line="&gt;REFERENCE_hiv1_pol len=2739 type=reference"/>
+                    <has_line_matching expression="^&gt;SRR8209082 cov=0\.9996 pid=97\.52 status=CLEAN_FULL_LENGTH$"/>
+                </assert_contents>
+            </output>
+            <output name="accession_table" ftype="tabular">
                 <assert_contents>
                     <has_n_lines n="2"/>
-                    <has_line_matching expression="^>SRR8209082_primary .*"/>
+                    <has_line_matching expression="^accession\toutcome\tstatus\thaplotype_id\t.*"/>
+                    <has_line_matching expression="^SRR8209082\tsuccess\tCLEAN_FULL_LENGTH\thaplotype_00001\t.*\t1861058\t.*"/>
+                </assert_contents>
+            </output>
+            <output name="flagged" ftype="fasta">
+                <assert_contents>
+                    <has_size value="0"/>
+                </assert_contents>
+            </output>
+            <output name="reconstructed" ftype="fasta">
+                <assert_contents>
+                    <has_n_lines n="2"/>
+                    <has_line_matching expression="^&gt;SRR8209082_primary cov=1\.000 .*"/>
+                </assert_contents>
+            </output>
+            <output name="alts" ftype="fasta">
+                <assert_contents>
+                    <has_n_lines n="2"/>
+                    <has_line_matching expression="^&gt;SRR8209082_alt1 .*vaf=0\.310 .*"/>
+                </assert_contents>
+            </output>
+            <output name="bubbles" ftype="json">
+                <assert_contents>
+                    <has_text text="&quot;accession&quot;: &quot;SRR8209082&quot;"/>
+                </assert_contents>
+            </output>
+            <output name="snv_table" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="2"/>
+                    <has_line line="hiv1_pol&#9;2451&#9;G&#9;A&#9;SRR8209082&#9;0.3103&#9;3600.0&#9;8000.0&#9;49624&#9;0&#9;&#9;hiv1_pol"/>
                 </assert_contents>
             </output>
             <output_collection name="vcfs" type="list" count="1">
                 <element name="SRR8209082" ftype="vcf">
                     <assert_contents>
-                        <has_line_matching expression="^##fileformat=VCF.*"/>
-                        <has_text text="hiv1_pol"/>
+                        <has_n_lines min="3"/>
+                        <has_line_matching expression="^hiv1_pol\t2451\t\.\tG\tA\t.*"/>
                     </assert_contents>
                 </element>
             </output_collection>
-            <output name="snv_table">
+            <output name="summary" ftype="json">
                 <assert_contents>
-                    <has_text text="SRR8209082"/>
-                </assert_contents>
-            </output>
-            <output name="bubbles">
-                <assert_contents>
-                    <has_text text="SRR8209082"/>
-                </assert_contents>
-            </output>
-            <output name="summary">
-                <assert_contents>
-                    <has_json_property_with_value property="success" value="1"/>
+                    <has_json_property_with_text property="status" text="ok"/>
+                    <has_json_property_with_value property="n_ok" value="1"/>
                 </assert_contents>
             </output>
         </test>
-        <test expect_num_outputs="3">
-            <!-- Nothing reconstructs, but the job is allowed to succeed. -->
-            <conditional name="input">
-                <param name="mode" value="accession"/>
-                <param name="accession" value="SRR0000001"/>
+        <test expect_num_outputs="2">
+            <!-- An empty list is an empty cohort: the reference row alone -->
+            <param name="ref" value="hiv1_pol.fasta" ftype="fasta"/>
+            <conditional name="cohort">
+                <param name="source" value="dataset"/>
+                <param name="input" value="empty.txt" ftype="txt"/>
             </conditional>
-            <param name="query" value="hiv1_pol.fasta" ftype="fasta"/>
             <param name="allow_empty" value="true"/>
             <section name="output_options">
-                <param name="emit_alts" value="false"/>
+                <param name="emit_summary" value="true"/>
             </section>
-            <output name="reconstructed">
+            <output name="alignment" ftype="fasta">
                 <assert_contents>
-                    <has_size value="0"/>
+                    <has_n_lines n="2"/>
+                    <has_line line="&gt;REFERENCE_hiv1_pol len=2739 count=0 type=reference"/>
                 </assert_contents>
             </output>
-            <output name="summary">
+            <output name="summary" ftype="json">
                 <assert_contents>
-                    <has_json_property_with_value property="success" value="0"/>
-                    <has_text text="HTTP 404"/>
+                    <has_json_property_with_value property="exit_code" value="0"/>
+                    <has_json_property_with_value property="n_records" value="0"/>
                 </assert_contents>
             </output>
+        </test>
+        <test expect_num_outputs="1">
+            <!-- A LexicMap table is recognised by its content; this one has no rows -->
+            <param name="ref" value="hiv1_pol.fasta.gz" ftype="fasta.gz"/>
+            <conditional name="cohort">
+                <param name="source" value="dataset"/>
+                <param name="input" value="lexicmap_header.tabular" ftype="tabular"/>
+            </conditional>
+            <param name="rows" value="uncollapsed"/>
+            <param name="allow_empty" value="true"/>
+            <output name="alignment" ftype="fasta">
+                <assert_contents>
+                    <has_n_lines n="2"/>
+                    <has_line line="&gt;REFERENCE_hiv1_pol len=2739 type=reference"/>
+                </assert_contents>
+            </output>
+            <assert_stderr>
+                <has_text text="LexicMap table"/>
+            </assert_stderr>
         </test>
         <test expect_failure="true">
-            <!-- Same run without the escape hatch fails the job. -->
-            <conditional name="input">
-                <param name="mode" value="accession"/>
-                <param name="accession" value="SRR0000001"/>
+            <param name="ref" value="hiv1_pol.fasta" ftype="fasta"/>
+            <conditional name="cohort">
+                <param name="source" value="dataset"/>
+                <param name="input" value="empty.txt" ftype="txt"/>
             </conditional>
-            <param name="query" value="hiv1_pol.fasta" ftype="fasta"/>
+            <assert_stderr>
+                <has_text text="no accessions were given, so the alignment is empty"/>
+            </assert_stderr>
+        </test>
+        <test expect_failure="true">
+            <param name="ref" value="hiv1_pol.fasta" ftype="fasta"/>
+            <conditional name="cohort">
+                <param name="source" value="accession"/>
+                <param name="accession" value="SRR8209082"/>
+            </conditional>
+            <section name="references">
+                <param name="grid_ref" value="nope"/>
+            </section>
+            <assert_stderr>
+                <has_text text="--grid-ref &quot;nope&quot; is not one of the references: hiv1_pol"/>
+            </assert_stderr>
         </test>
     </tests>
-    <help><![CDATA[
-
+    <help format="markdown"><![CDATA[
 @HELP_SUITE@
 
 -----
 
-What it does
-************
+**What it does**
 
-Reconstructs the coding haplotype of a target gene in each SRA run, directly from that run's
-`Logan <https://github.com/IndexThePlanet/Logan>`_ unitigs. For every accession the walker:
-
-1. streams the run's compressed unitigs from the public Logan S3 bucket,
-2. anchors unitigs to the reference CDS with shared k-mers and grows a local subgraph around them,
-3. aligns the reference to that subgraph with GraphAligner and walks the best path,
-4. prunes low-depth unitigs and realigns, removing the aligner's pull toward the reference,
-5. recovers intra-host alternative alleles at forks along the walked path.
-
-The result is one primary haplotype per accession in reference coordinates, plus optional
-alternative haplotypes and intra-host SNV calls.
-
-The walker downloads data during the job, so the Galaxy server needs outbound network access to
-``logan-pub.s3.amazonaws.com``.
+For each SRA accession, streams the accession's Logan unitigs from the public Logan bucket,
+anchors the reference in them by shared k-mers, aligns the reference through the surrounding
+assembly graph with GraphAligner, and reads the gene off the walked path. Alternative alleles
+at two-allele forks are recovered as intra-host variants. Each reconstruction is then placed
+on the reference's coordinates and judged by the clean rules: in frame, no premature stop, and
+spanning the reference. The clean rows are collapsed into distinct haplotypes.
 
 -----
 
-Inputs
-******
+**Input**
 
-- **Accessions**: either a single SRA run accession, or a dataset with one accession per line
-  (for example from **disassembler harvest** or **disassembler stratify**).
-- **Reference CDS**: the in-frame coding sequence of the target gene. More than one record switches
-  on multi-anchor mode.
-
------
-
-Spreading accessions across jobs
-********************************
-
-The tool accepts an accession list, so the same tool supports three ways of running a cohort:
-
-- **One job for the whole list.** Simplest, but one job holds the whole cohort.
-- **One job per accession.** Split the list with **Split file** (one line per file) and run the
-  walker over the resulting collection. Each accession gets its own job, retry and provenance.
-  This stops scaling at roughly 10,000 accessions, where scheduler overhead dominates.
-- **One job per shard.** Split the list into files of N lines and run over that collection. This
-  scales past 100,000 accessions.
-
-When running one job per accession, consider **Succeed even if nothing is reconstructed**, or
-filter failed datasets before collapsing the reconstructions into one FASTA for
-**disassembler msa**.
+- **Reference CDS**: the gene, in frame. A FASTA with several records, strains of one gene,
+  reconstructs each accession against the record that fits it best; the first record, or the
+  one named under *Several reference records*, sets the coordinates.
+- **Accessions**: one SRA run accession, or a dataset naming them. The dataset may be a list
+  with one accession per line, a **kmindex query** result, a **LexicMap search** result, or any
+  tab-separated table with an `accession` column. Which one it is is read from its content.
 
 -----
 
-Outputs
-*******
+**Output**
 
-- **Reconstructed haplotypes**: one primary haplotype per accession that reconstructed. Headers
-  carry coverage, identity, subgraph size and depth.
-- **Alternative haplotypes** (optional): intra-host alternative haplotypes.
-- **Intra-host SNVs (VCF)** (optional): a collection with one VCF per accession that has at least
-  one recovered SNV.
-- **Intra-host SNV table** (optional): every intra-host SNV in one long table, one row per
-  accession, site and allele. This is the output that scales to large cohorts.
-- **Bubbles**: the fork structure found along each walked path.
-- **Summary**: per-accession status, timings and errors.
+The alignment (FASTA): the reference row, then each distinct clean haplotype with the number
+of accessions carrying it (`count=`), most common first. The wild type is tagged `tag=WT`.
+With **Alignment rows** set to one row per accession, it holds one row per clean accession
+instead, for **disassembler merge**.
 
-Threads and memory are set from the job's resources. GraphAligner always runs single-threaded,
-because its output is not reproducible with more than one thread.
+Everything else is on request, under *Optional outputs*. The accession table joins each
+accession to its row through `haplotype_id`.
 
+-----
+
+**Running a large cohort**
+
+One job can walk any number of accessions. To spread a cohort over several jobs, write it as a
+list with **disassembler stratify**, split the list with **Split file**, keeping the lines in
+order, and run this tool over the resulting collection with one row per accession and
+**Succeed when the alignment is empty** set. Then collapse the collection with **disassembler
+merge**. With the pieces in the list's order, the merged alignment is the one a single job
+over the whole list would have written.
+
+-----
+
+**When accessions fail**
+
+An accession Logan does not have, or that is over the size cap, is not an error: it gives no
+row, and the accession table says why. An accession that errors (a failed download, a corrupt
+object, a GraphAligner crash) does not stop the others. If the alignment still has rows, the
+job finishes with a warning and the accession table lists the failures. If every accession
+errored, or some did and the rest gave no row, the job fails, even with "Succeed when the
+alignment is empty" set.
+
+-----
+
+**Resources**
+
+The tool downloads from `logan-pub.s3.amazonaws.com` during the job, so the server needs
+outbound network access. It runs one worker per allocated core. Memory is bounded by the
+number of workers and does not grow with accession size; disk does, since each accession being
+walked keeps its download, up to **Largest accession to walk**, in the job's working directory.
+GraphAligner runs single-threaded, because its output is not reproducible with more threads.
+
+Administrators can lower **Largest accession to walk** for a destination by setting
+`DISASSEMBLER_WALKER_MAX_SIZE_MB` in its environment. A larger value chosen by the user is then
+lowered to it, with a note on stderr.
     ]]></help>
     <expand macro="citations">
         <citation type="doi">10.1101/2024.07.30.605881</citation>

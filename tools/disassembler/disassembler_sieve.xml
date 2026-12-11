@@ -1,114 +1,130 @@
 <tool id="disassembler_sieve" name="disassembler sieve" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
-    <description>thin near-duplicate haplotypes with a k-mer diversity sieve</description>
+    <description>thin an alignment or FASTA to a diverse subset with a k-mer diversity sieve</description>
     <macros>
         <import>macros.xml</import>
     </macros>
     <expand macro="requirements"/>
     <expand macro="version_command"/>
     <command detect_errors="exit_code"><![CDATA[
-        #if $input.is_of_type('fasta.gz'):
-            gunzip -c '$input' > input.fa &&
-        #else:
-            ln -s '$input' input.fa &&
-        #end if
-        #if $length_gate.source == 'reference':
-            #if $length_gate.reference.is_of_type('fasta.gz'):
-                gunzip -c '$length_gate.reference' > ref.fa &&
-            #else:
-                ln -s '$length_gate.reference' ref.fa &&
-            #end if
-        #end if
         disassembler sieve
-            --input input.fa
-            --output promoted.fasta
-            #if $length_gate.source == 'reference':
-                --ref ref.fa
-            #else:
-                --min-len $length_gate.min_len
-            #end if
+            --input '$input'
+            -o thinned.fasta
             --threshold $threshold
             --sketch $sketch
+            #if str($gates.min_len):
+                --min-len $gates.min_len
+            #end if
+            #if str($gates.max_gap_frac):
+                --max-gap-frac $gates.max_gap_frac
+            #end if
+            $month_partition
+            $no_dedup
+            $allow_empty
+            $output_options.emit_summary
     ]]></command>
     <inputs>
-        <param name="input" type="data" format="fasta,fasta.gz" label="Haplotypes to thin" help="For example the reconstructed haplotypes of many accessions, collapsed into one FASTA. Optionally gzip-compressed."/>
-        <conditional name="length_gate">
-            <param name="source" type="select" label="Minimum sequence length" help="Shorter sequences are rejected before sketching.">
-                <option value="reference" selected="true">95% of the reference CDS length</option>
-                <option value="manual">Set explicitly</option>
-            </param>
-            <when value="reference">
-                <expand macro="reference_input"/>
-            </when>
-            <when value="manual">
-                <param argument="--min-len" type="integer" value="1" min="1" label="Minimum sequence length (nt)"/>
-            </when>
-        </conditional>
-        <param argument="--threshold" type="float" value="0.005" min="0" max="1" label="Promotion threshold (tau)" help="A sequence is kept only if its estimated novelty against what is already kept exceeds this. The default suits gene-scale cohorts; the sieve's own archive-scale default of 0.15 collapses a gene cohort to almost nothing."/>
-        <param argument="--sketch" type="integer" value="256" min="1" label="MinHash sketch size" help="Novelty finer than 1/sketch size cannot be resolved."/>
+        <param argument="--input" type="data" format="fasta,fasta.gz" label="Alignment or FASTA to thin" help="An alignment from disassembler walk, tile or merge, whose reference row is passed through and whose wild-type row is always kept, or any FASTA."/>
+        <param argument="--threshold" type="float" min="0" max="1" value="0.005" label="Novelty a record needs to be kept" help="A record is kept when its MinHash distance to every record already kept exceeds this. The default suits a single gene; the sieve's own archive-scale default, 0.15, would keep almost nothing of one."/>
+        <param argument="--sketch" type="integer" min="1" value="256" label="MinHash sketch size" help="Differences finer than about one part in this many cannot be told apart."/>
+        <param argument="--month-partition" type="boolean" truevalue="--month-partition" falsevalue="" checked="false" label="Judge novelty within each month" help="Instead of across the whole input. The month is read from a header of the form name|YYYY-MM-DD; records without one share a bucket."/>
+        <param argument="--no-dedup" type="boolean" truevalue="--no-dedup" falsevalue="" checked="false" label="Keep exact duplicates for the sieve to judge" help="This changes the result only when novelty is judged within each month, where a copy then survives in each month it appears in."/>
+        <expand macro="allow_empty" what="thinned set"/>
+        <section name="gates" title="Length and gap gates" expanded="false">
+            <param argument="--min-len" type="integer" min="0" value="" optional="true" label="Drop records shorter than this" help="In characters, gaps included. Leave empty for no length gate."/>
+            <param argument="--max-gap-frac" type="float" min="0" max="1" value="" optional="true" label="Drop records with a larger share of gaps and ambiguous bases" help="Characters other than A, C, G and T, as a fraction of the record. Leave empty for no gap gate."/>
+        </section>
+        <section name="output_options" title="Optional outputs" expanded="false">
+            <expand macro="summary_param"/>
+        </section>
     </inputs>
     <outputs>
-        <data name="promoted" format="fasta" from_work_dir="promoted.fasta" label="${tool.name} on ${on_string}: thinned haplotypes"/>
+        <data name="thinned" format="fasta" from_work_dir="thinned.fasta" label="${tool.name} on ${on_string}: thinned"/>
+        <expand macro="summary_output" stem="thinned"/>
     </outputs>
     <tests>
         <test expect_num_outputs="1">
+            <!-- 33 reconstructions of HIV-1 pol from one run: near-duplicates go -->
             <param name="input" value="hiv1_pol_reconstructed.fasta" ftype="fasta"/>
-            <conditional name="length_gate">
-                <param name="source" value="reference"/>
-                <param name="reference" value="hiv1_pol.fasta" ftype="fasta"/>
-            </conditional>
-            <output name="promoted">
+            <output name="thinned" file="sieve_hiv1_pol.fasta" ftype="fasta"/>
+        </test>
+        <test expect_num_outputs="2">
+            <!-- The ERG11 alignment from tile: at a coarse threshold one haplotype goes, while the
+                 reference row passes through, marked, and the wild type stays -->
+            <param name="input" value="tile_erg11.fasta" ftype="fasta"/>
+            <param name="threshold" value="0.05"/>
+            <section name="output_options">
+                <param name="emit_summary" value="true"/>
+            </section>
+            <output name="thinned" file="sieve_erg11.fasta" ftype="fasta"/>
+            <output name="summary" ftype="json">
                 <assert_contents>
-                    <has_n_lines n="56"/>
-                    <has_line_matching expression="^>SRR8209082_primary .*"/>
+                    <has_json_property_with_text property="status" text="ok"/>
+                    <has_json_property_with_value property="threshold" value="0.05"/>
                 </assert_contents>
             </output>
         </test>
         <test expect_num_outputs="1">
-            <!-- The archive-scale threshold collapses the cohort much further. -->
-            <param name="input" value="hiv1_pol_reconstructed.fasta" ftype="fasta"/>
-            <conditional name="length_gate">
-                <param name="source" value="manual"/>
-                <param name="min_len" value="2600"/>
-            </conditional>
-            <param name="threshold" value="0.15"/>
-            <param name="sketch" value="64"/>
-            <output name="promoted">
+            <!-- Every record is shorter than the length gate -->
+            <param name="input" value="hiv1_pol_reconstructed.fasta.gz" ftype="fasta.gz"/>
+            <param name="allow_empty" value="true"/>
+            <section name="gates">
+                <param name="min_len" value="2738"/>
+                <param name="max_gap_frac" value="0.1"/>
+            </section>
+            <output name="thinned" ftype="fasta">
                 <assert_contents>
-                    <has_n_lines n="2"/>
+                    <has_size value="0"/>
                 </assert_contents>
             </output>
         </test>
         <test expect_failure="true">
-            <!-- Every sequence is shorter than the length gate, so nothing is promoted. -->
             <param name="input" value="hiv1_pol_reconstructed.fasta" ftype="fasta"/>
-            <conditional name="length_gate">
-                <param name="source" value="manual"/>
-                <param name="min_len" value="100000"/>
-            </conditional>
+            <section name="gates">
+                <param name="min_len" value="2738"/>
+            </section>
+            <assert_stderr>
+                <has_text text="--allow-empty"/>
+            </assert_stderr>
         </test>
     </tests>
-    <help><![CDATA[
-
+    <help format="markdown"><![CDATA[
 @HELP_SUITE@
 
 -----
 
-What it does
-************
+**What it does**
 
-Thins a large cohort of near-identical haplotypes before alignment and tree building, which scale
-quadratically with the number of sequences. Each sequence is sketched with MinHash and kept only if
-it is sufficiently novel compared with the sequences already kept, so the output preserves the
-cohort's lineage diversity with far fewer sequences.
+Thins a set of sequences to a diverse subset with
+[kmer-diversity-sieve](https://github.com/stevenweaver/kmer-diversity-sieve). Each record is
+sketched with MinHash and kept only when it differs enough from every record already kept, so
+the subset keeps the set's diversity with far fewer sequences, which is what a tree builder
+needs from a large cohort. Exact duplicates collapse to their first copy and near-duplicates to
+the first of each group, in input order.
 
-This is a lineage-level reducer. It is meant for large cross-accession cohorts. It does not
-preserve intra-host variation; use the walker's VCF or SNV table outputs for that.
+Given an alignment from **disassembler walk**, **tile** or **merge**, the reference row is
+passed through untouched and marked with how many records were kept, and the wild-type row
+(`tag=WT`) is always kept. Since haplotypes there come most common first, each group of
+near-duplicates is represented by its most common member.
 
-The sieve is `kmer-diversity-sieve <https://github.com/stevenweaver/kmer-diversity-sieve>`_.
-This tool runs it with defaults calibrated for single genes.
+By default it only thins: there is no length or gap gate unless one is set, since the tool that
+wrote the alignment has already judged its rows.
 
-The tool fails if no sequence is kept. Lower the threshold or the minimum length in that case.
+-----
 
+**Output**
+
+The thinned FASTA, records in their input order. Sieve after **disassembler merge**, not
+before: merge refuses a sieved alignment, whose counts no longer add up.
+
+This reduces lineages across accessions. It is not meant for the variants within one
+accession; the walker's SNV table and VCFs carry those.
     ]]></help>
-    <expand macro="citations"/>
+    <expand macro="citations">
+        <citation type="bibtex">@misc{kmer_diversity_sieve,
+    author = {Weaver, Steven},
+    title = {kmer-diversity-sieve},
+    howpublished = {\url{https://github.com/stevenweaver/kmer-diversity-sieve}},
+    year = {2026}
+}</citation>
+    </expand>
 </tool>

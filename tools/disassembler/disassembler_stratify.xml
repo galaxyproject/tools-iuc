@@ -1,166 +1,248 @@
 <tool id="disassembler_stratify" name="disassembler stratify" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
-    <description>sample a size-capped cohort from harvested candidates by score bin</description>
+    <description>write an accession list from a kmindex or LexicMap result, optionally sampled by score</description>
     <macros>
         <import>macros.xml</import>
     </macros>
     <expand macro="requirements"/>
     <expand macro="version_command"/>
     <command detect_errors="exit_code"><![CDATA[
-        #import re
-        ## stratify reads <target>.scores.json from one directory and names its outputs
-        ## after <target>, so each dataset is staged under its name. We strip a trailing
-        ## .scores.json (or just .json) so a dataset uploaded with the original filename
-        ## does not end up as <name>.scores.json.scores.json.
-        ##
-        ## The name is then made safe and unique. Safe: anything outside [A-Za-z0-9_.-]
-        ## becomes '_', and leading or trailing dots go, so no staged name can escape the
-        ## directory or land on a dotfile. Unique: the sanitising step is many-to-one
-        ## ('gene a' and 'gene_a' both give 'gene_a') and Galaxy allows two datasets to
-        ## share a name outright, so a bare sanitised name can repeat. A repeat used to
-        ## collide on the symlink. Later copies take the first free '_<n>' suffix; the
-        ## loop rather than a plain index is what keeps 'a', 'a_2', 'a' from colliding on
-        ## 'a_2'. A name that survives as empty becomes 'target'. The first use of any name
-        ## is unchanged, so the common case still names outputs exactly after the inputs.
-        #set $used = set()
-        mkdir candidates &&
-        #for $scores_file in $scores:
-            #set $raw = str($scores_file.element_identifier)
-            #set $raw = re.sub(r'\.scores\.json$', '', $raw)
-            #set $raw = re.sub(r'\.json$', '', $raw)
-            #set $base = re.sub(r'[^\w.\-]', '_', $raw).strip('.') or 'target'
-            #set $target = $base
-            #set $n = 0
-            #while $target in $used
-                #set $n = $n + 1
-                #set $target = '%s_%d' % ($base, $n)
-            #end while
-            #silent $used.add($target)
-            ln -s '$scores_file' 'candidates/${target}.scores.json' &&
-        #end for
         disassembler stratify
-            --out-dir candidates
-            #for $b in $score_bins:
-                --score-bin '${b.lo}:${b.hi}:${b.n}'
+            #if str($discovery.kind) == 'single':
+                --input '$discovery.input'
+            #else:
+                #for $shard in $discovery.shards:
+                    --input '$shard'
+                #end for
+            #end if
+            -o accessions.txt
+            #if str($target).strip():
+                --target '$target'
+            #end if
+            #if str($column).strip():
+                --column '$column'
+            #end if
+            #for $b in $bins:
+                --bin '${b.lo}:${b.hi}:${b.n}'
             #end for
+            $allow_empty
+            $output_options.emit_filtered_table
+            $output_options.emit_summary
     ]]></command>
     <inputs>
-        <param name="scores" type="data" multiple="true" format="json" label="Harvest scores" help="The scores JSON datasets produced by disassembler harvest, one per target. Each dataset's name is used as the target name."/>
-        <repeat name="score_bins" title="Score bin" min="1" help="Maps to --score-bin LO:HI:N. Bins must not overlap.">
-            <param name="lo" type="float" value="0.0" min="0" label="Lower score bound (inclusive)"/>
-            <param name="hi" type="float" value="1.01" min="0" label="Upper score bound (exclusive)" help="Bins are half-open, so a bin that should include a perfect containment score of 1.0 needs an upper bound above 1."/>
-            <param name="n" type="integer" value="100" min="0" label="Number of accessions to sample from this bin" help="Taken evenly across the bin's score range. A bin with fewer candidates contributes what it has."/>
+        <!-- Two branches so that Galaxy does the right thing with a collection: a list of
+             discovery results (one per gene, say) is run one job each, while the shard files of
+             one kmindex query are read together in one job. -->
+        <conditional name="discovery">
+            <param name="kind" type="select" label="Discovery result">
+                <option value="single" selected="true">One result</option>
+                <option value="shards">kmindex results written per sub-index</option>
+            </param>
+            <when value="single">
+                <param argument="--input" type="data" format="json,tabular,tabular.gz,gz,txt" label="kmindex or LexicMap result" help="A kmindex query result (JSON, merged), a LexicMap search result, or any tab-separated table with an accession column. Which one it is is read from its content."/>
+            </when>
+            <when value="shards">
+                <param name="shards" type="data" format="json" multiple="true" label="kmindex results, one per sub-index" help="From kmindex query with 'Merge outputs' off. Read together, as one result."/>
+            </when>
+        </conditional>
+        <param argument="--target" type="text" value="" label="Query record to keep" help="The name of one kmindex query record, or one LexicMap query. Leave empty to keep them all, with each accession's best score."/>
+        <repeat name="bins" title="Score bin" help="With no bin, every accession is listed, best score first. Bins may not overlap.">
+            <param name="lo" type="float" value="0.0" label="Lowest score (inclusive)"/>
+            <param name="hi" type="float" value="1.0" label="Highest score (exclusive)" help="A bin that reaches the highest score present includes it."/>
+            <param name="n" type="integer" min="1" value="100" label="Accessions to sample" help="Evenly spaced through the bin's scores, and the same on every run. A bin holding fewer gives what it has."/>
         </repeat>
+        <param argument="--column" type="text" value="" label="Column to bin on" help="Leave empty for the kmindex score (0 to 1), or qcovGnm (0 to 100) for a LexicMap table. A table with only an accession column needs one when bins are given."/>
+        <expand macro="allow_empty" what="accession list"/>
+        <section name="output_options" title="Optional outputs" expanded="false">
+            <param name="emit_filtered_table" type="boolean" truevalue="--filtered-table" falsevalue="" checked="false" label="Filtered LexicMap table" help="For a LexicMap result only: its header and the rows of the chosen accessions, which disassembler tile and walk both read."/>
+            <expand macro="summary_param"/>
+        </section>
     </inputs>
     <outputs>
-        <collection name="accessions" type="list" label="${tool.name} on ${on_string}: sampled accessions">
-            <discover_datasets pattern="(?P&lt;designation&gt;.+)\.bins\.txt$" directory="candidates" format="txt"/>
-        </collection>
-        <collection name="bins" type="list" label="${tool.name} on ${on_string}: per-bin selections">
-            <discover_datasets pattern="(?P&lt;designation&gt;.+)\.bins\.json$" directory="candidates" format="json"/>
-        </collection>
-        <data name="bins_summary" format="json" from_work_dir="candidates/bins_summary.json" label="${tool.name} on ${on_string}: summary"/>
+        <data name="accessions" format="txt" from_work_dir="accessions.txt" label="${tool.name} on ${on_string}: accessions"/>
+        <data name="filtered_table" format="tabular" from_work_dir="accessions.filtered.tsv" label="${tool.name} on ${on_string}: filtered LexicMap table">
+            <filter>output_options['emit_filtered_table']</filter>
+        </data>
+        <expand macro="summary_output" stem="accessions"/>
     </outputs>
     <tests>
-        <test expect_num_outputs="3">
-            <param name="scores" value="hiv1_pol.scores.json,pfcrt.scores.json" ftype="json"/>
-            <repeat name="score_bins">
+        <test expect_num_outputs="1">
+            <!-- kmindex: every accession of both query records, best score first -->
+            <conditional name="discovery">
+                <param name="kind" value="single"/>
+                <param name="input" value="kmindex_shard_1.json" ftype="json"/>
+            </conditional>
+            <output name="accessions" ftype="txt">
+                <assert_contents>
+                    <has_n_lines n="3"/>
+                    <has_text_matching expression="^SRR8209082\nERR2028820\nDRR000252\n$"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <!-- One query record, sampled in two bins -->
+            <conditional name="discovery">
+                <param name="kind" value="single"/>
+                <param name="input" value="kmindex_shard_1.json" ftype="json"/>
+            </conditional>
+            <param name="target" value="hiv1_pol"/>
+            <repeat name="bins">
                 <param name="lo" value="0.5"/>
-                <param name="hi" value="1.01"/>
-                <param name="n" value="1"/>
-            </repeat>
-            <repeat name="score_bins">
-                <param name="lo" value="0.0"/>
-                <param name="hi" value="0.5"/>
+                <param name="hi" value="1.0"/>
                 <param name="n" value="5"/>
             </repeat>
-            <output_collection name="accessions" type="list" count="2">
-                <element name="hiv1_pol">
-                    <assert_contents>
-                        <has_n_lines n="2"/>
-                        <!-- One from [0.5, 1.01), plus the only nonzero score in [0.0, 0.5). -->
-                        <has_text_matching expression="^SRR8209082\nDRR000252\n$"/>
-                    </assert_contents>
-                </element>
-                <element name="pfcrt">
-                    <assert_contents>
-                        <has_n_lines n="2"/>
-                        <has_text_matching expression="^ERR2028820\nERR0000002\n$"/>
-                    </assert_contents>
-                </element>
-            </output_collection>
-            <output_collection name="bins" type="list" count="2">
-                <element name="hiv1_pol">
-                    <assert_contents>
-                        <has_json_property_with_value property="total_selected" value="2"/>
-                    </assert_contents>
-                </element>
-            </output_collection>
-            <output name="bins_summary">
+            <repeat name="bins">
+                <param name="lo" value="0.0"/>
+                <param name="hi" value="0.5"/>
+                <param name="n" value="1"/>
+            </repeat>
+            <output name="accessions" ftype="txt">
                 <assert_contents>
-                    <has_json_property_with_value property="hiv1_pol" value='{"total_selected": 2, "bins": [{"lo": 0.5, "hi": 1.01, "requested": 1, "available": 2, "selected": 1, "accessions": [{"acc": "SRR8209082", "score": 0.97}]}, {"lo": 0.0, "hi": 0.5, "requested": 5, "available": 1, "selected": 1, "accessions": [{"acc": "DRR000252", "score": 0.41}]}], "n_available_nonzero": 3}'/>
-                    <has_json_property_with_value property="pfcrt" value='{"total_selected": 2, "bins": [{"lo": 0.5, "hi": 1.01, "requested": 1, "available": 1, "selected": 1, "accessions": [{"acc": "ERR2028820", "score": 0.88}]}, {"lo": 0.0, "hi": 0.5, "requested": 5, "available": 1, "selected": 1, "accessions": [{"acc": "ERR0000002", "score": 0.12}]}], "n_available_nonzero": 2}'/>
+                    <has_n_lines n="2"/>
+                    <has_text_matching expression="^SRR8209082\nDRR000252\n$"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <!-- Two kmindex sub-indexes read as one result -->
+            <conditional name="discovery">
+                <param name="kind" value="shards"/>
+                <param name="shards" value="kmindex_shard_1.json,kmindex_shard_2.json" ftype="json"/>
+            </conditional>
+            <section name="output_options">
+                <param name="emit_summary" value="true"/>
+            </section>
+            <output name="accessions" ftype="txt">
+                <assert_contents>
+                    <has_n_lines n="5"/>
+                    <has_text_matching expression="^SRR8209082\nERR2028820\nSRR0000001\nDRR000252\nERR0000002\n$"/>
+                </assert_contents>
+            </output>
+            <output name="summary" ftype="json">
+                <assert_contents>
+                    <has_json_property_with_text property="status" text="ok"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="discovery">
+                <param name="kind" value="shards"/>
+                <param name="shards" value="kmindex_shard_2.json" ftype="json"/>
+            </conditional>
+            <output name="accessions" ftype="txt">
+                <assert_contents>
+                    <has_n_lines n="3"/>
+                    <has_text_matching expression="^SRR8209082\nSRR0000001\nERR0000002\n$"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <!-- LexicMap, gzipped as LexicMap writes it: three accessions covering at least 90%
+                 of the query, and their rows as a table tile and walk read -->
+            <conditional name="discovery">
+                <param name="kind" value="single"/>
+                <param name="input" value="erg11_hits.tabular.gz" ftype="gz"/>
+            </conditional>
+            <repeat name="bins">
+                <param name="lo" value="90"/>
+                <param name="hi" value="100"/>
+                <param name="n" value="3"/>
+            </repeat>
+            <section name="output_options">
+                <param name="emit_filtered_table" value="true"/>
+            </section>
+            <output name="accessions" ftype="txt">
+                <assert_contents>
+                    <has_n_lines n="3"/>
+                    <has_text_matching expression="^ERR10761628\nERR1519357\nERR3503255\n$"/>
+                </assert_contents>
+            </output>
+            <output name="filtered_table" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="5"/>
+                    <has_line_matching expression="^query\tqlen\thits\tsgenome\t.*\talign$"/>
+                    <has_line_matching expression="^candida_auris_erg11\t1575\t\d+\tERR3503255\t.*"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="discovery">
+                <param name="kind" value="single"/>
+                <param name="input" value="kmindex_shard_empty.json" ftype="json"/>
+            </conditional>
+            <param name="allow_empty" value="true"/>
+            <output name="accessions" ftype="txt">
+                <assert_contents>
+                    <has_size value="0"/>
                 </assert_contents>
             </output>
         </test>
         <test expect_failure="true">
-            <!-- Overlapping bins are refused. -->
-            <param name="scores" value="hiv1_pol.scores.json" ftype="json"/>
-            <repeat name="score_bins">
-                <param name="lo" value="0.0"/>
-                <param name="hi" value="0.6"/>
-                <param name="n" value="1"/>
+            <conditional name="discovery">
+                <param name="kind" value="single"/>
+                <param name="input" value="erg11_hits.tabular" ftype="tabular"/>
+            </conditional>
+            <repeat name="bins">
+                <param name="lo" value="0"/>
+                <param name="hi" value="60"/>
+                <param name="n" value="2"/>
             </repeat>
-            <repeat name="score_bins">
-                <param name="lo" value="0.5"/>
-                <param name="hi" value="1.01"/>
-                <param name="n" value="1"/>
+            <repeat name="bins">
+                <param name="lo" value="50"/>
+                <param name="hi" value="100"/>
+                <param name="n" value="2"/>
             </repeat>
             <assert_stderr>
-                <has_text text="--score-bin ranges overlap"/>
+                <has_text text="--bin ranges overlap"/>
+            </assert_stderr>
+        </test>
+        <test expect_failure="true">
+            <conditional name="discovery">
+                <param name="kind" value="single"/>
+                <param name="input" value="kmindex_shard_1.json" ftype="json"/>
+            </conditional>
+            <section name="output_options">
+                <param name="emit_filtered_table" value="true"/>
+            </section>
+            <assert_stderr>
+                <has_text text="--filtered-table needs a LexicMap table; the input is a kmindex JSON"/>
             </assert_stderr>
         </test>
     </tests>
-    <help><![CDATA[
-
+    <help format="markdown"><![CDATA[
 @HELP_SUITE@
 
 -----
 
-What it does
-************
+**What it does**
 
-Cuts a size-capped cohort out of each target's harvested candidates. A planetary kmindex search can
-return thousands of candidate accessions per target. Score bins let you choose how many to send to
-the walker from each containment-score range, for example a few strong hits plus a sample of weak
-ones.
+Writes the accessions of a discovery result as a list, one per line, best score first. With
+score bins it samples instead: up to the number asked for from each bin, evenly spaced through
+the bin's scores, so the same input and bins give the same list on every run.
 
-Each bin is a half-open score range ``[LO, HI)`` and a count ``N``. Within a bin, ``N`` accessions
-are taken evenly across the bin's ranked candidates, not just the top ``N``. Accessions with a score
-of 0 are never sampled. A bin short on candidates contributes what it has, and the shortfall is not
-made up from other bins.
+It is optional. **disassembler walk** reads a kmindex or LexicMap result directly, and
+**disassembler tile** a LexicMap result. Use it to take part of a result, to keep one query
+record out of several, to write the list a cohort split over several jobs is cut from (with
+**Split file**), or to give **walk** and **tile** the same accessions.
 
 -----
 
-Input
-*****
+**Input**
 
-The **Scores** datasets from **disassembler harvest**, one per target. Each dataset's name is used
-as the target name.
+A **kmindex query** result (JSON), a **LexicMap search** result (plain or gzipped), or any
+tab-separated table with an `accession` column; which one it is is read from its content. A
+kmindex query run with its outputs left per sub-index gives several JSON datasets: choose
+*kmindex results written per sub-index* to read them together.
 
-Bins must not overlap. To sample the same score range twice, run the tool once per set of disjoint
-bins.
+Scores are in the result's own units: 0 to 1 for a kmindex score, 0 to 100 for LexicMap's
+`qcovGnm`, the share of the query a genome covers.
 
 -----
 
-Outputs
-*******
+**Output**
 
-- **Sampled accessions**: a collection with one accession list per target, highest score first.
-  This is the input for **disassembler walker**.
-- **Per-bin selections**: a collection with one JSON report per target listing, for every bin, how
-  many accessions were requested, available, and selected, and which ones.
-- **Summary**: the per-target selection counts in one JSON file.
-
+The accession list. On request, for a LexicMap result, the filtered table: its header and the
+rows of the chosen accessions. Given to **walk** and **tile** together, with one reference,
+it runs both routes on the same accessions.
     ]]></help>
     <expand macro="citations"/>
 </tool>
