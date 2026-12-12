@@ -1,6 +1,6 @@
 <tool id="angsd" name="ANGSD" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
-    <description>Extract Internal Counts for Contamination Analysis</description>
-    
+    <description>genotype likelihoods or internal counts for contamination analysis</description>
+
     <macros>
         <import>macros.xml</import>
     </macros>
@@ -21,47 +21,175 @@
         #end for
 
         ## 2. Run ANGSD
-		angsd -bam bam.filelist -out output -nThreads "\${GALAXY_SLOTS:-1}" -doCounts 1 -iCounts 1 -minMapQ $min_mapq -minQ $min_q -r '$region'
+		angsd -bam bam.filelist -out output -nThreads "\${GALAXY_SLOTS:-1}"
+        #if $mode_cond.mode == 'contamination':
+            -doCounts 1 -iCounts 1
+            -minMapQ $mode_cond.min_mapq -minQ $mode_cond.min_q -r '$mode_cond.region'
+        #else:
+            -GL $mode_cond.gl_model -doGlf $mode_cond.gl_format
+            #if str($mode_cond.gl_format) == 'beagle':
+                -doMajorMinor 1
+            #end if
+            #if str($mode_cond.do_fasta) != 'none':
+                -doFasta $mode_cond.do_fasta -doCounts 1
+            #end if
+            #if $mode_cond.min_mapq:
+                -minMapQ $mode_cond.min_mapq
+            #end if
+            #if $mode_cond.min_q:
+                -minQ $mode_cond.min_q
+            #end if
+            #if $mode_cond.region:
+                -r '$mode_cond.region'
+            #end if
+        #end if
     ]]></command>
 
     <inputs>
         <param name="input_bams" type="data" format="bam" multiple="true" label="Input BAM file(s)" help="Select one or more coordinate-sorted BAM files." />
-        <param argument="-minMapQ" name="min_mapq" type="integer" value="20" min="0" label="Minimum Mapping Quality" help="Discard reads with mapping quality below this threshold."/>
-        <param argument="-minQ" name="min_q" type="integer" value="20" min="0" label="Minimum Base Quality" help="Discard bases with quality below this threshold."/>
-        <param argument="-r" name="region" type="text" label="Region" help="Target region for analysis (specify as CHROM:START-END).">
-            <validator type="regex" message="Region format must be like 'chr' or 'chr:start-end'">^[\w\d\._:-]+$</validator>
-        </param>
+        <conditional name="mode_cond">
+            <param name="mode" type="select" label="Analysis mode">
+                <option value="contamination" selected="true">Internal counts for X-chromosome contamination estimation</option>
+                <option value="genotyping">Genotype likelihoods (GLF output)</option>
+            </param>
+            <when value="contamination">
+                <param argument="-minMapQ" name="min_mapq" type="integer" value="20" min="0" label="Minimum Mapping Quality" help="Discard reads with mapping quality below this threshold."/>
+                <param argument="-minQ" name="min_q" type="integer" value="20" min="0" label="Minimum Base Quality" help="Discard bases with quality below this threshold."/>
+                <param argument="-r" name="region" type="text" label="Region" help="Target region for analysis (specify as CHROM:START-END), e.g. the X chromosome region used for contamination estimation.">
+                    <validator type="regex" message="Region format must be like 'chr' or 'chr:start-end'">^[\w\d\._:-]+$</validator>
+                </param>
+            </when>
+            <when value="genotyping">
+                <param argument="-GL" name="gl_model" type="select" label="Genotype likelihood model">
+                    <option value="1" selected="true">Samtools</option>
+                    <option value="2">GATK</option>
+                    <option value="3">SOAPsnp</option>
+                    <option value="4">SYK</option>
+                </param>
+                <param argument="-doGlf" name="gl_format" type="select" label="Genotype likelihood output format">
+                    <option value="1" selected="true">Binary (10 log likelihoods per sample)</option>
+                    <option value="2">BEAGLE (requires major/minor inference)</option>
+                    <option value="3">Binary (3 log likelihoods per sample)</option>
+                    <option value="4">Text (10 log likelihoods per sample)</option>
+                </param>
+                <param argument="-doFasta" name="do_fasta" type="select" label="Also output a consensus FASTA?">
+                    <option value="none" selected="true">No consensus FASTA</option>
+                    <option value="1">Random base at ambiguous positions</option>
+                    <option value="2">Majority base at ambiguous positions</option>
+                </param>
+                <param argument="-minMapQ" name="min_mapq" type="integer" value="" optional="true" min="0" label="Minimum Mapping Quality" help="Discard reads with mapping quality below this threshold. Leave empty to use the ANGSD default (0)."/>
+                <param argument="-minQ" name="min_q" type="integer" value="" optional="true" min="0" label="Minimum Base Quality" help="Discard bases with quality below this threshold. Leave empty to use the ANGSD default (13)."/>
+                <param argument="-r" name="region" type="text" optional="true" label="Region" help="Restrict the analysis to a region (specify as CHROM:START-END). Leave empty to analyse the whole genome.">
+                    <validator type="regex" message="Region format must be like 'chr' or 'chr:start-end'">^[\w\d\._:-]+$</validator>
+                </param>
+            </when>
+        </conditional>
     </inputs>
 
     <outputs>
-        <data name="output_icnts" format="gz" from_work_dir="output.icnts.gz" label="${tool.name} on ${on_string}: Internal Counts (icnts)" />
+        <data name="output_icnts" format="gz" from_work_dir="output.icnts.gz" label="${tool.name} on ${on_string}: Internal Counts (icnts)">
+            <filter>mode_cond['mode'] == 'contamination'</filter>
+        </data>
+        <data name="output_glf" format="gz" from_work_dir="output.glf.gz" label="${tool.name} on ${on_string}: Genotype likelihoods (GLF)">
+            <filter>mode_cond['mode'] == 'genotyping' and mode_cond['gl_format'] != '2'</filter>
+        </data>
+        <data name="output_beagle" format="gz" from_work_dir="output.beagle.gz" label="${tool.name} on ${on_string}: Genotype likelihoods (BEAGLE)">
+            <filter>mode_cond['mode'] == 'genotyping' and mode_cond['gl_format'] == '2'</filter>
+        </data>
+        <data name="output_fasta" format="fasta.gz" from_work_dir="output.fasta.gz" label="${tool.name} on ${on_string}: Consensus FASTA">
+            <filter>mode_cond['mode'] == 'genotyping' and mode_cond['do_fasta'] != 'none'</filter>
+        </data>
     </outputs>
 
     <tests>
         <test expect_num_outputs="1">
             <param name="input_bams" value="test.bam" ftype="bam" />
-            <param name="region" value="X:5000000-154900000" />
+            <conditional name="mode_cond">
+                <param name="mode" value="contamination" />
+                <param name="region" value="X:5000000-154900000" />
+            </conditional>
             <output name="output_icnts" ftype="gz">
                 <assert_contents>
                     <has_size size="309" delta="100"/>
                 </assert_contents>
             </output>
         </test>
+        <test expect_num_outputs="1">
+            <param name="input_bams" value="test.bam" ftype="bam" />
+            <conditional name="mode_cond">
+                <param name="mode" value="genotyping" />
+                <param name="gl_model" value="2" />
+                <param name="gl_format" value="1" />
+            </conditional>
+            <output name="output_glf" ftype="gz">
+                <assert_contents>
+                    <has_size min="1"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="input_bams" value="test.bam" ftype="bam" />
+            <conditional name="mode_cond">
+                <param name="mode" value="genotyping" />
+                <param name="gl_model" value="1" />
+                <param name="gl_format" value="2" />
+            </conditional>
+            <output name="output_beagle" ftype="gz">
+                <assert_contents>
+                    <has_text text="marker"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <param name="input_bams" value="test.bam" ftype="bam" />
+            <conditional name="mode_cond">
+                <param name="mode" value="genotyping" />
+                <param name="gl_format" value="4" />
+                <param name="do_fasta" value="2" />
+            </conditional>
+            <output name="output_glf" ftype="gz">
+                <assert_contents>
+                    <has_size min="1"/>
+                </assert_contents>
+            </output>
+            <output name="output_fasta" ftype="fasta.gz">
+                <assert_contents>
+                    <has_size min="1"/>
+                </assert_contents>
+            </output>
+        </test>
     </tests>
 
     <help><![CDATA[
-ANGSD is a tool for analyzing DNA data, especially when the DNA quality is low, like ancient DNA.
+ANGSD is a tool for analyzing next-generation sequencing data, designed especially for low-quality data such as ancient DNA, where genotype *probabilities* (likelihoods) are preferred over hard genotype calls.
 
-Normal tools try to guess the exact DNA letters (like A or T). But if your data is poor or you don't have many reads, guessing can cause big mistakes. Instead of guessing, ANGSD uses math to calculate the chances of each letter.
+This wrapper supports two analysis modes:
 
-This is a quick version of ANGSD wrapped to generate the internal counts (`.icnts.gz`) file required for the ANGSD X-Contamination tool.
+**1. Internal counts for contamination estimation (default)**
+
+Generates the internal counts (``.icnts.gz``) file required by the **ANGSD X-Contamination** tool. Restrict the analysis to the relevant chromosome region (e.g. ``X:5000000-154900000`` for human).
+
+**2. Genotype likelihoods (GLF output)**
+
+Computes genotype likelihoods for one or more BAM files and writes them in one of the supported formats:
+
+* **Binary GLF** (``-doGlf 1`` / ``-doGlf 3``) - compact binary format, 10 (or 3) log-likelihoods per sample.
+* **BEAGLE** (``-doGlf 2``) - text format consumed by BEAGLE and many downstream tools; major/minor alleles are inferred (``-doMajorMinor 1``) automatically in this mode.
+* **Text** (``-doGlf 4``) - plain text, one line per site with the 10 log-likelihoods in the order AA,AC,AG,AT,CC,CG,CT,GG,GT,TT.
+
+The genotype likelihood model (``-GL``) can be samtools, GATK, SOAPsnp, or SYK.
+
+Optionally a consensus FASTA can be generated (``-doFasta``) using either the random or the majority base at ambiguous positions; this also enables base counting internally (``-doCounts 1``), as in the nf-core/eager ancient DNA pipeline.
 
 **Input Requirements:**
 * One or more coordinate-sorted and indexed BAM files.
 
-**Output:**
-* **Internal Counts for Contamination (.icnts.gz):** This is a specific file used for the ANGSD X-Contamination tool.
+**Outputs:**
+
+* **Internal Counts for Contamination (.icnts.gz)** - contamination mode only.
+* **Genotype likelihoods (.glf.gz or .beagle.gz)** - genotyping mode only.
+* **Consensus FASTA (.fasta.gz)** - genotyping mode with consensus FASTA enabled.
     ]]></help>
-    
+
     <expand macro="citations"/>
 </tool>
