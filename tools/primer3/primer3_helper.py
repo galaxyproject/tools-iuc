@@ -133,8 +133,8 @@ def parse_targets(text):
     out = []
     for tok in text.split():
         try:
-            s, l = tok.split(",")[:2]
-            out.append((int(s), int(l)))
+            start, length = tok.split(",")[:2]
+            out.append((int(start), int(length)))
         except ValueError:
             return None
     return out
