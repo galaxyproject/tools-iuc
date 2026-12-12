@@ -1,0 +1,189 @@
+<tool id="circularmapper" name="CircularMapper" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>Map reads against an elongated circular reference (bwa aln)</description>
+    <macros>
+        <token name="@TOOL_VERSION@">1.93.5</token>
+        <token name="@VERSION_SUFFIX@">0</token>
+        <token name="@PROFILE@">25.1</token>
+    </macros>
+    <requirements>
+        <requirement type="package" version="@TOOL_VERSION@">circularmapper</requirement>
+        <requirement type="package" version="0.7.19">bwa</requirement>
+        <requirement type="package" version="1.25">samtools</requirement>
+    </requirements>
+    <command detect_errors="exit_code"><![CDATA[
+ln -s '$elongated_fasta' elongated.fa &&
+ln -s '$elongated_ids' elongated.list_elongated &&
+ln -s '$reference' original.fa &&
+bwa index elongated.fa &&
+
+#if str($read_type.read_type) == 'paired':
+    ln -s '$read_type.reads1' r1.fastq &&
+    ln -s '$read_type.reads2' r2.fastq &&
+    bwa aln -t "\${GALAXY_SLOTS:-1}" elongated.fa r1.fastq -n $aln_n -l $aln_l -k $aln_k -f r1.sai &&
+    bwa aln -t "\${GALAXY_SLOTS:-1}" elongated.fa r2.fastq -n $aln_n -l $aln_l -k $aln_k -f r2.sai &&
+    bwa sampe -r '@RG\tID:ILLUMINA-${sample_name}_${library_name}\tSM:${sample_name}\tLB:${library_name}\tPL:${platform}${pu}' elongated.fa r1.sai r2.sai r1.fastq r2.fastq > mapped.sam 2> bwa.log
+#else:
+    ln -s '$read_type.reads' r1.fastq &&
+    bwa aln -t "\${GALAXY_SLOTS:-1}" elongated.fa r1.fastq -n $aln_n -l $aln_l -k $aln_k -f r1.sai &&
+    bwa samse -r '@RG\tID:ILLUMINA-${sample_name}_${library_name}\tSM:${sample_name}\tLB:${library_name}\tPL:${platform}${pu}' elongated.fa r1.sai r1.fastq > mapped.sam 2> bwa.log
+#end if
+&& realignsamfile -Xmx"\${GALAXY_MEMORY_MB:-1024}m"
+    -e $elongation
+    -i mapped.sam
+    -r original.fa
+    #if $filter:
+        -f true -x true
+    #end if
+&& samtools sort -@ "\${GALAXY_SLOTS:-1}" mapped_realigned.bam -O bam -o '$output_bam'
+    ]]></command>
+    <inputs>
+        <conditional name="read_type">
+            <param name="read_type" type="select" label="Read type">
+                <option value="single" selected="true">Single-end</option>
+                <option value="paired">Paired-end</option>
+            </param>
+            <when value="single">
+                <param name="reads" type="data" format="fastqsanger,fastqsanger.gz" label="FASTQ reads"/>
+            </when>
+            <when value="paired">
+                <param name="reads1" type="data" format="fastqsanger,fastqsanger.gz" label="Forward (R1) FASTQ reads"/>
+                <param name="reads2" type="data" format="fastqsanger,fastqsanger.gz" label="Reverse (R2) FASTQ reads"/>
+            </when>
+        </conditional>
+        <param name="elongated_fasta" type="data" format="fasta" label="Elongated reference FASTA" help="The elongated reference produced by the CircularGenerator tool, already indexed here with bwa index."/>
+        <param name="elongated_ids" type="data" format="tabular" label="Elongated sequence identifiers" help="The list of elongated sequence names produced by the CircularGenerator tool."/>
+        <param name="reference" type="data" format="fasta" label="Original reference FASTA" help="The unmodified reference genome the elongated reference was derived from; the realignment step projects the alignments back onto it."/>
+        <param name="elongation" type="integer" min="1" value="500" label="Elongation factor" help="Must match the elongation factor used by the CircularGenerator tool to produce the elongated reference."/>
+        <param name="sample_name" type="text" value="Sample" label="Sample name (SM read group tag)" help="Also used for the read group ID.">
+            <sanitizer invalid_char="">
+                <valid initial="string.letters,string.digits">
+                    <add value="_"/>
+                    <add value="-"/>
+                    <add value="."/>
+                </valid>
+            </sanitizer>
+        </param>
+        <param name="library_name" type="text" value="Library" label="Library name (LB read group tag)">
+            <sanitizer invalid_char="">
+                <valid initial="string.letters,string.digits">
+                    <add value="_"/>
+                    <add value="-"/>
+                    <add value="."/>
+                </valid>
+            </sanitizer>
+        </param>
+        <param name="platform" type="select" label="Sequencing platform (PL read group tag)">
+            <option value="illumina" selected="true">illumina</option>
+            <option value="IONTORRENT">IONTORRENT</option>
+            <option value="PACBIO">PACBIO</option>
+            <option value="ONT">ONT</option>
+        </param>
+        <param name="pu" type="text" value="" optional="true" label="Platform unit (PU read group tag)" help="Leave empty to omit the PU tag.">
+            <sanitizer invalid_char="">
+                <valid initial="string.letters,string.digits">
+                    <add value="_"/>
+                    <add value="-"/>
+                    <add value="."/>
+                </valid>
+            </sanitizer>
+        </param>
+        <param name="aln_n" argument="-n" type="float" value="0.01" label="Maximum edit distance (-n)" help="bwa aln mismatch allowance; a fraction of the read length if smaller than 1, otherwise the absolute number of mismatches. nf-core/eager default: 0.01."/>
+        <param name="aln_l" argument="-l" type="integer" min="1" value="1024" label="Seed length (-l)" help="Take the first this many bases of the read as seed. nf-core/eager default: 1024."/>
+        <param name="aln_k" argument="-k" type="integer" min="1" value="2" label="Maximum seed edit distance (-k)" help="Maximum number of mismatches allowed within the seed. nf-core/eager default: 2."/>
+        <param name="filter" type="boolean" truevalue="true" falsevalue="" checked="false" label="Filter out reads not mapping to the circularised genome?" help="Removes reads that do not map to the circular sequences (nf-core/eager 'circularfilter' option)."/>
+    </inputs>
+    <outputs>
+        <data name="output_bam" format="bam" label="${tool.name} on ${on_string}: Mapped BAM"/>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="1">
+            <conditional name="read_type">
+                <param name="read_type" value="single"/>
+                <param name="reads" value="mt_read.fastq" ftype="fastqsanger"/>
+            </conditional>
+            <param name="elongated_fasta" value="circularmapper-elongated.fa" ftype="fasta"/>
+            <param name="elongated_ids" value="circularmapper-elongated.ids" ftype="tabular"/>
+            <param name="reference" value="circularmapper-ref.fa" ftype="fasta"/>
+            <param name="elongation" value="5"/>
+            <param name="sample_name" value="test"/>
+            <param name="library_name" value="lib1"/>
+            <output name="output_bam" ftype="bam">
+                <assert_contents>
+                    <has_size value="460" delta="200"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="read_type">
+                <param name="read_type" value="paired"/>
+                <param name="reads1" value="mt_r1.fastq" ftype="fastqsanger"/>
+                <param name="reads2" value="mt_r2.fastq" ftype="fastqsanger"/>
+            </conditional>
+            <param name="elongated_fasta" value="circularmapper-elongated.fa" ftype="fasta"/>
+            <param name="elongated_ids" value="circularmapper-elongated.ids" ftype="tabular"/>
+            <param name="reference" value="circularmapper-ref.fa" ftype="fasta"/>
+            <param name="elongation" value="5"/>
+            <param name="sample_name" value="test"/>
+            <param name="library_name" value="lib1"/>
+            <output name="output_bam" ftype="bam">
+                <assert_contents>
+                    <has_size value="539" delta="250"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="read_type">
+                <param name="read_type" value="single"/>
+                <param name="reads" value="chr1_read.fastq" ftype="fastqsanger"/>
+            </conditional>
+            <param name="elongated_fasta" value="circularmapper-elongated.fa" ftype="fasta"/>
+            <param name="elongated_ids" value="circularmapper-elongated.ids" ftype="tabular"/>
+            <param name="reference" value="circularmapper-ref.fa" ftype="fasta"/>
+            <param name="elongation" value="5"/>
+            <param name="sample_name" value="test"/>
+            <param name="library_name" value="lib1"/>
+            <param name="filter" value="true"/>
+            <output name="output_bam" ftype="bam">
+                <assert_contents>
+                    <has_size value="480" delta="250"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+    <help><![CDATA[
+**What it does**
+
+CircularMapper maps sequencing reads against an *elongated* reference and projects the alignments back onto the
+original reference. Circular molecules (mitochondrial genomes, plasmids, bacterial chromosomes) are
+conventionally broken at an arbitrary position to make a linear reference; reads spanning that artificial break
+cannot map. Mapping against the elongated reference (produced by the **CircularGenerator** tool) lets such
+reads align across the boundary, after which the realignment step converts the coordinates back to the original
+reference.
+
+**Workflow**
+
+1. ``bwa index`` the elongated reference.
+2. ``bwa aln`` the reads (seed-based short-read alignment; the nf-core/eager defaults of ``-n 0.01 -l 1024 -k 2``
+   are used).
+3. ``bwa samse`` / ``bwa sampe`` (single-end / paired-end) with a read group derived from the sample, library,
+   and platform parameters.
+4. ``realignsamfile`` projects the alignments from the elongated reference back onto the original reference;
+   optionally reads that did not map to the circularised sequences are filtered out (the nf-core/eager
+   *circularfilter* option).
+5. ``samtools sort`` produces the coordinate-sorted output BAM.
+
+**Inputs**
+
+FASTQ reads (single-end or paired-end), the elongated reference and elongated sequence identifiers from the
+CircularGenerator tool, the original reference FASTA, and the elongation factor (which must match the one used
+to produce the elongated reference).
+
+**Outputs**
+
+A coordinate-sorted, indexed BAM mapped against the original reference.
+
+    ]]></help>
+    <citations>
+        <citation type="doi">10.1186/s13059-018-1571-2</citation>
+    </citations>
+</tool>
