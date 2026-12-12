@@ -93,26 +93,65 @@ def locate_guide(seq, g):
     return rev, "-"
 
 
-def find_guides(seq, guides, margin):
-    """Target regions (start, length): the first exact match of every guide, on either strand.
+def pam_extension(strand, side):
+    """On which side of the guide match (on the forward strand) the PAM lies: 'left' or 'right'."""
+    left = (strand == "+" and side == "5") or (strand == "-" and side == "3")
+    return "left" if left else "right"
 
-    A guide that occurs several times only contributes its first site."""
+
+def find_guides(seq, guides, margin, pam=None, side="5"):
+    """Target regions (start, length) of the first exact match of every guide, on either strand.
+
+    The region is the guide site plus `margin` nt on both sides and, when a PAM motif is
+    given, the PAM (len(pam) nt) on the side where the PAM sits, so that a primer cannot
+    cover the PAM. A guide that occurs several times only contributes its first site."""
     regions = []
     for g in guides:
         site = locate_guide(seq, g)
         if site:
-            i = site[0]
-            start = max(0, i - margin)
-            end = min(len(seq), i + len(g) + margin)
+            i, strand = site
+            start, end = i - margin, i + len(g) + margin
+            if pam:
+                if pam_extension(strand, side) == "left":
+                    start = min(start, i - len(pam))
+                else:
+                    end = max(end, i + len(g) + len(pam))
+            start, end = max(0, start), min(len(seq), end)
             regions.append((start, end - start))
     return regions
+
+
+def drop_contained(regions):
+    """Remove duplicate regions and regions that lie inside another region."""
+    unique = sorted(set(regions))
+    return [r for r in unique
+            if not any(o != r and o[0] <= r[0] and r[0] + r[1] <= o[0] + o[1] for o in unique)]
+
+
+def parse_targets(text):
+    """'300,50 324,34' -> [(300, 50), (324, 34)]; anything else is left to primer3 to reject."""
+    out = []
+    for tok in text.split():
+        try:
+            s, l = tok.split(",")[:2]
+            out.append((int(s), int(l)))
+        except ValueError:
+            return None
+    return out
+
+
+def encloses(region, inner_start, inner_end):
+    """Does the amplicon part between the primers (inner_start..inner_end, inclusive) contain region?"""
+    return inner_start <= region[0] and region[0] + region[1] - 1 <= inner_end
 
 
 def guide_pam_status(seq, g, pam, side):
     """'yes' / 'no' / 'absent' (guide not found): is the PAM directly next to the guide?
 
     The PAM is read on the strand the spacer reads on. side '5': PAM directly 5' of
-    the spacer (Cas12a, TTTV); side '3': directly 3' of it (Cas9, NGG)."""
+    the spacer (Cas12a, TTTV); side '3': directly 3' of it (Cas9, NGG).
+    The window is complete (len(window) == len(pam)) only if the PAM lies inside the
+    template, so a guide at the very edge of the sequence is reported as 'no'."""
     site = locate_guide(seq, g)
     if not site:
         return "absent"
@@ -120,15 +159,14 @@ def guide_pam_status(seq, g, pam, side):
     n = len(pam)
     fwd_rx, _ = motif_regexes(pam)
     if strand == "+":
-        window = seq[i - n:i] if side == "5" else seq[i + len(g):i + len(g) + n]
-        ok = i - n >= 0 if side == "5" else True
+        window = seq[i - n:i] if side == "5" and i - n >= 0 else ""
+        if side == "3":
+            window = seq[i + len(g):i + len(g) + n]
+    elif side == "5":
+        window = revcomp(seq[i + len(g):i + len(g) + n])
     else:
-        if side == "5":
-            window = revcomp(seq[i + len(g):i + len(g) + n])
-        else:
-            window = revcomp(seq[i - n:i]) if i - n >= 0 else ""
-        ok = True
-    return "yes" if ok and len(window) == n and fwd_rx.fullmatch(window) else "no"
+        window = revcomp(seq[i - n:i]) if i - n >= 0 else ""
+    return "yes" if len(window) == n and fwd_rx.fullmatch(window) else "no"
 
 
 def fasta2boulder(args):
@@ -157,6 +195,7 @@ def fasta2boulder(args):
     skipped = []
     guide_hits = []
     guide_pam = []
+    required = []
     with open(args.output, "w", encoding="utf-8") as out:
         for name, seq in read_fasta(args.fasta):
             n += 1
@@ -164,13 +203,24 @@ def fasta2boulder(args):
             out.write("SEQUENCE_TEMPLATE=%s\n" % seq)
             for line in globals_:
                 out.write(line + "\n")
-            hits = find_guides(seq, guides, args.guide_margin) if guides else []
+            hits = find_guides(seq, guides, args.guide_margin, args.pam, args.pam_side) if guides else []
             guide_hits.append(len(hits))
-            guide_pam.append(",".join(guide_pam_status(seq, g, args.pam, args.pam_side) for g in guides) if (guides and args.pam) else "-")
-            targets = [x for x in global_target.split() if x]
-            targets += ["%d,%d" % h for h in hits]
+            guide_pam.append(",".join("%d:%s" % (k, guide_pam_status(seq, g, args.pam, args.pam_side))
+                                      for k, g in enumerate(guides, 1)) if (guides and args.pam) else "-")
+            user_targets = parse_targets(global_target) if global_target else []
+            if user_targets is None:
+                user_targets = []
+                targets = global_target.split()  # not parsable here: primer3 decides
+            else:
+                targets = []
+            # primer3 only demands that a pair flanks AT LEAST ONE target, so with guides the
+            # helper keeps, after primer3, only the pairs that enclose every guide site (and one
+            # of the user's own targets, if given): see boulder2tab --required
+            all_regions = drop_contained(user_targets + hits)
+            targets += ["%d,%d" % r for r in all_regions]
             if targets:
                 out.write("SEQUENCE_TARGET=%s\n" % " ".join(targets))
+            required.append((drop_contained(hits), user_targets) if hits else None)
             if args.min_n_free and longest_n_free(seq) < args.min_n_free:
                 # keep the record (so the order stays the same) but exclude the whole sequence
                 out.write("SEQUENCE_EXCLUDED_REGION=0,%d\n" % len(seq))
@@ -184,6 +234,13 @@ def fasta2boulder(args):
         with open(args.guide_out, "w", encoding="utf-8") as gh:
             for idx, hits in enumerate(guide_hits):
                 gh.write("%d\t%d\t%d\t%s\n" % (idx, hits, len(guides), guide_pam[idx]))
+    if args.required_out:
+        with open(args.required_out, "w", encoding="utf-8") as rh:
+            for idx, req in enumerate(required):
+                if req:
+                    allr = " ".join("%d,%d" % r for r in req[0])
+                    anyr = " ".join("%d,%d" % r for r in req[1]) or "-"
+                    rh.write("%d\t%s\t%s\n" % (idx, allr, anyr))
     if guides:
         for idx, hits in enumerate(guide_hits):
             if hits == 0:
@@ -224,11 +281,17 @@ def n_pairs(rec):
         return 0
 
 
-def pair_rows(rec, mode, pam=None, require_pam=False):
+def pair_rows(rec, mode, pam=None, require_pam=False, required=None):
     """Rows (lists of strings) for all primer pairs of one primer3 record.
 
     With a PAM motif, pam_sites counts the sites (both strands) in the amplicon
     between the two primers; with require_pam, pairs without a site are dropped.
+    With `required` = (all_regions, any_regions), only pairs are kept whose amplicon (the
+    part between the primers) contains every region of all_regions and, if any_regions is
+    not empty, at least one region of any_regions.
+
+    pair_rank is renumbered after pairs are dropped (0 = best of those kept); it is not
+    primer3's PRIMER_LEFT_<i> index, which the pair_explain column still refers to.
     """
     sid = rec.get("SEQUENCE_ID", "")
     template = rec.get("SEQUENCE_TEMPLATE", "").upper()
@@ -244,6 +307,13 @@ def pair_rows(rec, mode, pam=None, require_pam=False):
         # Convert both to 0-based inclusive forward-strand intervals.
         l_start, l_len = int(left[0]), int(left[-1])
         r_end, r_len = int(right[0]), int(right[-1])
+        if required:
+            inner_start, inner_end = l_start + l_len, r_end - r_len
+            all_regions, any_regions = required
+            if not all(encloses(r, inner_start, inner_end) for r in all_regions):
+                continue
+            if any_regions and not any(encloses(r, inner_start, inner_end) for r in any_regions):
+                continue
         pam_sites = ""
         if regexes:
             inner = template[l_start + l_len:r_end - r_len + 1]
@@ -285,19 +355,32 @@ def keyed(recs):
     return keys
 
 
+def read_required(path):
+    """idx -> (all_regions, any_regions) from fasta2boulder --required-out."""
+    req = {}
+    if path and os.path.exists(path):
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                idx, allr, anyr = line.rstrip("\n").split("\t")
+                req[int(idx)] = (parse_targets(allr) or [], [] if anyr == "-" else (parse_targets(anyr) or []))
+    return req
+
+
 def boulder2tab(args):
+    required = read_required(args.required)
     main_recs = list(records(args.input))
     fallback_recs = list(records(args.fallback)) if args.fallback else []
     fallback_by_key = dict(zip(keyed(fallback_recs), fallback_recs))
     main_mode = "primers_and_probe" if args.probe else "primers_only"
     with open(args.output, "w", encoding="utf-8") as out:
         out.write("#" + "\t".join(COLUMNS) + "\n")
-        for key, rec in zip(keyed(main_recs), main_recs):
+        for idx, (key, rec) in enumerate(zip(keyed(main_recs), main_recs)):
             if rec.get("PRIMER_ERROR"):
                 sys.stderr.write("primer3 error for %s: %s\n" % (key[0], rec["PRIMER_ERROR"]))
-            rows = pair_rows(rec, main_mode, args.pam, args.require_pam)
+            req = required.get(idx)
+            rows = pair_rows(rec, main_mode, args.pam, args.require_pam, req)
             if not rows and key in fallback_by_key:
-                rows = pair_rows(fallback_by_key[key], "fallback_primers_only", args.pam, args.require_pam)
+                rows = pair_rows(fallback_by_key[key], "fallback_primers_only", args.pam, args.require_pam, req)
             for row in rows:
                 out.write("\t".join(row) + "\n")
 
@@ -373,12 +456,14 @@ def diagnose(args):
             for line in handle:
                 idx, longest, minimum = line.split()
                 skipped[int(idx)] = (int(longest), int(minimum))
+    required = read_required(args.required)
     guide_sites = {}
     if args.guide_hits and os.path.exists(args.guide_hits):
         with open(args.guide_hits, encoding="utf-8") as handle:
             for line in handle:
                 idx, hits, total, status = line.split()
-                guide_sites[int(idx)] = (int(hits), int(total), status)
+                if int(total):  # no guides asked for: leave the columns empty
+                    guide_sites[int(idx)] = (int(hits), int(total), status)
     with open(args.output, "w", encoding="utf-8") as out:
         out.write("#" + "\t".join(DIAG_COLUMNS) + "\n")
         for idx, (name, seq) in enumerate(seqs):
@@ -388,22 +473,26 @@ def diagnose(args):
             gc = (100.0 * (seq.count("G") + seq.count("C")) / acgt) if acgt else 0.0
             longest = longest_n_free(seq)
             raw_pairs = n_pairs(rec)
-            pairs = len(pair_rows(rec, "", args.pam, args.require_pam)) if rec else 0
+            req = required.get(idx)
+            pairs = len(pair_rows(rec, "", args.pam, args.require_pam, req)) if rec else 0
+            kept_by_guides = len(pair_rows(rec, "", None, False, req)) if rec else 0
             fb_rec = fb_by_key.get(seq_keys[idx])
-            fb_pairs = len(pair_rows(fb_rec, "", args.pam, args.require_pam)) if fb_rec is not None else None
+            fb_pairs = len(pair_rows(fb_rec, "", args.pam, args.require_pam, req)) if fb_rec is not None else None
             if idx in skipped:
                 reason = "skipped: longest N-free stretch %d nt is shorter than the minimum of %d nt" % skipped[idx]
             elif pairs > 0:
                 reason = "ok"
+            elif raw_pairs > 0 and kept_by_guides == 0 and not fb_pairs:
+                reason = "primer3 found %d pairs, but none encloses all guide sites (and a given target) between the primers" % raw_pairs
             elif raw_pairs > 0 and pairs == 0 and not fb_pairs:
-                reason = "primer3 found %d pairs, but none has a PAM site (%s) between the primers" % (raw_pairs, args.pam)
+                reason = "primer3 found %d pairs, but none has a PAM site (%s) between the primers" % (kept_by_guides, args.pam)
             elif fb_pairs:
                 reason = "no pair with probe, but %d pairs possible without probe; " % fb_pairs + explain_reason(rec, longest)
             else:
                 reason = "no pair: " + explain_reason(rec, longest)
             if idx in guide_sites and guide_sites[idx][1] and guide_sites[idx][0] < guide_sites[idx][1]:
                 reason += "; only %d of %d guide sequences found, primers designed without the missing ones" % guide_sites[idx][:2]
-            if idx in guide_sites and "no" in guide_sites[idx][2].split(","):
+            if idx in guide_sites and "no" in [x.split(":")[-1] for x in guide_sites[idx][2].split(",")]:
                 reason += "; a guide has no PAM (%s) directly %s' of it" % (args.pam, args.pam_side)
             out.write("\t".join([
                 name, str(len(seq)), str(n), "%.1f" % (100.0 * n / len(seq) if seq else 0.0),
@@ -441,16 +530,18 @@ def main():
     a.add_argument("--tag", action="append")
     a.add_argument("--min-n-free", type=int, default=0, help="skip sequences whose longest N-free stretch is shorter than this")
     a.add_argument("--skipped-out", help="file to list the skipped sequences (index, longest N-free, minimum)")
-    a.add_argument("--guide", action="append", help="guide sequence; its site (either strand) must lie inside the amplicon (repeatable)")
-    a.add_argument("--guide-margin", type=int, default=0, help="extra nt around the guide site that must also lie inside the amplicon")
+    a.add_argument("--guide", action="append", help="guide sequence; its site (either strand) must lie inside the amplicon, between the primers (repeatable)")
+    a.add_argument("--guide-margin", type=int, default=0, help="extra nt around the guide site that must also lie inside the amplicon (the PAM is added automatically)")
     a.add_argument("--pam", help="IUPAC PAM motif; check that it sits directly next to every guide")
     a.add_argument("--pam-side", choices=["5", "3"], default="5", help="PAM directly 5' (Cas12a) or 3' (Cas9) of the spacer")
     a.add_argument("--guide-out", help="file to list the number of guide sites per sequence")
+    a.add_argument("--required-out", help="file to list the regions every kept primer pair must enclose")
     a.set_defaults(func=fasta2boulder)
     b = sub.add_parser("boulder2tab")
     b.add_argument("--input", required=True)
     b.add_argument("--output", required=True)
     b.add_argument("--fallback", help="primer3 output of a second run without probe")
+    b.add_argument("--required", help="regions every pair must enclose (from fasta2boulder --required-out)")
     b.add_argument("--probe", type=int, default=0, help="1 if the main run picked a probe")
     b.add_argument("--pam", help="IUPAC PAM motif; count its sites between the primers")
     b.add_argument("--require-pam", action="store_true", help="drop pairs without a PAM site between the primers")
@@ -461,6 +552,7 @@ def main():
     d.add_argument("--fallback")
     d.add_argument("--skipped", help="list of sequences skipped by the N-free filter")
     d.add_argument("--guide-hits", help="number of guide sites per sequence (from fasta2boulder --guide-out)")
+    d.add_argument("--required", help="regions every pair must enclose (from fasta2boulder --required-out)")
     d.add_argument("--pam", help="IUPAC PAM motif")
     d.add_argument("--pam-side", choices=["5", "3"], default="5")
     d.add_argument("--require-pam", action="store_true")
