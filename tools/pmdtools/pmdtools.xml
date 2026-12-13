@@ -15,7 +15,11 @@
 ## empty stream), so establish pipefail where the shell supports it.
 set -o | grep -q pipefail && set -o pipefail;
 ln -s '$input' input.bam &&
-ln -s '$reference' reference.fa &&
+#if $reference.is_of_type('fasta.gz'):
+    gzip -cd '$reference' > reference.fa &&
+#else:
+    ln -s '$reference' reference.fa &&
+#end if
 samtools faidx reference.fa &&
 #if str($mode_cond.mode) == 'filter':
 samtools calmd input.bam reference.fa
@@ -37,16 +41,21 @@ samtools calmd input.bam reference.fa
         -n $mode_cond.max_reads
     #end if
 > '$output_deamination'
+    #if $mode_cond.max_reads:
+        ## Reaching -n closes stdin early. Accept only calmd's SIGPIPE when
+        ## pmdtools succeeded; all other failures must still fail the job.
+        || { pipeline_status=( "\${PIPESTATUS[@]}" ); [ "\${pipeline_status[0]}" -eq 141 ] && [ "\${pipeline_status[1]}" -eq 0 ]; }
+    #end if
 #end if
     ]]></command>
     <inputs>
         <param name="input" type="data" format="bam" label="Input BAM file" help="Coordinate-sorted BAM file with mapped reads. The MD tag required by PMDTools is computed from the reference with samtools calmd."/>
-        <param name="reference" type="data" format="fasta" label="Reference FASTA" help="The reference genome the reads were aligned against."/>
-            <param name="treatment" type="select" label="UDG treatment of the library" help="Determines which cytosine/guanine positions are considered for the damage assessment">
-                <option value="--UDGminus" selected="true">None (UDGminus) - use all bases</option>
-                <option value="--UDGhalf">Half (UDGhalf) - use CpG context plus the terminal bases</option>
-                <option value="--CpG">Full (CpG) - use only CpG-context bases</option>
-            </param>
+        <param name="reference" type="data" format="fasta,fasta.gz" label="Reference FASTA" help="The reference genome the reads were aligned against."/>
+        <param name="treatment" type="select" label="UDG treatment of the library" help="Determines which cytosine/guanine positions are considered for the damage assessment">
+            <option value="--UDGminus" selected="true">None (UDGminus) - use all bases</option>
+            <option value="--UDGhalf">Half (UDGhalf) - use CpG context plus the terminal bases</option>
+            <option value="--CpG">Full (CpG) - use only CpG-context bases</option>
+        </param>
         <conditional name="mode_cond">
             <param name="mode" type="select" label="Operation mode">
                 <option value="filter" selected="true">Filter reads by postmortem damage score (PMD)</option>
@@ -132,13 +141,26 @@ samtools calmd input.bam reference.fa
                 </assert_contents>
             </output>
         </test>
+        <test expect_num_outputs="1">
+            <param name="input" value="pmdtools-many.bam" ftype="bam"/>
+            <param name="reference" value="pmdtools-ref.fa.gz" ftype="fasta.gz"/>
+            <param name="treatment" value="--UDGminus"/>
+            <conditional name="mode_cond">
+                <param name="mode" value="deamination"/>
+                <param name="output_mode" value="--deamination"/>
+                <param name="range" value="5"/>
+                <param name="max_reads" value="100"/>
+            </conditional>
+            <!-- Enough input to make calmd encounter SIGPIPE after pmdtools reaches -n. -->
+            <output name="output_deamination" file="pmdtools-limited.tsv" ftype="tabular"/>
+        </test>
     </tests>
-    <help><![CDATA[
+    <help format="restructuredtext"><![CDATA[
 **What it does**
 
 PMDTools assesses and exploits postmortem DNA damage (PMD) in mapped sequencing reads. Reads are compared
 against the reference (``samtools calmd`` computes the MD tag), and a postmortem damage score is derived from
-the C&gt;T / G&gt;A mismatch patterns towards the read termini.
+the C>T / G>A mismatch patterns towards the read termini.
 
 **Filter mode**
 
@@ -149,7 +171,7 @@ scores can be adjusted in a PMD-aware manner.
 
 **Deamination mode**
 
-Tabulates the C&gt;T (5') and G&gt;A (3') deamination frequencies for the requested number of terminal positions,
+Tabulates the C>T (5') and G>A (3') deamination frequencies for the requested number of terminal positions,
 respecting the library's UDG treatment (which determines which cytosines are considered). Alternatively, the
 output content can be switched to the complete per-position base frequency list consumed by the Platypus
 damage-aware genotyper (--platypus in PMDTools; PMDTools prints the two blocks independently, so this wrapper
@@ -169,4 +191,7 @@ A coordinate-sorted BAM file with mapped reads and the reference FASTA it was al
     <citations>
         <citation type="doi">10.1073/pnas.1318934111</citation>
     </citations>
+    <creator>
+        <person givenName="Björn" familyName="Grüning" url="https://github.com/bgruening"/>
+    </creator>
 </tool>

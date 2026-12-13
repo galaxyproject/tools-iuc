@@ -1,0 +1,2 @@
+pmdtools-many.bam repeats the six records from pmdtools-in1.bam 5,000 times and is coordinate-sorted. Its 30,000 records exceed the pipe buffer, reproducing calmd SIGPIPE when PMDTools stops after 100 reads. pmdtools-limited.tsv is the first-100-read profile from PMDTools 0.60 and samtools 1.25. pmdtools-ref.fa.gz is the existing reference compressed with gzip.
+PMDTools ends each data row with a tab; the expected TSV preserves that empty final column.
