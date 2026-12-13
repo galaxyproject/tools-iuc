@@ -11,6 +11,10 @@
     </requirements>
     <version_command>pileupCaller --version</version_command>
     <command detect_errors="exit_code"><![CDATA[
+## two-stage pipeline: without pipefail an mpileup failure (e.g. truncated
+## BAM) would be masked by pileupCaller's exit status, yielding an
+## all-missing geno file reported as a successful job.
+set -o | grep -q pipefail && set -o pipefail;
 ln -s '$reference' reference.fa &&
 samtools faidx reference.fa &&
 #for $i, $bam in enumerate($input_bams):
@@ -26,7 +30,6 @@ samtools mpileup -B --ignore-RG
     #for $i, $bam in enumerate($input_bams):
         'sample_${i}.bam'
     #end for
-2>/dev/null
 | pileupCaller
     --$method
     #if str($method) == 'majorityCall' and $down_sampling:
@@ -36,11 +39,15 @@ samtools mpileup -B --ignore-RG
         --seed $seed
     #end if
     -d $min_depth
-    $single_strand_mode
     #if str($transitions_mode) == 'SkipTransitions':
         --skipTransitions
     #else if str($transitions_mode) == 'TransitionsMissing':
         --transitionsMissing
+    #else if str($transitions_mode) == 'SingleStrandMode':
+        --singleStrandMode
+    #end if
+    #if $sample_pop_name:
+        --samplePopName '$sample_pop_name'
     #end if
     --sampleNames '$sample_names'
     -f '$snp_file'
@@ -59,12 +66,13 @@ samtools mpileup -B --ignore-RG
         <param argument="--downSampling" name="down_sampling" type="boolean" truevalue="--downSampling" falsevalue="" checked="false" label="Downsample reads in majorityCall mode?" help="Sample from the total number of reads a number equal to --minDepth without replacement, mitigating reference bias. Recommended for rare-allele calling as '--majorityCall --downSampling' with a minimum depth of 3."/>
         <param argument="-d" name="min_depth" type="integer" min="1" value="1" label="Minimum depth" help="Minimum number of reads for a genotype call; sites with fewer reads are declared missing."/>
         <param argument="--seed" type="integer" value="" optional="true" label="Random seed" help="Seed for the random number generator; leave empty to seed from the system clock."/>
-        <param name="transitions_mode" type="select" label="Transitions handling" help="Relevant for damage-reduced analyses of ancient DNA: C>T / G>A transitions carry the deamination signal.">
+        <param name="transitions_mode" type="select" label="Transitions handling" help="Relevant for damage-reduced analyses of ancient DNA: C>T / G>A transitions carry the deamination signal. SingleStrandMode enables handling of single-stranded library preparation data; it is mutually exclusive with the transition filters upstream, which is why they share this control.">
             <option value="AllSites" selected="true">AllSites - use all sites</option>
             <option value="TransitionsMissing">TransitionsMissing - mark transitions as missing</option>
             <option value="SkipTransitions">SkipTransitions - skip transition SNPs entirely</option>
+            <option value="SingleStrandMode">SingleStrandMode - single-stranded library mode</option>
         </param>
-        <param argument="--singleStrandMode" name="single_strand_mode" type="boolean" truevalue="--singleStrandMode" falsevalue="" checked="false" label="Single-stranded library mode?" help="Enable handling of single-stranded library preparation data."/>
+        <param argument="--samplePopName" name="sample_pop_name" type="text" optional="true" label="Sample population name" help="Population label written to the third column of the .ind file (default: Unknown). A single name applies to all samples. Population labels are consumed by ADMIXTOOLS analyses (grouping, merges)."/>
         <param argument="-l" name="bed" type="data" format="bed" optional="true" label="Restrict mpileup to regions (BED)" help="Optional BED file of regions to genotype (0-based positions); restricts the pileup to the listed regions."/>
         <param name="min_map_quality" argument="-q" type="integer" min="0" value="30" label="Minimum mapping quality" help="Minimum mapping quality of reads used for genotyping."/>
         <param name="min_base_quality" argument="-Q" type="integer" min="0" value="30" label="Minimum base quality" help="Minimum base quality of bases used for genotyping."/>
@@ -85,8 +93,12 @@ samtools mpileup -B --ignore-RG
             <param name="min_base_quality" value="0"/>
             <output name="output_geno" ftype="tabular">
                 <assert_contents>
+                    <!-- deterministic output verified against the v1.6.0.0
+                         release binary: SNP1=2, SNP2=9 (no data), SNP3=0 -->
                     <has_line line="2"/>
-                    <has_text text="9"/>
+                    <has_line line="9"/>
+                    <has_line line="0"/>
+                    <has_n_lines n="3"/>
                 </assert_contents>
             </output>
             <output name="output_snp" ftype="tabular">
@@ -97,7 +109,7 @@ samtools mpileup -B --ignore-RG
             </output>
             <output name="output_ind" ftype="tabular">
                 <assert_contents>
-                    <has_text text="test"/>
+                    <has_line line="test&#9;U&#9;Unknown"/>
                 </assert_contents>
             </output>
         </test>
@@ -114,13 +126,18 @@ samtools mpileup -B --ignore-RG
             <param name="min_base_quality" value="0"/>
             <output name="output_geno" ftype="tabular">
                 <assert_contents>
+                    <!-- deterministic output verified against the v1.6.0.0
+                         release binary: only SNP3 (transversion) survives the
+                         transitions filter -->
                     <has_line line="9"/>
+                    <has_n_lines n="1"/>
                 </assert_contents>
             </output>
             <output name="output_snp" ftype="tabular">
                 <assert_contents>
                     <has_text text="SNP3"/>
                     <not_has_text text="SNP1"/>
+                    <not_has_text text="SNP2"/>
                 </assert_contents>
             </output>
         </test>
@@ -148,19 +165,27 @@ of the two SNP-file alleles are removed (tri-allelic filtering).
 **Transitions handling**
 
 For ancient DNA, C&gt;T / G&gt;A transitions carry the cytosine-deamination signal; the transitions options allow
-marking them missing or skipping them entirely.
+marking them missing or skipping them entirely. *SingleStrandMode* enables handling of single-stranded library
+preparation data; upstream it is mutually exclusive with the transition filters, so it is offered as a choice of
+the same control.
 
 **Inputs**
 
 * One or more coordinate-sorted BAM files, the reference FASTA, and the SNP positions in EIGENSTRAT ``.snp``
   format.
 * Optional BED file to restrict the pileup to specific regions (e.g. the 1240K capture panel).
+* The SNP file and the pileup must both be ordered by chromosome and position (pileupCaller aborts otherwise),
+  and chromosome naming should be consistent with the EIGENSTRAT datasets the output will later be merged with
+  (a ``chr`` prefix prevents merging with datasets named ``1, 2, ...``).
 
 **Outputs**
 
-* **Genotypes (geno)** - one character per site and sample (0/1 alternate, 2 reference, 9 missing).
+* **Genotypes (geno)** - one character per site and sample, following the EIGENSTRAT convention: 0 = homozygous
+  for the alternative allele, 1 = heterozygous, 2 = homozygous for the reference allele, 9 = missing (note that
+  0/2 are the opposite of the intuitive 0 = reference; haploid calls are written as 0 or 2).
 * **SNP positions (snp)** - the SNP file used.
-* **Sample names (ind)** - one line per sample.
+* **Sample names (ind)** - one line per sample with three columns: sample name, sex (U = unspecified), and
+  population label (set via *Sample population name*; ADMIXTOOLS reads it for grouping and merges).
 
     ]]></help>
     <citations>
