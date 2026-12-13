@@ -13,9 +13,7 @@
         </xml>
     </macros>
     <expand macro="bio_tools"/>
-    <expand macro="requirements">
-        <requirement type="package" version="3.0.8">loompy</requirement>
-    </expand>
+    <expand macro="requirements"/>
     <expand macro="version_command"/>
     <command detect_errors="exit_code"><![CDATA[
 #if $in.adata_format == 'mtx'
@@ -44,16 +42,7 @@
     <configfiles>
         <configfile name="script_file"><![CDATA[
 @CMD_imports@
-#if $in.adata_format == 'loom'
-adata = ad.io.read_loom(
-    '$in.input',
-    sparse=$in.sparse,
-    cleanup=$in.cleanup,
-    X_name='$in.x_name',
-    obs_names='$in.obs_names',
-    var_names='$in.var_names')
-
-#else if $in.adata_format == 'tabular'
+#if $in.adata_format == 'tabular'
     #set delimiter=$in.input.metadata.delimiter
     #if $delimiter != ','
         #set delimiter='\\t'
@@ -68,14 +57,14 @@ adata.X = csr_matrix(adata.X)
 
 #else if $in.adata_format == '10x_h5'
 import scanpy as sc
-adata = sc.read_10x_h5('$in.input')
+adata = sc.io.read_10x_h5('$in.input')
 
 #else if $in.adata_format == 'mtx'
     #if $in.tenx.use == 'no'
 adata = ad.io.read_mtx(filename='$in.matrix')
     #else
 import scanpy as sc
-adata = sc.read_10x_mtx(
+adata = sc.io.read_10x_mtx(
     'mtx',
     var_names='$in.tenx.var_names',
     make_unique=$in.tenx.make_unique,
@@ -111,28 +100,19 @@ adata.obs = obs
 adata.var = var
 
 #end if
-adata.write_h5ad('anndata.h5ad', compression='gzip')
+adata.write_h5ad('anndata.h5ad', compression='gzip', compat='$compat')
 print(adata)
 ]]></configfile>
     </configfiles>
     <inputs>
         <conditional name="in">
             <param name="adata_format" type="select" label="Create annadata from">
-                <option value="loom">Loom data</option>
                 <option value="tabular">Tabular, CSV, TSV</option>
                 <option value="10x_h5">H5 format from Cell ranger or not</option>
                 <option value="mtx">Matrix Market (mtx), from Cell ranger or not</option>
                 <option value="umi_tools">UMI tools count matrix</option>
                 <option value="custom">custom (with annotated cells and genes tables)</option>
             </param>
-            <when value="loom">
-                <param name="input" type="data" format="loom" label="Annotated data matrix"/>
-                <param name="sparse" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Is the data matrix to read sparse?"/>
-                <param name="cleanup" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Cleanup?"/>
-                <param name="x_name" type="text" value="spliced" label="X_name"/>
-                <param name="obs_names" type="text" value="CellID" label="obs_names"/>
-                <param name="var_names" type="text" value="Gene" label="var_names"/>
-            </when>
             <when value="tabular">
                 <param name="input" type="data" format="tabular,csv,tsv" label="Annotated data matrix"/>
                 <param name="first_column_names" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Does the first column store the row names?"/>
@@ -170,40 +150,12 @@ print(adata)
                 <param name="var_header" type="boolean" truevalue="0" falsevalue="None" checked="true" label="Does the genes table have a header line?"/>
             </when>
         </conditional>
+        <expand macro="param_write_compat"/>
     </inputs>
     <outputs>
         <data name="anndata" format="h5ad" from_work_dir="anndata.h5ad" label="Anndata import on ${on_string}"/>
     </outputs>
     <tests>
-        <test expect_num_outputs="1">
-            <conditional name="in">
-                <param name="adata_format" value="loom"/>
-                <param name="input" ftype="loom" value="krumsiek11.loom"/>
-                <param name="sparse" value="True"/>
-                <param name="cleanup" value="False"/>
-                <param name="x_name" value="spliced"/>
-                <param name="obs_names" value="CellID"/>
-                <param name="var_names" value="Gene"/>
-            </conditional>
-            <assert_stderr>
-                <has_text text="deprecated"/>
-            </assert_stderr>
-            <assert_stdout>
-                <has_text_matching expression="ad.io.read_loom"/>
-                <has_text_matching expression="sparse=True"/>
-                <has_text_matching expression="cleanup=False"/>
-                <has_text_matching expression="X_name='spliced'"/>
-                <has_text_matching expression="obs_names='CellID'"/>
-                <has_text_matching expression="var_names='Gene'"/>
-            </assert_stdout>
-            <output name="anndata" ftype="h5ad">
-                <assert_contents>
-                    <has_h5_keys keys="obs/cell_type"/>
-                    <has_h5_keys keys="obs/obs_names"/>
-                    <has_h5_keys keys="var/var_names"/>
-                </assert_contents>
-            </output>
-        </test>
         <test expect_num_outputs="1">
             <conditional name="in">
                 <param name="adata_format" value="tabular"/>
@@ -374,6 +326,27 @@ print(adata)
                 </assert_contents>
             </output>
         </test>
+        <test expect_num_outputs="1">
+            <!-- tabular import with compat=0.14 -->
+            <conditional name="in">
+                <param name="adata_format" value="tabular"/>
+                <param name="input" value="adata.csv"/>
+                <param name="first_column_names" value="true"/>
+            </conditional>
+            <param name="compat" value="0.14"/>
+            <assert_stderr>
+                <not_has_text text="deprecated"/>
+            </assert_stderr>
+            <assert_stdout>
+                <has_text text="compat='0.14'"/>
+                <has_text_matching expression="3 × 2"/>
+            </assert_stdout>
+            <output name="anndata" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="obs/columns,var/columns"/>
+                </assert_contents>
+            </output>
+        </test>
     </tests>
     <help><![CDATA[
 
@@ -381,10 +354,15 @@ print(adata)
 
 This tool creates an AnnData from several input types:
 
-- Loom (`read_loom method <https://anndata.scverse.org/en/stable/generated/anndata.io.read_loom.html>`__)
 - Tabular (`read_csv method <https://anndata.scverse.org/en/stable/generated/anndata.io.read_csv.html>`__)
+- 10x Genomics HDF5 (`read_10x_h5 method <https://scanpy.readthedocs.io/en/stable/generated/scanpy.io.read_10x_h5.html>`__)
 - Matrix Market (mtx), from Cell ranger or not (`read_mtx method <https://anndata.scverse.org/en/stable/generated/anndata.io.read_mtx.html>`__)
 - UMI tools (`read_umi_tools method <https://anndata.scverse.org/en/stable/generated/anndata.io.read_umi_tools.html>`__)
+- Custom (Matrix Market `.mtx` with annotated `obs` and `var` tables)
+
+.. class:: infomark
+
+    Loom import (`read_loom`) was removed in AnnData 0.14.0. Use an earlier version of this tool to convert legacy `.loom` files to `.h5ad`.
 
 @HELP@
     ]]></help>

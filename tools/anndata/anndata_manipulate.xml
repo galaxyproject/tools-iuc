@@ -62,30 +62,32 @@ adata.var_names_make_unique(join='$manipulate.join')
 adata.obs_names_make_unique(join='$manipulate.join')
 
 #else if $manipulate.function == 'rename_categories'
+from collections.abc import Mapping
+import numpy as np
     #set $categories = [x.strip() for x in str($manipulate.categories).split(',')]
     #if $manipulate.update_key.new_key == 'no':
-adata.rename_categories(
-    key='$manipulate.key',
-    categories=$categories)
+target_key = '$manipulate.key'
     #else
+target_key = '$manipulate.update_key.key_name'
+    #end if
 if '$manipulate.key' in adata.obs:
     print("changing key in obs")
-    adata.obs['$manipulate.key_name'] = adata.obs['$manipulate.key']
-    adata.rename_categories(
-        key='$manipulate.key_name',
-        categories=$categories)
+    old_categories = adata.obs['$manipulate.key'].cat.categories.tolist()
+    adata.obs[target_key] = adata.obs['$manipulate.key'].cat.rename_categories($categories)
 elif '$manipulate.key' in adata.var:
     print("changing key in var")
-    adata.var['$manipulate.key_name'] = adata.var['$manipulate.key']
-    adata.rename_categories(
-        key='$manipulate.key_name',
-        categories=$categories)
+    old_categories = adata.var['$manipulate.key'].cat.categories.tolist()
+    adata.var[target_key] = adata.var['$manipulate.key'].cat.rename_categories($categories)
 else:
-    print("chanigng key in uns")
-    adata.uns['$manipulate.key_name'] = adata.uns['$manipulate.key']
-    adata.rename_categories(
-        key='$manipulate.key_name',
-        categories=$categories)
+    raise ValueError("Key '$manipulate.key' is neither in .obs nor in .var.")
+    #if $manipulate.update_key.new_key == 'no':
+for k1, v1 in adata.uns.items():
+    if not (isinstance(v1, Mapping) and 'params' in v1 and 'groupby' in v1['params'] and v1['params']['groupby'] == '$manipulate.key'):
+        continue
+    for k2, v2 in v1.items():
+        if isinstance(v2, np.ndarray) and v2.dtype.names is not None:
+            if list(v2.dtype.names) == old_categories:
+                adata.uns[k1][k2].dtype.names = $categories
     #end if
 
 #else if $manipulate.function == 'remove_keys'
@@ -151,7 +153,7 @@ res_dir = "output_split"
 os.makedirs(res_dir, exist_ok=True)
 for s,field_value in enumerate(adata.obs["${manipulate.key}"].unique()):
     ad_s = adata[adata.obs["${manipulate.key}"] == field_value].copy()
-    ad_s.write_h5ad(f"{res_dir}/${manipulate.key}_{s}.h5ad", compression='gzip')
+    ad_s.write_h5ad(f"{res_dir}/${manipulate.key}_{s}.h5ad", compression='gzip', compat='$compat')
 
 #else if $manipulate.function == 'copy_obs'
 source_adata = ad.read_h5ad('$source_adata', backed='r')
@@ -346,7 +348,7 @@ print("One-hot encoded var_names:", list(adata.var_names))
 #end if
 
 #if $manipulate.function != 'split_on_obs'
-adata.write_h5ad('anndata.h5ad', compression='gzip')
+adata.write_h5ad('anndata.h5ad', compression='gzip', compat='$compat')
 print(adata)
 #end if
 
@@ -637,6 +639,7 @@ print(adata)
                 <param name="keep_uns" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Copy uns to output AnnData?"/>
             </when>
         </conditional>
+        <expand macro="param_write_compat"/>
     </inputs>
     <outputs>
         <data name="anndata" format="h5ad" from_work_dir="anndata.h5ad" label="${tool.name} (${manipulate.function}) on ${on_string}">
@@ -734,9 +737,8 @@ print(adata)
                 <not_has_text text="deprecated"/>
             </assert_stderr>
             <assert_stdout>
-                <has_text_matching expression="adata.rename_categories"/>
-                <has_text_matching expression="key='cell_type'"/>
-                <has_text_matching expression="categories=\['ery', 'mk', 'mo', 'progenitor'\]"/>
+                <has_text_matching expression="target_key = 'cell_type'"/>
+                <has_text_matching expression="cat.rename_categories\(\['ery', 'mk', 'mo', 'progenitor'\]\)"/>
                 <has_text_matching expression="500 × 11"/>
             </assert_stdout>
             <output name="anndata" ftype="h5ad">
@@ -944,9 +946,8 @@ print(adata)
                 <not_has_text text="deprecated"/>
             </assert_stderr>
             <assert_stdout>
-                <has_text_matching expression="adata.rename_categories"/>
-                <has_text_matching expression="key='new_cell_type'"/>
-                <has_text_matching expression="categories=\['ery', 'mk', 'mo', 'progenitor'\]"/>
+                <has_text_matching expression="target_key = 'new_cell_type'"/>
+                <has_text_matching expression="cat.rename_categories\(\['ery', 'mk', 'mo', 'progenitor'\]\)"/>
                 <has_text_matching expression="changing key in obs"/>
                 <has_text_matching expression="500 × 11"/>
             </assert_stdout>
@@ -1354,6 +1355,30 @@ print(adata)
             <output name="anndata" ftype="h5ad">
                 <assert_contents>
                     <has_h5_keys keys="obs/paul15_clusters,obsm/X_umap,obsm/X_pca,obsp/connectivities"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <!-- test 29 compat=0.14 with forward slash in obs column name -->
+            <param name="input" value="krumsiek11.h5ad"/>
+            <conditional name="manipulate">
+                <param name="function" value="rename_obs"/>
+                <param name="from_obs" value="cell_type"/>
+                <param name="to_obs" value="cell/type"/>
+                <param name="keep_original" value="false"/>
+            </conditional>
+            <param name="compat" value="0.14"/>
+            <assert_stderr>
+                <not_has_text text="deprecated"/>
+            </assert_stderr>
+            <assert_stdout>
+                <has_text text="compat='0.14'"/>
+                <has_text text="cell/type"/>
+                <has_text_matching expression="500 × 11"/>
+            </assert_stdout>
+            <output name="anndata" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="obs/columns,obs/column_0,obs/column_1"/>
                 </assert_contents>
             </output>
         </test>
