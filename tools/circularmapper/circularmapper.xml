@@ -20,12 +20,21 @@
         <regex match="Exception" source="stderr" level="fatal" description="realignsamfile reported an error but exited 0"/>
     </stdio>
     <command detect_errors="exit_code"><![CDATA[
-ln -s '$elongated_fasta' elongated.fa &&
+#if $elongated_fasta.is_of_type('fasta.gz'):
+    gzip -cd '$elongated_fasta' > elongated.fa &&
+#else:
+    ln -s '$elongated_fasta' elongated.fa &&
+#end if
 ## realignsamfile derives the ids filename from its -r argument as
 ## <reference>_<elongation>_elongated, so the ids input must be symlinked
 ## under that exact name next to original.fa
 ln -s '$elongated_ids' 'original.fa_${elongation}_elongated' &&
-ln -s '$reference' original.fa &&
+#if $reference.is_of_type('fasta.gz'):
+    gzip -cd '$reference' > original.fa &&
+#else:
+    ln -s '$reference' original.fa &&
+#end if
+samtools faidx original.fa &&
 bwa index elongated.fa &&
 #set $pu_tag = ''
 #if str($pu):
@@ -50,7 +59,8 @@ bwa index elongated.fa &&
     #if $filter:
         -f true -x true
     #end if
-&& samtools sort -@ "\${GALAXY_SLOTS:-1}" mapped_realigned.bam -O bam -o '$output_bam'
+&& samtools sort -@ "\${GALAXY_SLOTS:-1}" mapped_realigned.bam -O bam -o sorted.bam
+&& samtools calmd -b sorted.bam original.fa > '$output_bam'
     ]]></command>
     <inputs>
         <conditional name="read_type">
@@ -66,9 +76,9 @@ bwa index elongated.fa &&
                 <param name="reads2" type="data" format="fastqsanger,fastqsanger.gz" label="Reverse (R2) FASTQ reads"/>
             </when>
         </conditional>
-        <param name="elongated_fasta" type="data" format="fasta" label="Elongated reference FASTA" help="The elongated reference produced by the CircularGenerator tool, already indexed here with bwa index."/>
+        <param name="elongated_fasta" type="data" format="fasta,fasta.gz" label="Elongated reference FASTA" help="The elongated reference produced by the CircularGenerator tool, already indexed here with bwa index."/>
         <param name="elongated_ids" type="data" format="tabular" label="Elongated sequence identifiers" help="The list of elongated sequence names produced by the CircularGenerator tool."/>
-        <param name="reference" type="data" format="fasta" label="Original reference FASTA" help="The unmodified reference genome the elongated reference was derived from; the realignment step projects the alignments back onto it."/>
+        <param name="reference" type="data" format="fasta,fasta.gz" label="Original reference FASTA" help="The unmodified reference genome the elongated reference was derived from; the realignment step projects the alignments back onto it."/>
         <param name="elongation" type="integer" min="1" value="500" label="Elongation factor" help="Must match the elongation factor used by the CircularGenerator tool to produce the elongated reference."/>
         <param name="sample_name" type="text" value="Sample" label="Sample name (SM read group tag)" help="Also used for the read group ID.">
             <sanitizer invalid_char="">
@@ -199,8 +209,23 @@ bwa index elongated.fa &&
                 </assert_contents>
             </output>
         </test>
+        <test expect_num_outputs="1">
+            <conditional name="read_type">
+                <param name="read_type" value="single"/>
+                <param name="reads" value="mt_junction.fastq" ftype="fastqsanger"/>
+            </conditional>
+            <param name="elongated_fasta" value="circularmapper-elongated.fa.gz" ftype="fasta.gz"/>
+            <param name="elongated_ids" value="circularmapper-elongated.ids" ftype="tabular"/>
+            <param name="reference" value="circularmapper-ref.fa.gz" ftype="fasta.gz"/>
+            <param name="elongation" value="5"/>
+            <param name="sample_name" value="test"/>
+            <param name="library_name" value="lib1"/>
+            <!-- The read splits into 45M5S at position 356 and 45S5M at position 1;
+                 MD/NM tags must describe the two projected alignments. -->
+            <output name="output_bam" file="circularmapper-junction.bam" ftype="bam"/>
+        </test>
     </tests>
-    <help><![CDATA[
+    <help format="restructuredtext"><![CDATA[
 **What it does**
 
 CircularMapper maps sequencing reads against an *elongated* reference and projects the alignments back onto the
@@ -221,7 +246,8 @@ reference.
    optionally reads that did not map to the circularised sequences are filtered out (the nf-core/eager
    *circularfilter* option). Filtering also removes the ``@SQ`` entries of non-circular sequences from the
    output header, so the header then lists only the circularised sequences.
-5. ``samtools sort`` produces the coordinate-sorted output BAM.
+5. ``samtools sort`` sorts the projected alignments by coordinate, and ``samtools calmd`` recomputes MD/NM tags
+   against the original reference. This repairs the tags of reads split across the circular junction.
 
 **Inputs**
 
@@ -239,4 +265,7 @@ A coordinate-sorted, indexed BAM mapped against the original reference.
              previously cited 10.1186/s13059-018-1571-2 does not exist -->
         <citation type="doi">10.1186/s13059-016-0918-z</citation>
     </citations>
+    <creator>
+        <person givenName="Björn" familyName="Grüning" url="https://github.com/bgruening"/>
+    </creator>
 </tool>
