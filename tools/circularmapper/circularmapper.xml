@@ -8,24 +8,40 @@
     <requirements>
         <requirement type="package" version="@TOOL_VERSION@">circularmapper</requirement>
         <requirement type="package" version="0.7.17">bwa</requirement>
+        <!-- samtools must stay on 1.21: the co-solve with circularmapper 1.93.5 +
+             bwa 0.7.17 fails for samtools >= 1.22 (htslib/libzlib conflict) -->
         <requirement type="package" version="1.21">samtools</requirement>
     </requirements>
+    <!-- realignsamfile prints exceptions to stderr but exits 0 (e.g. when the
+         elongated-ids file is missing it "succeeds" without projecting and the
+         downstream sort still passes), so exit-code detection alone is not
+         sufficient here -->
+    <stdio>
+        <regex match="Exception" source="stderr" level="fatal" description="realignsamfile reported an error but exited 0"/>
+    </stdio>
     <command detect_errors="exit_code"><![CDATA[
 ln -s '$elongated_fasta' elongated.fa &&
-ln -s '$elongated_ids' elongated.list_elongated &&
+## realignsamfile derives the ids filename from its -r argument as
+## <reference>_<elongation>_elongated, so the ids input must be symlinked
+## under that exact name next to original.fa
+ln -s '$elongated_ids' 'original.fa_${elongation}_elongated' &&
 ln -s '$reference' original.fa &&
 bwa index elongated.fa &&
+#set $pu_tag = ''
+#if str($pu):
+    #set $pu_tag = '\\tPU:' + str($pu)
+#end if
 
 #if str($read_type.read_type) == 'paired':
     ln -s '$read_type.reads1' r1.fastq &&
     ln -s '$read_type.reads2' r2.fastq &&
     bwa aln -t "\${GALAXY_SLOTS:-1}" elongated.fa r1.fastq -n $aln_n -l $aln_l -k $aln_k -f r1.sai &&
     bwa aln -t "\${GALAXY_SLOTS:-1}" elongated.fa r2.fastq -n $aln_n -l $aln_l -k $aln_k -f r2.sai &&
-    bwa sampe -r '@RG\tID:ILLUMINA-${sample_name}_${library_name}\tSM:${sample_name}\tLB:${library_name}\tPL:${platform}${pu}' elongated.fa r1.sai r2.sai r1.fastq r2.fastq > mapped.sam 2> bwa.log
+    bwa sampe -r '@RG\tID:ILLUMINA-${sample_name}_${library_name}\tSM:${sample_name}\tLB:${library_name}\tPL:${platform}${pu_tag}' elongated.fa r1.sai r2.sai r1.fastq r2.fastq > mapped.sam
 #else:
     ln -s '$read_type.reads' r1.fastq &&
     bwa aln -t "\${GALAXY_SLOTS:-1}" elongated.fa r1.fastq -n $aln_n -l $aln_l -k $aln_k -f r1.sai &&
-    bwa samse -r '@RG\tID:ILLUMINA-${sample_name}_${library_name}\tSM:${sample_name}\tLB:${library_name}\tPL:${platform}${pu}' elongated.fa r1.sai r1.fastq > mapped.sam 2> bwa.log
+    bwa samse -r '@RG\tID:ILLUMINA-${sample_name}_${library_name}\tSM:${sample_name}\tLB:${library_name}\tPL:${platform}${pu_tag}' elongated.fa r1.sai r1.fastq > mapped.sam
 #end if
 && realignsamfile -Xmx"\${GALAXY_MEMORY_MB:-1024}m"
     -e $elongation
@@ -107,9 +123,14 @@ bwa index elongated.fa &&
             <param name="elongation" value="5"/>
             <param name="sample_name" value="test"/>
             <param name="library_name" value="lib1"/>
-            <output name="output_bam" ftype="bam">
+            <output name="output_bam" ftype="bam" decompress="true">
                 <assert_contents>
-                    <has_size value="460" delta="200"/>
+                    <!-- realignsamfile must project onto the original reference:
+                         an unprojected run keeps the elongated header (LN:405)
+                         and passes every size check -->
+                    <has_text text="@SQ&#9;SN:MT&#9;LN:400"/>
+                    <has_text text="@RG&#9;ID:ILLUMINA-test_lib1&#9;SM:test&#9;LB:lib1&#9;PL:illumina"/>
+                    <has_text text="MT_read1"/>
                 </assert_contents>
             </output>
         </test>
@@ -125,9 +146,12 @@ bwa index elongated.fa &&
             <param name="elongation" value="5"/>
             <param name="sample_name" value="test"/>
             <param name="library_name" value="lib1"/>
-            <output name="output_bam" ftype="bam">
+            <output name="output_bam" ftype="bam" decompress="true">
                 <assert_contents>
-                    <has_size value="539" delta="250"/>
+                    <has_text text="@SQ&#9;SN:MT&#9;LN:400"/>
+                    <has_text text="@SQ&#9;SN:chr1&#9;LN:1600"/>
+                    <has_text text="@RG&#9;ID:ILLUMINA-test_lib1&#9;SM:test&#9;LB:lib1&#9;PL:illumina"/>
+                    <has_text text="MT_pair"/>
                 </assert_contents>
             </output>
         </test>
@@ -143,9 +167,35 @@ bwa index elongated.fa &&
             <param name="sample_name" value="test"/>
             <param name="library_name" value="lib1"/>
             <param name="filter" value="true"/>
-            <output name="output_bam" ftype="bam">
+            <output name="output_bam" ftype="bam" decompress="true">
                 <assert_contents>
-                    <has_size value="480" delta="250"/>
+                    <!-- circularfilter semantics: the non-circular read is removed
+                         and chr1's @SQ entry is dropped from the header, while the
+                         circular MT entry is kept (the output is header-only here) -->
+                    <has_text text="@SQ&#9;SN:MT&#9;LN:400"/>
+                    <not_has_text text="SN:chr1"/>
+                    <not_has_text text="chr1_read1"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="read_type">
+                <param name="read_type" value="single"/>
+                <param name="reads" value="mt_read.fastq" ftype="fastqsanger"/>
+            </conditional>
+            <param name="elongated_fasta" value="circularmapper-elongated.fa" ftype="fasta"/>
+            <param name="elongated_ids" value="circularmapper-elongated.ids" ftype="tabular"/>
+            <param name="reference" value="circularmapper-ref.fa" ftype="fasta"/>
+            <param name="elongation" value="5"/>
+            <param name="sample_name" value="test"/>
+            <param name="library_name" value="lib1"/>
+            <param name="pu" value="run1.lane1"/>
+            <output name="output_bam" ftype="bam" decompress="true">
+                <assert_contents>
+                    <!-- PU must become its own tag, not be concatenated into PL
+                         (which rendered PL:illuminarun1.lane1 before) -->
+                    <has_text text="@RG&#9;ID:ILLUMINA-test_lib1&#9;SM:test&#9;LB:lib1&#9;PL:illumina&#9;PU:run1.lane1"/>
+                    <not_has_text text="illuminarun1"/>
                 </assert_contents>
             </output>
         </test>
@@ -169,7 +219,8 @@ reference.
    and platform parameters.
 4. ``realignsamfile`` projects the alignments from the elongated reference back onto the original reference;
    optionally reads that did not map to the circularised sequences are filtered out (the nf-core/eager
-   *circularfilter* option).
+   *circularfilter* option). Filtering also removes the ``@SQ`` entries of non-circular sequences from the
+   output header, so the header then lists only the circularised sequences.
 5. ``samtools sort`` produces the coordinate-sorted output BAM.
 
 **Inputs**
@@ -184,6 +235,8 @@ A coordinate-sorted, indexed BAM mapped against the original reference.
 
     ]]></help>
     <citations>
-        <citation type="doi">10.1186/s13059-018-1571-2</citation>
+        <!-- Peltzer et al. 2016, EAGER (describes the CircularMapper workflow); the
+             previously cited 10.1186/s13059-018-1571-2 does not exist -->
+        <citation type="doi">10.1186/s13059-016-0918-z</citation>
     </citations>
 </tool>
