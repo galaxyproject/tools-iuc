@@ -30,28 +30,27 @@ Scanpy
     `filter_marker` | Filter markers from count matrix and marker list
     `pp.scrublet` | Predict doublets
 
-3. Normalize (`normalize.xml`)
+3. Normalize (`scanpy_normalize.xml`)
 
     Methods | Description
     --- | ---
     `pp.normalize_total` | Normalize counts per cell
+    `pp.normalize_shifted_clr` | Shifted centered log-ratio normalization
     `experimental.pp.normalize_pearson_residuals` | Analytic Pearson residual normalization
     `normalize_by_obs` | Normalize counts by an observation column (e.g. cell area)
     `pp.recipe_zheng17` | Normalization and filtering as of [Zheng17]
-    `pp.recipe_weinreb17` | Normalization and filtering as of [Weinreb17]
+    `pp.recipe_weinreb17` | Normalization and filtering as of [Weinreb17] (deprecated in Scanpy 1.13)
     `pp.recipe_seurat` | Normalization and filtering as of Seurat [Satija15]
-    `external.pp.magic` | Denoising using Markov Affinity-based Graph Imputation of Cells (MAGIC) API
 
-4. Remove confounders (`remove_confounder.xml`)
+4. Remove confounders (`scanpy_remove_confounders.xml`)
 
     Methods | Description
     --- | ---
-   `pp.regress_out` | Regress out unwanted sources of variation
-   <!-- `pp.mnn_correct` | Correct batch effects by matching mutual nearest neighbors -->
-   `pp.combat` | ComBat function for batch effect correction
-    `external.pp.bbknn` | Batch effect removal with Batch balanced KNN (BBKNN)
-    `external.pp.harmony_integrate` | Integrate multiple single-cell experiments with Harmony
-    `external.pp.scanorama_integrate` | Integrate multiple single-cell experiments with Scanorama
+    `pp.regress_out` | Regress out unwanted sources of variation
+    `pp.combat` | ComBat function for batch effect correction
+    `pp.bbknn` | Batch effect removal with built-in Batch balanced KNN (BBKNN)
+    `pp.harmony_integrate` | Integrate multiple single-cell experiments with built-in Harmony (Harmony 2 / Harmony 1)
+    `external.pp.scanorama_integrate` | Integrate multiple single-cell experiments with Scanorama (deprecated in Scanpy 1.13)
 
 5. Clustering, embedding and trajectory inference (`cluster_reduce_dimension.xml`)
 

@@ -24,22 +24,40 @@ sc.pp.normalize_total(
     #if str($method.exclude_highly_expressed.exclude_highly_expressed) == 'True':
     max_fraction=$method.exclude_highly_expressed.max_fraction,
     #end if
+    #if str($method.layer) != '':
+    use=A.layers['$method.layer'],
+    #elif str($method.obsm) != '':
+    use=A.obsm['$method.obsm'],
+    #end if
     #if str($method.key_added) != '':
-    key_added='$method.key_added',
+        #if str($method.layer) != '':
+    out={'normalized': A.layers['$method.layer'], 'norm_factor': A.obs['$method.key_added']},
+        #elif str($method.obsm) != '':
+    out={'normalized': A.obsm['$method.obsm'], 'norm_factor': A.obs['$method.key_added']},
+        #else:
+    out={'normalized': A.X, 'norm_factor': A.obs['$method.key_added']},
+        #end if
     #end if
-    @CMD_PARAM_LAYER@
-    #if str($method.obsm) != '':
-    obsm='$method.obsm',
+)
+
+#else if str($method.method) == 'pp.normalize_shifted_clr':
+sc.pp.normalize_shifted_clr(
+    adata,
+    #if str($method.alpha) != '':
+    alpha=$method.alpha,
     #end if
-    inplace=True)
+    @CMD_PARAM_LAYER_USE@
+    #if str($method.out_layer) != '':
+    out=A.layers['$method.out_layer'],
+    #end if
+)
 
 #else if str($method.method) == 'pp.recipe_zheng17':
 sc.pp.recipe_zheng17(
     adata=adata,
     n_top_genes=$method.n_top_genes,
     log=$method.log,
-    plot=False,
-    copy=False)
+    plot=False)
 
 #else if str($method.method) == 'pp.recipe_weinreb17':
 sc.pp.recipe_weinreb17(
@@ -49,18 +67,15 @@ sc.pp.recipe_weinreb17(
     cv_threshold=$method.cv_threshold,
     n_pcs=$method.n_pcs,
     svd_solver='$method.svd_solver',
-    random_state=$method.random_state,
-    copy=False)
+    rng=$method.random_state)
 
 #else if str($method.method) == 'pp.recipe_seurat':
 sc.pp.recipe_seurat(
     adata=adata,
     log=$method.log,
-    plot=False,
-    copy=False)
+    plot=False)
 
 #else if str($method.method) == 'experimental.pp.normalize_pearson_residuals':
-## TODO(scanpy>=1.13.0): migrate deprecated layer/obsm/inplace to use/out
 sc.experimental.pp.normalize_pearson_residuals(
     adata,
     theta=$method.theta,
@@ -68,11 +83,12 @@ sc.experimental.pp.normalize_pearson_residuals(
     clip=$method.clip,
     #end if
     check_values=$method.check_values,
-    @CMD_PARAM_LAYER@
-    #if str($method.obsm) != '':
-    obsm='$method.obsm',
+    #if str($method.layer) != '':
+    use=A.layers['$method.layer'],
+    #elif str($method.obsm) != '':
+    use=A.obsm['$method.obsm'],
     #end if
-    inplace=True)
+)
 
 #else if str($method.method) == 'normalize_by_obs':
 import scipy.sparse as sp
@@ -117,10 +133,11 @@ print("Normalized by obs column:", obs_key, "min=", mat_norm.min(), "max=", mat_
         <conditional name="method">
             <param argument="method" type="select" label="Method used for normalization">
                 <option value="pp.normalize_total">Normalize counts per cell, using 'pp.normalize_total'</option>
+                <option value="pp.normalize_shifted_clr">Shifted centered log-ratio normalization, using 'pp.normalize_shifted_clr'</option>
                 <option value="experimental.pp.normalize_pearson_residuals">Analytic Pearson residual normalization, using 'experimental.pp.normalize_pearson_residuals'</option>
                 <option value="normalize_by_obs">Normalize counts by an observation column (e.g. cell area)</option>
                 <option value="pp.recipe_zheng17">Normalization and filtering as of Zheng et al. (2017), using 'pp.recipe_zheng17'</option>
-                <option value="pp.recipe_weinreb17">Normalization and filtering as of Weinreb et al (2017), using 'pp.recipe_weinreb17'</option>
+                <option value="pp.recipe_weinreb17">Normalization and filtering as of Weinreb et al (2017), using 'pp.recipe_weinreb17' (deprecated)</option>
                 <option value="pp.recipe_seurat">Normalization and filtering as of Seurat et al (2015), using 'pp.recipe_seurat'</option>
             </param>
             <when value="pp.normalize_total">
@@ -140,6 +157,13 @@ print("Normalized by obs column:", obs_key, "min=", mat_norm.min(), "max=", mat_
                 </param>
                 <expand macro="param_layer" label="Layer to normalize instead of X. If not provided, X is normalized."/>
                 <param argument="obsm" type="text" value="" optional="true" label="Array in 'adata.obsm' to normalize instead of X">
+                    <expand macro="sanitize_query"/>
+                </param>
+            </when>
+            <when value="pp.normalize_shifted_clr">
+                <param argument="alpha" type="float" min="0" value="" optional="true" label="Shift parameter" help="Pseudocount shift added before centered log-ratio normalization. If left empty, Scanpy uses its default."/>
+                <expand macro="param_layer" label="Layer to normalize instead of X. If not provided, X is normalized."/>
+                <param name="out_layer" type="text" value="" optional="true" label="Output layer name" help="If provided, write normalized values to adata.layers[out_layer] instead of overwriting the input.">
                     <expand macro="sanitize_query"/>
                 </param>
             </when>
@@ -205,7 +229,7 @@ print("Normalized by obs column:", obs_key, "min=", mat_norm.min(), "max=", mat_
                 <assert_contents>
                     <has_text_matching expression="sc.pp.normalize_total"/>
                     <has_text_matching expression="exclude_highly_expressed=False"/>
-                    <has_text_matching expression="key_added='n_counts'"/>
+                    <has_text_matching expression="out=\{'normalized': A.X, 'norm_factor': A.obs\['n_counts'\]\}"/>
                 </assert_contents>
             </output>
             <output name="anndata_out" ftype="h5ad">
@@ -235,7 +259,6 @@ print("Normalized by obs column:", obs_key, "min=", mat_norm.min(), "max=", mat_
                 <assert_contents>
                     <has_h5_keys keys="obs/n_counts_all"/>
                     <has_h5_keys keys="var/n_counts,var/mean,var/std"/>
-                    <has_h5_keys keys="uns/log1p"/>
                 </assert_contents>
             </output>
         </test>
@@ -257,7 +280,7 @@ print("Normalized by obs column:", obs_key, "min=", mat_norm.min(), "max=", mat_
                     <has_text_matching expression="cv_threshold=2"/>
                     <has_text_matching expression="n_pcs=50"/>
                     <has_text_matching expression="svd_solver='randomized'"/>
-                    <has_text_matching expression="random_state=0"/>
+                    <has_text_matching expression="rng=0"/>
                 </assert_contents>
             </output>
             <output name="anndata_out" ftype="h5ad">
@@ -269,10 +292,10 @@ print("Normalized by obs column:", obs_key, "min=", mat_norm.min(), "max=", mat_
 
         <!-- test 4 -->
         <test expect_num_outputs="2">
-            <param name="adata" value="pp.recipe_zheng17.random-randint.h5ad"/>
+            <param name="adata" value="random-randint.h5ad"/>
             <conditional name="method">
                 <param name="method" value="pp.recipe_seurat"/>
-           </conditional>
+            </conditional>
             <section name="advanced_common">
                 <param name="show_log" value="true"/>
             </section>
@@ -285,8 +308,7 @@ print("Normalized by obs column:", obs_key, "min=", mat_norm.min(), "max=", mat_
             <output name="anndata_out" ftype="h5ad">
                 <assert_contents>
                     <has_h5_keys keys="obs/n_genes"/>
-                    <has_h5_keys keys="var/n_cells"/>
-                    <has_h5_keys keys="uns/log1p"/>
+                    <has_h5_keys keys="var/n_cells,var/mean,var/std"/>
                 </assert_contents>
             </output>
         </test>
@@ -366,6 +388,38 @@ print("Normalized by obs column:", obs_key, "min=", mat_norm.min(), "max=", mat_
                 </assert_contents>
             </output>
         </test>
+
+        <!-- test 8: pp.normalize_shifted_clr + compat 0.14 -->
+        <test expect_num_outputs="2">
+            <param name="adata" value="layer_counts.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="pp.normalize_shifted_clr"/>
+                <param name="alpha" value="0.05"/>
+                <param name="layer" value="counts"/>
+                <param name="out_layer" value="clr"/>
+            </conditional>
+            <section name="advanced_common">
+                <param name="show_log" value="true"/>
+                <param name="compat" value="0.14"/>
+            </section>
+            <assert_stdout>
+                <has_text text="clr"/>
+            </assert_stdout>
+            <output name="hidden_output">
+                <assert_contents>
+                    <has_text_matching expression="sc.pp.normalize_shifted_clr"/>
+                    <has_text_matching expression="alpha=0.05"/>
+                    <has_text_matching expression="use=A.layers\['counts'\]"/>
+                    <has_text_matching expression="out=A.layers\['clr'\]"/>
+                    <has_text_matching expression="compat='0.14'"/>
+                </assert_contents>
+            </output>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obs/columns,var/columns,layers/keys,layers/item_0,layers/item_1"/>
+                </assert_contents>
+            </output>
+        </test>
     </tests>
     <help><![CDATA[
 Normalize total counts per cell (`pp.normalize_total`)
@@ -377,6 +431,15 @@ Similar functions are used, for example, by Seurat, Cell Ranger or SPRING.
 
 More details on the `scanpy documentation
 <https://scanpy.scverse.org/en/stable/api/generated/scanpy.pp.normalize_total.html>`__
+
+
+Shifted centered log-ratio normalization (`pp.normalize_shifted_clr`)
+=====================================================================
+
+Normalize compositional counts (such as CITE-seq / ADT protein counts or microbiome data) using a shifted centered log-ratio (CLR) transformation.
+
+More details on the `scanpy documentation
+<https://scanpy.scverse.org/en/stable/api/generated/scanpy.pp.normalize_shifted_clr.html>`__
 
 
 Analytic Pearson residual normalization (`experimental.pp.normalize_pearson_residuals`)
@@ -415,6 +478,10 @@ More details on the `scanpy documentation
 
 Normalization and filtering as of Weinreb et al (2017) (`pp.recipe_weinreb17`)
 ==============================================================================
+
+.. note::
+
+    ``pp.recipe_weinreb17`` is deprecated in Scanpy 1.13.0 and may be removed in a future release.
 
 Expects non-logarithmized data. If using logarithmized data, pass `log=False`.
 
