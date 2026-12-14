@@ -9,14 +9,14 @@ For synthetic biology (designed sequences) and non-reference assemblies.
 import argparse
 import csv
 import logging
-import os
 import sys
 
 import numpy as np
 import pandas as pd
-from alphagenome.models import dna_client
+from alphagenome.models.v1 import dna_client
+from alphagenome_model import add_model_arguments, create_model, get_api_key, parse_ontology_terms, prepare_local_inputs
 
-__version__ = "0.6.1"
+__version__ = "0.11.0"
 
 OUTPUT_TYPE_MAP = {
     "RNA_SEQ": dna_client.OutputType.RNA_SEQ,
@@ -40,13 +40,6 @@ SEQUENCE_LENGTH_MAP = {
     "512KB": 524_288,
     "1MB": 1_048_576,
 }
-
-
-def create_model(api_key, local_model=False):
-    if local_model:
-        from alphagenome_research.model import dna_model
-        return dna_model.create_from_huggingface("all_folds")
-    return dna_client.create(api_key)
 
 
 def parse_fasta(fasta_path, max_sequences):
@@ -163,6 +156,8 @@ def run(args):
     logging.info("Sequence length: %s", args.sequence_length)
     logging.info("Max sequences: %d", args.max_sequences)
 
+    checkpoint_dir = prepare_local_inputs(args)
+
     if args.test_fixture:
         import json
         with open(args.test_fixture) as f:
@@ -175,17 +170,12 @@ def run(args):
         logging.info("Fixture mode: wrote %d rows to %s", len(fixture_data["rows"]), args.output)
         return
 
-    api_key = args.api_key or os.environ.get("ALPHAGENOME_API_KEY")
-    if not api_key and not args.local_model:
-        logging.error("No API key provided. Set ALPHAGENOME_API_KEY or use --api-key")
-        sys.exit(1)
+    api_key = get_api_key(args)
 
     organism = ORGANISM_MAP[args.organism]
     target_length = SEQUENCE_LENGTH_MAP[args.sequence_length]
     requested_outputs = [OUTPUT_TYPE_MAP[t] for t in args.output_types]
-    ontology_terms = []
-    if args.ontology_terms:
-        ontology_terms = [t.strip() for t in args.ontology_terms.split(",") if t.strip()]
+    ontology_terms = parse_ontology_terms(args.ontology_terms)
 
     sequences = parse_fasta(args.input, args.max_sequences)
     if not sequences:
@@ -194,7 +184,7 @@ def run(args):
     logging.info("Loaded %d sequences", len(sequences))
 
     logging.info("Connecting to AlphaGenome...")
-    model = create_model(api_key, local_model=args.local_model)
+    model = create_model(args, api_key, checkpoint_dir)
     logging.info("Model ready.")
 
     stats = {"total": 0, "predicted": 0, "errors": 0}
@@ -270,7 +260,7 @@ def run(args):
     logging.info("Output: %s", args.output)
 
     if stats["errors"] > 0 and stats["predicted"] == 0:
-        logging.error("All sequences failed. Check API key and network connectivity.")
+        logging.error("All sequences failed; see the errors above.%s", "" if args.checkpoint else " Check API key and network connectivity.")
         sys.exit(1)
 
 
@@ -280,7 +270,7 @@ def parse_arguments():
     )
     parser.add_argument("--input", required=True, help="Input FASTA file")
     parser.add_argument("--output", required=True, help="Output TSV file")
-    parser.add_argument("--api-key", default=None, help="AlphaGenome API key (or set ALPHAGENOME_API_KEY)")
+    add_model_arguments(parser)
     parser.add_argument(
         "--organism", choices=["human", "mouse"], default="human",
     )
@@ -297,7 +287,6 @@ def parse_arguments():
         "--output-mode", choices=["summary", "binned"], default="summary",
     )
     parser.add_argument("--bin-size", type=int, default=128)
-    parser.add_argument("--local-model", action="store_true")
     parser.add_argument("--test-fixture", default=None,
                         help="Test fixture JSON for CI testing (bypasses API)")
     parser.add_argument("--verbose", action="store_true")
