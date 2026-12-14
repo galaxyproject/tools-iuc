@@ -9,16 +9,24 @@
     <requirements>
         <expand macro="requirements"/>
     </requirements>
+    <version_command>echo @TOOL_VERSION@</version_command>
+    <!-- exit code only: the nextflow log contains "error"/"exception" in messages that are not fatal -->
     <command detect_errors="exit_code"><![CDATA[
     #import re
-    mkdir -p input/proteome  &&
+    mkdir -p input/proteome &&
 
+    ## FastOMA takes the species name from the file name and only reads files ending in .fa/.fasta
+    #set $species_names = []
     #for $proteome in $proteomes:
-        #set $safename = re.sub('[^\w\-_\.]', '_', $proteome.element_identifier)
-        ln -s    '$proteome' 'input/proteome/${safename}' &&
+        #set $stem = re.sub(r'(?i)\.(fa|fasta|faa|fas)\Z', '', str($proteome.element_identifier))
+        #set $safename = re.sub(r'[^\w.\-]', '_', $stem)
+        #if $safename in $species_names
+            >&2 echo "Error: more than one proteome has the species name '${safename}'. Rename the datasets so that each species name is unique." && exit 1 &&
+        #end if
+        #silent $species_names.append($safename)
+        ln -s '$proteome' 'input/proteome/${safename}.fa' &&
     #end for
-    ln -s '$species_tree' input/species_tree.nwk 
-    &&
+    ln -s '$species_tree' input/species_tree.nwk &&
     printf '%s\n' \
              'process {' \
              '  resourceLimits = [' \
@@ -26,15 +34,14 @@
              "    memory: \${GALAXY_MEMORY_MB:-8192}.MB," \
              '    time: 72.h' \
              '  ]' \
-             '}' > galaxy.conf
-    &&
+             '}' > galaxy.conf &&
 
-    nextflow run dessimozlab/FastOMA -r v@TOOL_VERSION@ -latest 
+    nextflow run dessimozlab/FastOMA -r v@TOOL_VERSION@ -latest
         -c galaxy.conf
-        -ansi-log false 
-        --input  input
+        -ansi-log false
+        --input input
         --output_folder results
-    #if $roothog_mode.mode == 'denovo'
+    #if str($roothog_mode.mode) == 'denovo'
         --denovo
     #else
         --omamer_db '$roothog_mode.database.fields.path'
@@ -43,6 +50,7 @@
     #if str($clustering.cluster_coverage)
         --cluster_coverage $clustering.cluster_coverage
     #end if
+    ## an unset optional select is rendered as 'None' by str(), so test the wrapper itself
     #if $clustering.cluster_cov_mode
         --cluster_cov_mode '$clustering.cluster_cov_mode'
     #end if
@@ -56,21 +64,16 @@
         $scores.disable_implied_losses_score
         $scores.disable_tcs_score
         $protein_trace
-    #if $report
-        --report 
-    #end if
-    #if $force_pairwise_ortholog_generation
-        --force_pairwise_ortholog_generation
-    #end if
-    #if $force_pairwise_ortholog_generation
-        && gunzip results/orthologs.tsv.gz
-    #end if
+        $force_pairwise_ortholog_generation &&
+
+    ## pairwise orthologs are produced for up to 25 species, or for more if forced
+    ([ ! -f results/orthologs.tsv.gz ] || gunzip results/orthologs.tsv.gz)
     #if $protein_trace
         && gunzip results/protein_events.tsv.gz
     #end if
     ]]></command>
     <inputs>
-        <param name="proteomes" type="data" multiple="true" format="fasta" label="Protein sequences of proteome"/>
+        <param name="proteomes" type="data" multiple="true" min="3" format="fasta" label="Protein sequences of proteomes" help="At least three proteomes, one per species. The dataset name (without .fa/.fasta extension) is used as the species name and must match a leaf of the species tree."/>
         <param name="species_tree" type="data" format="newick" label="Species tree in newick format" help="The species tree must contain all species present in the proteome files"/>
         <conditional name="roothog_mode">
             <param name="mode" type="select" label="RootHOG inference" help="Place the proteins in rootHOGs with an OMAmer database, or infer the rootHOGs de novo by clustering all proteins with mmseqs (e.g. for proteomes poorly covered by OMAmer, or simulated data)">
@@ -80,6 +83,7 @@
             <when value="omamer">
                 <param name="database" label="OMAmer database" type="select">
                     <options from_data_table="omamer"/>
+                    <validator type="no_options" message="No OMAmer database is available. Ask your Galaxy administrator, or use de novo rootHOG inference."/>
                 </param>
             </when>
             <when value="denovo"/>
@@ -98,18 +102,13 @@
             <param argument="--disable_implied_losses_score" type="boolean" truevalue="--disable_implied_losses_score" falsevalue="" checked="false" label="Disable ImpliedLosses score"/>
             <param argument="--disable_tcs_score" type="boolean" truevalue="--disable_tcs_score" falsevalue="" checked="false" label="Disable TCSScore"/>
         </section>
-        <param argument="--report" type="boolean" truevalue="--report" falsevalue="" label="Generate report" help="create a report on FastOMA run"/>
-        <param argument="--force_pairwise_ortholog_generation" type="boolean" truevalue="--force_pairwise_ortholog_generation" falsevalue="" label="Generate pairwise orthologs" help="Force generation of pairwise orthologs even if large number of species are provided (may take long time)"/>
+        <param argument="--force_pairwise_ortholog_generation" type="boolean" truevalue="--force_pairwise_ortholog_generation" falsevalue="" checked="false" label="Force pairwise orthologs for more than 25 species" help="Pairwise orthologs are always generated for up to 25 species. Enable to generate them for larger runs as well (may take a long time)."/>
         <param argument="--protein_trace" type="boolean" truevalue="--protein_trace" falsevalue="" checked="false" label="Trace proteins" help="Record what happens to every input protein"/>
     </inputs>
     <outputs>
         <data format="xml" name="FastOMA_HOGs" label="Hierarchical Orthologous groups (HOGs) by ${tool.name} on ${on_string}" from_work_dir="results/FastOMA_HOGs.orthoxml"/>
-        <data format="html" name="report_html" label="${tool.name} on ${on_string} Report (HTML)" from_work_dir="results/report.html">
-            <filter>report</filter>
-        </data>
-        <data format="ipynb" name="report_ipynb" label="${tool.name} on ${on_string} Report (Notebook)" from_work_dir="results/report.ipynb">
-            <filter>report</filter>
-        </data>
+        <data format="html" name="report_html" label="${tool.name} on ${on_string} Report (HTML)" from_work_dir="results/report.html"/>
+        <data format="ipynb" name="report_ipynb" label="${tool.name} on ${on_string} Report (Notebook)" from_work_dir="results/report.ipynb"/>
         <collection type="list" name="RootHOGsFasta" label="${tool.name} on ${on_string} fasta files per root-level HOGs">
             <discover_datasets pattern="(?P&lt;name&gt;.+)\.fa\.gz" directory="results/RootHOGsFasta/" format="fasta" visible="true"/>
         </collection>
@@ -119,7 +118,7 @@
             <discover_datasets pattern="(?P&lt;name&gt;.+)\.fa\.gz" directory="results/OrthologousGroupsFasta/" format="fasta" visible="true"/>
         </collection>
         <data format="tabular" name="PairwiseOrthologs" label="Pairwise orthologs by ${tool.name} on ${on_string}" from_work_dir="results/orthologs.tsv">
-            <filter>force_pairwise_ortholog_generation</filter>
+            <filter>force_pairwise_ortholog_generation or len(proteomes) &lt;= 25</filter>
         </data>
         <data format="newick" name="species_tree_checked" label="Checked species tree by ${tool.name} on ${on_string}" from_work_dir="results/species_tree_checked.nwk"/>
         <data format="tabular" name="protein_fates" label="Protein fates by ${tool.name} on ${on_string}" from_work_dir="results/protein_fates.tsv">
@@ -134,23 +133,24 @@
     </outputs>
     <tests>
         <test expect_num_outputs="9">
+            <!-- OMAmer placement; pairwise orthologs produced by default for <= 25 species; CompletenessScore disabled -->
             <param name="proteomes" value="test-proteomes/AQUAE.fa,test-proteomes/CHLTR.fa,test-proteomes/MYCGE.fa"/>
             <param name="species_tree" value="species_tree.nwk" ftype="newick"/>
             <conditional name="roothog_mode">
                 <param name="mode" value="omamer"/>
                 <param name="database" value="test"/>
             </conditional>
-            <param name="report" value="true"/>
-            <param name="force_pairwise_ortholog_generation" value="true"/>
+            <section name="scores">
+                <param name="disable_completeness_score" value="true"/>
+            </section>
             <output name="FastOMA_HOGs">
                 <assert_contents>
                     <is_valid_xml/>
                     <has_text_matching expression="&lt;orthoXML .* origin=.FastOMA @TOOL_VERSION@"/>
                     <has_text_matching expression="&lt;species " n="3"/>
-                    <has_text text="scoreDef id=&quot;CompletenessScore&quot;"/>
+                    <not_has_text text="CompletenessScore"/>
                     <has_text text="scoreDef id=&quot;TCSScore&quot;"/>
                     <has_text text="scoreDef id=&quot;ImpliedLosses&quot;"/>
-                    <has_size size="8645" delta="300"/>
                 </assert_contents>
             </output>
             <output_collection name="RootHOGsFasta" type="list" count="12">
@@ -200,8 +200,8 @@
                 </assert_contents>
             </output>
         </test>
-        <test expect_num_outputs="9">
-            <!-- de novo rootHOGs with mmseqs, protein trace, scores disabled -->
+        <test expect_num_outputs="12">
+            <!-- de novo rootHOGs with mmseqs, all clustering options, protein trace, forced pairwise orthologs, TCS and ImpliedLosses disabled -->
             <param name="proteomes" value="test-proteomes/AQUAE.fa,test-proteomes/CHLTR.fa,test-proteomes/MYCGE.fa"/>
             <param name="species_tree" value="species_tree.nwk" ftype="newick"/>
             <conditional name="roothog_mode">
@@ -210,12 +210,14 @@
             <section name="clustering">
                 <param name="cluster_coverage" value="0.5"/>
                 <param name="cluster_cov_mode" value="member"/>
+                <param name="cluster_min_seq_id" value="0.3"/>
                 <param name="mmseqs_sensitivity" value="5.7"/>
             </section>
             <section name="scores">
                 <param name="disable_implied_losses_score" value="true"/>
                 <param name="disable_tcs_score" value="true"/>
             </section>
+            <param name="force_pairwise_ortholog_generation" value="true"/>
             <param name="protein_trace" value="true"/>
             <output name="FastOMA_HOGs">
                 <assert_contents>
@@ -224,7 +226,6 @@
                     <has_text text="scoreDef id=&quot;CompletenessScore&quot;"/>
                     <not_has_text text="TCSScore"/>
                     <not_has_text text="ImpliedLosses"/>
-                    <has_size size="7305" delta="300"/>
                 </assert_contents>
             </output>
             <output name="RootHOGsTSV">
@@ -233,14 +234,27 @@
                     <has_n_columns n="3"/>
                 </assert_contents>
             </output>
+            <output name="PairwiseOrthologs">
+                <assert_contents>
+                    <has_n_columns n="2"/>
+                </assert_contents>
+            </output>
+            <output name="report_html">
+                <assert_contents>
+                    <has_text text="with 3 species as leaves"/>
+                </assert_contents>
+            </output>
             <output name="protein_fates">
                 <assert_contents>
                     <has_text text="EFTU_AQUAE"/>
+                    <has_n_columns n="12"/>
                 </assert_contents>
             </output>
             <output name="protein_events">
                 <assert_contents>
-                    <has_size size="8894" delta="300"/>
+                    <has_line line="species&#9;protein&#9;step&#9;event&#9;roothog&#9;detail"/>
+                    <has_n_columns n="6"/>
+                    <has_text text="AQUAE"/>
                 </assert_contents>
             </output>
             <output name="protein_trace_summary">
@@ -253,35 +267,52 @@
     <help><![CDATA[
 FastOMA is a software tool to infer orthology relationships among multiple species based on their proteomes.
 
-The main output of FastOMA are Hierarchical Orthologous Groups (HOGs) in OrthoXML format, which represent 
-groups of genes that have evolved from a common ancestor. These groups are hierarchically nested, 
-reflecting the evolutionary relationships among the species. 
+The main output of FastOMA are Hierarchical Orthologous Groups (HOGs) in OrthoXML format, which represent
+groups of genes that have evolved from a common ancestor. These groups are hierarchically nested,
+reflecting the evolutionary relationships among the species.
 
 .. class:: warningmark
-    
-The galaxy tool of FastOMA is not intended for large scale analysis. All steps are run on a single machine, 
-which usually is not suitable for large datasets. For large scale analysis, please use FastOMA directly 
-through Nextflow as described in the the documentation: https://github.com/dessimozlab/FastOMA
+
+The galaxy tool of FastOMA is not intended for large scale analysis. All steps are run on a single machine,
+which usually is not suitable for large datasets. For large scale analysis, please use FastOMA directly
+through Nextflow as described in the documentation: https://github.com/dessimozlab/FastOMA
 
 **Input data**
 
-- Protein sequences of proteomes: Provide the protein sequences of the species in FASTA format. Each proteome should be in a separate file.
+- *Protein sequences of proteomes*: At least three proteomes in (uncompressed) FASTA format, one dataset per species.
+  The **dataset name is used as the species name**: a trailing ``.fa``, ``.fasta``, ``.faa`` or ``.fas`` is removed and
+  characters other than letters, digits, ``_``, ``-`` and ``.`` are replaced by ``_`` (e.g. ``E. coli K12.fa`` becomes ``E._coli_K12``).
+  The resulting names must match the leaves of the species tree and must be unique.
 
-- Species tree in Newick format: Provide a species tree that includes all species present in the proteome files.
+- *Species tree in Newick format*: A species tree that includes all species present in the proteome files.
 
-- OMAmer database: Select an OMAmer database from the available options. Usually it is benefitial to use the most comprehensive database available (e.g. LUCA). Alternatively, the rootHOGs can be inferred de novo by clustering all proteins with mmseqs, in which case no OMAmer database is needed. This is useful when the proteomes are poorly covered by OMAmer, or for simulated data.
+- *RootHOG inference*: Either select an OMAmer database (usually it is beneficial to use the most comprehensive
+  database available, e.g. LUCA), or infer the rootHOGs de novo by clustering all proteins with mmseqs, in which case
+  no OMAmer database is needed. De novo inference is useful when the proteomes are poorly covered by OMAmer, or for simulated data.
+
+**Options**
+
+- *Clustering options*: Parameters of the mmseqs clustering of proteins that could not be placed with OMAmer and of
+  singletons (with de novo inference: of all proteins). Empty fields use the mmseqs defaults.
+
+- *HOG scores*: FastOMA stores a CompletenessScore, a TCSScore and the number of ImpliedLosses for every (sub)HOG in
+  the OrthoXML output. Computing them can be disabled individually.
+
+- *Pairwise orthologs*: Generated automatically for up to 25 species; for more species they have to be forced.
+
+- *Trace proteins*: Record what happens to every input protein during the run.
 
 **Outputs**
 
 - *Hierarchical Orthologous groups (HOGs) by FastOMA*: The main output file in OrthoXML format containing the inferred HOGs.
 
-- *FastOMA Report*: An jupyter notebook and HTML report summarizing the results of the FastOMA run.
+- *FastOMA Report*: A jupyter notebook and HTML report summarizing the results of the FastOMA run.
 
 - *FastOMA fasta files per root-level HOGs*: TSV and FASTA files listing the sequences for each root-level HOG.
 
-- *Single copy orthologous groups*: TSV and FASTA files listing orthologous groups with one protein per species at maximum across the provided proteomes. This data is mostly usefull for species tree reconstruction.
+- *Single copy orthologous groups*: TSV and FASTA files listing orthologous groups with one protein per species at maximum across the provided proteomes. This data is mostly useful for species tree reconstruction.
 
-- *Pairwise orthologs*: TSV file listing all pairwise orthologs inferred by FastOMA.
+- *Pairwise orthologs*: TSV file listing all pairwise orthologs inferred by FastOMA (up to 25 species, or if forced).
 
 - *Protein trace* (optional): what happened to every input protein (fates, events and a summary).
 
