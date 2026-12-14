@@ -4,14 +4,26 @@
         <token name="@TOOL_VERSION@">1.0.0</token>
         <token name="@VERSION_SUFFIX@">0</token>
         <token name="@PROFILE@">25.1</token>
+        <import>element_identifier_macros.xml</import>
     </macros>
     <requirements>
         <requirement type="package" version="@TOOL_VERSION@">dedup-rs</requirement>
     </requirements>
     <version_command>dedup-rs --version</version_command>
     <command detect_errors="exit_code"><![CDATA[
-ln -s '$input' input.bam &&
-dedup-rs -@ "\${GALAXY_SLOTS:-1}" -i input.bam $merged_only -o .
+@SAFE_ELEMENT_IDENTIFIER@
+#set $name = $safe_element_identifier($input.element_identifier)
+## The symlink always ends in '.bam', so dedup-rs derives the same base name
+## ('${name}') for its outputs regardless of the identifier's own suffix.
+ln -s '$input' '${name}.bam' &&
+dedup-rs -@ "\${GALAXY_SLOTS:-1}" -i '${name}.bam' $merged_only -o .
+#if $name != 'input':
+    &&
+    mv '${name}_rmdup.bam' input_rmdup.bam &&
+    mv '${name}.hist' input.hist &&
+    mv '${name}.dedup.json' input.dedup.json &&
+    mv '${name}.log' input.log
+#end if
     ]]></command>
     <inputs>
         <param name="input" type="data" format="bam" label="Input BAM file" help="Coordinate-sorted BAM file of adapter-clipped, merged (and mapped) reads. Read names are expected to carry the DeDup prefixes 'M_' (merged), 'F_' (forward) and 'R_' (reverse) as produced by AdapterRemoval; disable read-name examination with the merged-only option when the input only contains merged reads."/>
@@ -31,14 +43,13 @@ dedup-rs -@ "\${GALAXY_SLOTS:-1}" -i input.bam $merged_only -o .
                     <has_size value="427" delta="200"/>
                 </assert_contents>
             </output>
-            <output name="output_hist" ftype="tabular">
-                <assert_contents>
-                    <has_text text="2"/>
-                </assert_contents>
-            </output>
+            <output name="output_hist" file="dedup-in1.hist" ftype="tabular"/>
             <output name="output_json" ftype="json">
                 <assert_contents>
                     <has_text text="dedup-rs"/>
+                    <!-- sample_name is the input's element identifier, so the
+                         JSON is ready for MultiQC's dedup module -->
+                    <has_text text="&quot;sample_name&quot;: &quot;dedup-in1.bam.bam&quot;"/>
                     <has_text text="total_reads"/>
                     <has_text text="total_removed"/>
                     <has_text text="0.33"/>
@@ -52,15 +63,35 @@ dedup-rs -@ "\${GALAXY_SLOTS:-1}" -i input.bam $merged_only -o .
             </output>
         </test>
         <test expect_num_outputs="4">
-            <param name="input" value="dedup-in2.bam" ftype="bam"/>
+            <param name="input" value="dedup-in3.bam" ftype="bam"/>
             <param name="merged_only" value="true"/>
-            <output name="output_json" ftype="json">
+            <output name="output_bam" ftype="bam" decompress="true">
                 <assert_contents>
-                    <has_text text="total_reads"/>
-                    <has_text text="&quot;total_removed&quot;: 0"/>
-                    <has_text text="&quot;dup_rate&quot;: &quot;0&quot;"/>
+                    <!-- the two coordinate-duplicate clusters keep one
+                         representative each (read1 and read4); read2 and read3
+                         are removed as duplicates -->
+                    <has_text text="read1"/>
+                    <has_text text="read4"/>
+                    <not_has_text text="read2"/>
+                    <not_has_text text="read3"/>
                 </assert_contents>
             </output>
+            <output name="output_json" ftype="json">
+                <assert_contents>
+                    <has_text text="&quot;total_reads&quot;: 4"/>
+                    <has_text text="&quot;total_removed&quot;: 2"/>
+                    <has_text text="&quot;dup_rate&quot;: &quot;0.5&quot;"/>
+                    <has_text text="&quot;clusterfactor&quot;: &quot;2&quot;"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_failure="true">
+            <param name="input" value="dedup-in3.bam" ftype="bam"/>
+            <!-- without merged-only, prefix-less reads make dedup-rs stop with
+                 an error instead of silently keeping duplicates -->
+            <assert_stderr>
+                <has_text text="has no M_/F_/R_ prefix"/>
+            </assert_stderr>
         </test>
     </tests>
     <help format="restructuredtext"><![CDATA[
