@@ -13,12 +13,11 @@ convert()
     read with safetensors directly.
 
 load()
-    Reads only safetensors data and never unpickles anything, whatever the
-    spacy-transformers version. Before spaCy sees the pipeline, config.cfg is
+    Reads only safetensors data and never unpickles anything. Before spaCy sees the pipeline, config.cfg is
     checked so that it can only call functions and component factories that
     spaCy, spacy-transformers or thinc register, and the transformer config and
-    tokenizer are checked for custom-code hooks. The transformer is then built
-    from its config and the safetensors weights are loaded into it.
+    tokenizer are checked for custom-code hooks. The weights are handed to
+    spacy-transformers (>= 2.0) as safetensors bytes, which it reads natively.
 
 Layout of the .safetensors file:
     metadata  "format" = "spacy-safetensors/1", plus name, version, spacy_version
@@ -45,7 +44,7 @@ import torch
 from packaging.requirements import InvalidRequirement, Requirement
 from safetensors import safe_open
 from safetensors.torch import load as safetensors_load
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file, save, save_file
 
 FORMAT = "spacy-safetensors/1"
 FILE = "file::"
@@ -298,39 +297,6 @@ def read_model(path):
     return files, weights, metadata
 
 
-def build_transformer(shim, msg, state_dict):
-    """Fill an empty HFShim from config, tokenizer files and weights; no pickle."""
-    from spacy.util import SimpleFrozenDict
-    from spacy_transformers.data_classes import HFObjects
-    from thinc.api import get_torch_default_device
-
-    tok_files = dict(msg["tokenizer"])
-    use_fast = bool(tok_files.pop("kwargs", {}).get("use_fast", True))
-    with tempfile.TemporaryDirectory() as tmp:
-        Path(tmp, "config.json").write_text(json.dumps(msg["config"]))
-        for name, data in tok_files.items():
-            Path(tmp, name).write_bytes(data)
-        config = shim.config_cls.from_pretrained(tmp, local_files_only=True, trust_remote_code=False)
-        tokenizer = shim.tokenizer_cls.from_pretrained(tmp, use_fast=use_fast, local_files_only=True, trust_remote_code=False)
-        vocab_file_contents = None
-        if hasattr(tokenizer, "vocab_file"):
-            vocab_file = Path(tmp, tokenizer.vocab_files_names["vocab_file"])
-            vocab_file_contents = vocab_file.read_bytes() if vocab_file.exists() else None
-    model_kwargs = {"attn_implementation": "eager"} if getattr(config, "output_attentions", False) else {}
-    transformer = shim.model_cls.from_config(config, **model_kwargs)
-    expected = transformer.state_dict()
-    # Keys differ slightly across transformers versions (e.g. position_ids buffers).
-    state_dict = {k: v for k, v in state_dict.items() if k in expected}
-    missing = {name for name, _ in transformer.named_parameters()} - set(state_dict)
-    if missing:
-        raise UnsafeModelError(f"transformer weights missing for {sorted(missing)[:5]}")
-    transformer.load_state_dict(state_dict, strict=False)
-    transformer.to(get_torch_default_device())
-    transformer.eval()
-    shim._model = transformer
-    shim._hfmodel = HFObjects(tokenizer, transformer, vocab_file_contents, SimpleFrozenDict(), SimpleFrozenDict())
-
-
 def load(path, **spacy_load_kwargs):
     """Load a pipeline written by convert(). Safe to use on untrusted files."""
     import spacy
@@ -339,7 +305,7 @@ def load(path, **spacy_load_kwargs):
     warn_requirements(json.loads(files["meta.json"]))
     check_config(files["config.cfg"].decode("utf8"))
 
-    transformers = {}  # (rel, node, shim) -> shim msg (config + tokenizer)
+    used = set()  # (rel, node, shim) of every transformer
     for rel, data in list(files.items()):
         outer, shims = hf_shims(rel, data)
         for n, s, msg in shims:
@@ -348,15 +314,13 @@ def load(path, **spacy_load_kwargs):
                 raise UnsafeModelError(f"{rel}: embedded transformer weight blob is not allowed")
             if (rel, n, s) not in weights:
                 raise UnsafeModelError(f"{rel}: transformer weights are missing")
-            transformers[(rel, n, s)] = msg
-            # Let spaCy create an empty shim; the transformer is built below, so
-            # spacy-transformers' own (pickle based in v1) weight loading never runs.
-            empty = {"config": {}, "state": b"", "tokenizer": {},
-                     "_init_tokenizer_config": {}, "_init_transformer_config": {}}
-            outer["shims"][n][s] = srsly.msgpack_dumps(empty)
+            used.add((rel, n, s))
+            # spacy-transformers >= 2.0 reads safetensors state natively (HFShim.from_bytes).
+            msg["state"] = save(weights[(rel, n, s)])
+            outer["shims"][n][s] = srsly.msgpack_dumps(msg)
         if shims:
             files[rel] = srsly.msgpack_dumps(outer)
-    if set(weights) - set(transformers):
+    if set(weights) - used:
         raise UnsafeModelError("transformer weights without a matching model file")
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -367,15 +331,7 @@ def load(path, **spacy_load_kwargs):
                 raise UnsafeModelError(f"unsafe path in model: {rel!r}")
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
-        nlp = spacy.load(root, **spacy_load_kwargs)
-
-    for (rel, n, s), msg in transformers.items():
-        pipe_name = PurePosixPath(rel).parts[0]
-        if pipe_name not in nlp.component_names:
-            raise UnsafeModelError(f"{rel}: no pipeline component {pipe_name!r}")
-        nodes = list(nlp.get_pipe(pipe_name).model.walk())  # same order thinc serializes in
-        build_transformer(nodes[n].shims[s], msg, weights[(rel, n, s)])
-    return nlp
+        return spacy.load(root, **spacy_load_kwargs)
 
 
 # ------------------------------------------------------------------ CLI
