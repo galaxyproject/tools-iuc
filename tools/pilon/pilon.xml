@@ -2,7 +2,7 @@
     <description>An automated genome assembly improvement and variant detection tool</description>
     <macros>
         <token name="@TOOL_VERSION@">1.24</token>
-        <token name="@VERSION_SUFFIX@">0</token>
+        <token name="@VERSION_SUFFIX@">1</token>
         <token name="@PROFILE@">25.1</token>
     </macros>
     <xrefs>
@@ -46,6 +46,16 @@
             "$reference_genome.builtin.fields.path"
           #end if
           reference.fasta &&
+        ## Java heap: the bioconda pilon launcher adds -Xmx1g on the command line unless _JAVA_OPTIONS is set,
+        ## and a command-line -Xmx beats JAVA_TOOL_OPTIONS. So keep an admin -Xmx from either variable by
+        ## carrying it in _JAVA_OPTIONS, and otherwise size the heap from the job's memory allocation.
+        if [[ "\${_JAVA_OPTIONS}" != *-Xmx* ]]; then
+            if [[ "\${JAVA_TOOL_OPTIONS}" =~ .*(-Xmx[^[:space:]]+) ]]; then
+                export _JAVA_OPTIONS="\${_JAVA_OPTIONS} \${BASH_REMATCH[1]}";
+            else
+                export _JAVA_OPTIONS="\${_JAVA_OPTIONS} -Xmx\${GALAXY_MEMORY_MB:-4096}m -Xms256m";
+            fi
+        fi &&
         pilon
         --genome reference.fasta
         $variant
@@ -174,8 +184,9 @@
             help="Write many track files (*.bed, *.wig) suitable for viewing in a genome browser."
             truevalue="--tracks" falsevalue="" />
           <param argument="chunk_size" type="integer" min="1" value="10000000" label="Chunk size"
-            help="Input FASTA elements larger than this will be processed in smaller pieces not to
-            exceed this size." />
+            help="Input FASTA elements larger than this are processed in pieces no larger than this size.
+            This is the main control on memory use: each piece's pileups are held in memory at once, so on large
+            genomes with deep coverage, lowering it (for example to 1000000) reduces peak memory. See the memory note below." />
           <param argument="vcfqe" type="boolean" checked="false" label="QE (not QP) in VCF" help="If specified the VCF will contain a QE (quality-weighted evidence) field rather
           than the default QP (quality-weighted percentage of evidence) field." truevalue="--vcfqe" falsevalue="" />
           <param argument="fixes" label="Issues that pilon should try and fix" type="select" multiple="true">
@@ -267,6 +278,9 @@
         <param name="variant" value="true" />
         <output file="test1-vcf-part" ftype="vcf" name="output_vcf" compare="contains" />
         <output md5="352907b0d965bc926289b1b2eb9cbecb" ftype="fasta" name="output_fasta" />
+        <assert_stderr>
+          <has_text text="-Xmx" />
+        </assert_stderr>
       </test>
       <test expect_num_outputs="17">
         <conditional name="reference_genome">
@@ -340,6 +354,14 @@
   inconsistent orientation or separation. Identifying stray pairs can help fill gaps
   and assemble larger insertions, especially of repeat content.  However, doing so
   sometimes consumes considerable memory.
+
+  Note on **memory use**
+
+  Pilon holds the pileups for one chunk of the genome in memory at a time, so peak memory grows with
+  chunk size, read depth and genome size. The Java heap is sized from the memory Galaxy allocates to the
+  job, unless the server administrator has already set one. If a job fails with
+  ``java.lang.OutOfMemoryError``, reduce the **Chunk size** option, enable **Disable 'stray read filtering'**,
+  or ask your administrator for a larger memory allocation.
     ]]></help>
     <citations>
         <citation type="doi">10.1371/journal.pone.0112963</citation>
