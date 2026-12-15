@@ -256,16 +256,36 @@ jobs:
               .pop();
 
             // The author replying in a review thread also creates a COMMENTED review, so exclude them.
-            // Only reviews from repo members/collaborators count, so a drive-by review can't pull a PR from the queue.
             const reviews = await github.paginate(github.rest.pulls.listReviews, {
               owner, repo, pull_number: pr.number,
             });
-            const review = reviews.filter(r =>
+            const candidates = reviews.filter(r =>
               r.user && r.user.type !== 'Bot' && r.user.login !== pr.user.login &&
-              ['MEMBER', 'OWNER', 'COLLABORATOR'].includes(r.author_association) &&
               r.state !== 'PENDING' && (!labeledAt || r.submitted_at > labeledAt)
-            ).pop();
-            if (!review) { console.log(`No new non-author review on PR #${pr.number}. Skipping.`); return; }
+            );
+
+            // Only reviewers with write access count, so a drive-by review can't pull a PR from the queue.
+            // Not author_association: it depends on who asks, and this token sees a private org member as
+            // CONTRIBUTOR and a read-only collaborator as COLLABORATOR. maintain reports as write.
+            const canWrite = {};
+            let review;
+            for (const r of candidates.reverse()) {
+              const login = r.user.login;
+              if (!(login in canWrite)) {
+                try {
+                  const { data } = await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username: login });
+                  canWrite[login] = ['admin', 'write'].includes(data.permission);
+                  console.log(`${login}: ${data.permission} (${data.role_name})`);
+                } catch (e) {
+                  // Any other error (e.g. the token may not look permissions up) must fail the run, not skip every review.
+                  if (e.status !== 404) throw e;
+                  canWrite[login] = false;
+                  console.log(`${login}: no access`);
+                }
+              }
+              if (canWrite[login]) { review = r; break; }
+            }
+            if (!review) { console.log(`No new review with write access on PR #${pr.number}. Skipping.`); return; }
 
             console.log(`PR #${pr.number} reviewed by ${review.user.login} (${review.state}). Removing 'ready-for-review' label.`);
             try {
