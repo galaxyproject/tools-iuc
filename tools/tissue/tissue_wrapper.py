@@ -9,6 +9,9 @@ import numpy as np
 import tissue.main
 from scipy import sparse
 
+if hasattr(anndata, "settings") and hasattr(anndata.settings, "allow_write_nullable_strings"):
+    anndata.settings.allow_write_nullable_strings = True
+
 __version__ = "1.0.1"
 
 
@@ -154,7 +157,7 @@ def predict(args):
         spatial.uns["tissue_galaxy"]["n_pv"] = args.n_pv
     elif args.method == "knn":
         spatial.uns["tissue_galaxy"]["knn_neighbors"] = args.knn_neighbors
-    spatial.write_h5ad(args.output, compression="gzip")
+    spatial.write_h5ad(args.output, compression="gzip", compat=args.compat)
     print(f"Predicted {len(targets)} target genes in {spatial.n_obs} cells; calibrated with {len(calibration_genes)} shared genes.")
 
 
@@ -183,6 +186,7 @@ def main():
     parser.add_argument("--symmetric", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--compute-wasserstein", action="store_true")
     parser.add_argument("--output", required=True)
+    parser.add_argument("--compat", choices=["0.13", "0.14"], default="0.13")
     parser.add_argument("--predictions", required=True)
     parser.add_argument("--lower", required=True)
     parser.add_argument("--upper", required=True)

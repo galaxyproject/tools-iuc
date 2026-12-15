@@ -9,6 +9,9 @@ import numpy as np
 import pandas as pd
 import tissue.downstream
 
+if hasattr(anndata, "settings") and hasattr(anndata.settings, "allow_write_nullable_strings"):
+    anndata.settings.allow_write_nullable_strings = True
+
 
 def interval_widths(data, predicted, normalize):
     widths = data.obsm[predicted + "_hi"].values - data.obsm[predicted + "_lo"].values
@@ -113,7 +116,7 @@ def run(args):
         "tissue_version": version("tissue-sc"), "operation": args.operation,
         "method": args.method, "seed": args.seed,
     }
-    data.write_h5ad(args.output, compression="gzip")
+    data.write_h5ad(args.output, compression="gzip", compat=args.compat)
 
 
 def write_pcs(data, predicted, args):
@@ -154,6 +157,7 @@ def main():
     parser.add_argument("--stratification")
     parser.add_argument("--normalize", action="store_true")
     parser.add_argument("--output", required=True)
+    parser.add_argument("--compat", choices=["0.13", "0.14"], default="0.13")
     parser.add_argument("--table", required=True)
     args = parser.parse_args()
     if args.operation == "testing" and args.test != "spatialde" and not args.condition:
