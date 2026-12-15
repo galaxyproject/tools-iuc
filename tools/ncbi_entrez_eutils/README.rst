@@ -36,3 +36,24 @@ amongst all users.
       <tool id="ncbi.eutils.esummary" destination="entrez" />
     </tools>
 
+Testing
+-------
+
+The tests contact NCBI directly, so they need network access and they can
+break when NCBI changes its data rather than when the wrapper changes.
+
+ELink is the sensitive part: NCBI retires link names from time to time, and
+``einfo`` keeps advertising a retired name for a while, so a name taken from
+the option list is not proof that the link still returns anything. Before
+re-pointing a test at a different link name, check what ELink actually serves
+for a record with ``cmd=acheck`` and confirm the query returns links.
+
+Regenerate the expected outputs with ``planemo test --update_test_data`` when
+NCBI's data legitimately moves. The elink tests avoid that by asserting on the
+shape of the output - element paths, JSON properties, line and column counts
+and numeric patterns - instead of on particular UIDs or whole-file goldens. So
+they survive the records changing underneath them, and only need attention when
+NCBI changes the response format itself. If you do keep a golden, remember the
+``neighbor_history`` outputs embed a ``WebEnv`` session identifier which differs
+on every run, which is why those tests may compare with ``lines_diff="2"``.
+
