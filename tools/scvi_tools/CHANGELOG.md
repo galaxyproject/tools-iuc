@@ -11,7 +11,7 @@
 - **AnnData `0.14.0` compatibility:** Exposed `compat` (`0.13` default, `0.14` optional) across all `write_h5ad` outputs.
 
 ## TODO & Notes for Future Releases
-- **Additional multimodal & specialized models:** Add wrappers for `TOTALVI` (CITE-seq RNA + protein), `PEAKVI` (scATAC-seq), `MULTIVI` (paired/unpaired multiome), `SOLO` (doublet detection), `scvi.external.Tangram`, and `SCVIVA` (spatial niche representation).
+- **Additional multimodal & epigenomics models:** Add wrappers for `TOTALVI` (CITE-seq RNA + protein), `MULTIVI` (paired/unpaired multiome), `PEAKVI` (scATAC-seq), and `SCVIVA` (spatial niche representation). *(Skipped `Tangram` and `SOLO` as they are already covered in `tools-iuc` by `tissue`, `scanpy` `pp.scrublet`, and `scdblfinder`.)*
 - **`scviva-tools` migration (`scvi-tools >= 1.6`):** `DestVI` and `RESOLVI` emit a `FutureWarning` in `1.5.3` noting their upcoming move to the `scviva-tools` companion package in `scvi-tools` `1.6`; add `scviva-tools` requirement and update imports when bumping to `1.6+`.
 - **Safe cross-job model persistence (`safetensors` + JSON):** Upstream `model.save()` / `model.load()` relies on `torch.load(..., weights_only=False)` (Python `pickle`); investigate exporting `module.state_dict()` as `safetensors` paired with a plain JSON metadata file (`init_params_`, `var_names`, `setup_args`) so pretrained `SCVI`, `SCANVI` (scArches reference), and `CondSCVI` weights can be reused across separate Galaxy jobs without retraining.
 - **GPU execution:** Force `accelerator="cpu"` for initial CPU-compatible deployment; expose optional GPU acceleration (`accelerator="auto"`) once GPU destinations are configured.
