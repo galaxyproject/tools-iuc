@@ -1,7 +1,7 @@
 # AnnData Galaxy Suite Changelog
 
 ## 0.14.0+galaxy1
-- **`anndata_manipulate`:** Text parameters of `flag_genes`, `rename_categories`, `rename_obs`, `rename_var`, `split_on_obs`, `copy_obs`, `copy_uns`, `copy_embed`, `copy_layers` and `copy_X` are written into the generated script as `json.dumps` string literals assigned to variables, instead of being interpolated into Python code.
+- **`anndata_manipulate`:** Text parameters of `flag_genes`, `rename_categories`, `rename_obs`, `rename_var`, `split_on_obs`, `copy_obs`, `copy_uns`, `copy_embed`, `copy_layers`, `copy_X`, `map_categories`, `swap_layer_X`, `obs_to_obsm`, `set_var_names` and `obs_to_onehot_adata` are written into the generated script as `json.dumps` string literals assigned to variables, instead of being interpolated into Python code.
 
 ## 0.14.0+galaxy0
 - **Core versions:** Updated `anndata` to `0.14.0` and `scanpy` to `1.13.0` in `macros.xml` (requires Python `>=3.13`).
