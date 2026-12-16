@@ -22,7 +22,10 @@ ln -s '$input' input.bam &&
 #end if
 samtools faidx reference.fa &&
 #if str($mode_cond.mode) == 'filter':
-samtools calmd input.bam reference.fa
+## Omit helper @PG records: samtools embeds the resolved binary path (and
+## thread count) in the CL, which varies between installations and would
+## break exact output comparison.
+samtools calmd --no-PG input.bam reference.fa
 | pmdtools --threshold $mode_cond.threshold $treatment
     #if $mode_cond.adjustbaseq:
         --adjustbaseq
@@ -31,9 +34,9 @@ samtools calmd input.bam reference.fa
         --writesamfield
     #end if
     --header
-| samtools view -Sb - > '$output_bam'
+| samtools view --no-PG -b - > '$output_bam'
 #else:
-samtools calmd input.bam reference.fa
+samtools calmd --no-PG input.bam reference.fa
 | pmdtools $mode_cond.output_mode
     --range $mode_cond.range
     $treatment
@@ -93,14 +96,22 @@ samtools calmd input.bam reference.fa
                 <param name="mode" value="filter"/>
                 <param name="threshold" value="2"/>
             </conditional>
-            <output name="output_bam" ftype="bam">
-                <assert_contents>
-                    <!-- 347 B measured with the pinned samtools 1.25; degenerate
-                         outcomes are far outside the window (header-only 256 B,
-                         all six reads kept 445 B) -->
-                    <has_size value="347" delta="60"/>
-                </assert_contents>
-            </output>
+            <!-- Exact comparison is safe: the wrapper suppresses runtime @PG
+                 records (samtools embeds machine-specific paths in the CL), so
+                 the output header is the fixture-carried chain. -->
+            <output name="output_bam" file="pmdtools-filter-golden.bam" ftype="bam"/>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="input" value="pmdtools-in1.bam" ftype="bam"/>
+            <param name="reference" value="pmdtools-ref.fa" ftype="fasta"/>
+            <param name="treatment" value="--UDGhalf"/>
+            <conditional name="mode_cond">
+                <param name="mode" value="filter"/>
+                <param name="threshold" value="0"/>
+                <param name="adjustbaseq" value="true"/>
+                <param name="writesamfield" value="true"/>
+            </conditional>
+            <output name="output_bam" file="pmdtools-filter-udghalf.bam" ftype="bam"/>
         </test>
         <test expect_num_outputs="1">
             <param name="input" value="pmdtools-in1.bam" ftype="bam"/>
@@ -164,7 +175,7 @@ the C>T / G>A mismatch patterns towards the read termini.
 
 **Filter mode**
 
-Filters the input BAM, keeping only reads whose PMD score exceeds the threshold, and writes a BAM (the SAM
+Filters the input BAM, keeping only reads whose PMD score is greater than or equal to the threshold, and writes a BAM (the SAM
 header is preserved). This is typically used to retain the most damaged, highest-confidence reads
 before genotyping. Optionally the PMD score can be written to each record (``DS:Z`` tag) and base quality
 scores can be adjusted in a PMD-aware manner.
