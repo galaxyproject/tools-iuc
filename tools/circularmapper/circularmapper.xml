@@ -1,0 +1,302 @@
+<tool id="circularmapper" name="CircularMapper" version="@WRAPPER_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>Map reads against an elongated circular reference (bwa aln)</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="requirements"/>
+    <!-- realignsamfile prints exceptions to stderr but exits 0 (e.g. when the
+         elongated-ids file is missing it "succeeds" without projecting and the
+         downstream sort still passes), so exit-code detection alone is not
+         sufficient here -->
+    <stdio>
+        <regex match="Exception" source="stderr" level="fatal" description="realignsamfile reported an error but exited 0"/>
+    </stdio>
+    <command detect_errors="exit_code"><![CDATA[
+#if $elongated_fasta.is_of_type('fasta.gz'):
+    gzip -cd '$elongated_fasta' > elongated.fa &&
+#else:
+    ln -s '$elongated_fasta' elongated.fa &&
+#end if
+## realignsamfile derives the ids filename from its -r argument as
+## <reference>_<elongation>_elongated, so the ids input must be symlinked
+## under that exact name next to original.fa
+ln -s '$elongated_ids' 'original.fa_${elongation}_elongated' &&
+#if $reference.is_of_type('fasta.gz'):
+    gzip -cd '$reference' > original.fa &&
+#else:
+    ln -s '$reference' original.fa &&
+#end if
+samtools faidx original.fa &&
+bwa index elongated.fa &&
+#set $pu_tag = ''
+#if str($pu):
+    #set $pu_tag = '\\tPU:' + str($pu)
+#end if
+
+#set $single = str($read_type.read_type) == 'single'
+#if $single:
+    ln -s '$read_type.reads' r1.fastq &&
+#else:
+    #if str($read_type.read_type) == 'paired':
+        #set $fq1 = $read_type.reads1
+        #set $fq2 = $read_type.reads2
+    #else:
+        #set $fq1 = $read_type.reads_collection.forward
+        #set $fq2 = $read_type.reads_collection.reverse
+    #end if
+    ln -s '$fq1' r1.fastq &&
+    ln -s '$fq2' r2.fastq &&
+#end if
+#if $single:
+    bwa aln -t "\${GALAXY_SLOTS:-1}" elongated.fa r1.fastq -n $aln_n -l $aln_l -k $aln_k -f r1.sai &&
+    bwa samse -r '@RG\tID:ILLUMINA-${sample_name}_${library_name}\tSM:${sample_name}\tLB:${library_name}\tPL:${platform}${pu_tag}' elongated.fa r1.sai r1.fastq > mapped.sam
+#else:
+    bwa aln -t "\${GALAXY_SLOTS:-1}" elongated.fa r1.fastq -n $aln_n -l $aln_l -k $aln_k -f r1.sai &&
+    bwa aln -t "\${GALAXY_SLOTS:-1}" elongated.fa r2.fastq -n $aln_n -l $aln_l -k $aln_k -f r2.sai &&
+    bwa sampe -r '@RG\tID:ILLUMINA-${sample_name}_${library_name}\tSM:${sample_name}\tLB:${library_name}\tPL:${platform}${pu_tag}' elongated.fa r1.sai r2.sai r1.fastq r2.fastq > mapped.sam
+#end if
+&& realignsamfile -Xmx"\${GALAXY_MEMORY_MB:-1024}m"
+    -e $elongation
+    -i mapped.sam
+    -r original.fa
+    #if $filter:
+        -f true -x true
+    #end if
+## Omit the sort @PG record, which otherwise varies with the allocated thread count.
+&& samtools sort --no-PG -@ "\${GALAXY_SLOTS:-1}" mapped_realigned.bam -O bam -o sorted.bam
+&& samtools calmd -b sorted.bam original.fa > '$output_bam'
+    ]]></command>
+    <inputs>
+        <conditional name="read_type">
+            <param name="read_type" type="select" label="Read type">
+                <option value="single" selected="true">Single-end</option>
+                <option value="paired">Paired-end</option>
+                <option value="paired_collection">Paired-end collection</option>
+            </param>
+            <when value="single">
+                <param name="reads" type="data" format="fastqsanger,fastqsanger.gz" label="FASTQ reads"/>
+            </when>
+            <when value="paired">
+                <param name="reads1" type="data" format="fastqsanger,fastqsanger.gz" label="Forward (R1) FASTQ reads"/>
+                <param name="reads2" type="data" format="fastqsanger,fastqsanger.gz" label="Reverse (R2) FASTQ reads"/>
+            </when>
+            <when value="paired_collection">
+                <param name="reads_collection" type="data_collection" format="fastqsanger,fastqsanger.gz" collection_type="paired" label="Paired FASTQ collection" help="A paired collection with forward and reverse FASTQ reads; useful when the tool is mapped over a list of paired datasets."/>
+            </when>
+        </conditional>
+        <param name="elongated_fasta" type="data" format="fasta,fasta.gz" label="Elongated reference FASTA" help="The elongated reference produced by the CircularGenerator tool, already indexed here with bwa index."/>
+        <param name="elongated_ids" type="data" format="tabular" label="Elongated sequence identifiers" help="The list of elongated sequence names produced by the CircularGenerator tool."/>
+        <param name="reference" type="data" format="fasta,fasta.gz" label="Original reference FASTA" help="The unmodified reference genome the elongated reference was derived from; the realignment step projects the alignments back onto it."/>
+        <param name="elongation" type="integer" min="1" value="500" label="Elongation factor" help="Must match the elongation factor used by the CircularGenerator tool to produce the elongated reference."/>
+        <param name="sample_name" type="text" value="Sample" label="Sample name (SM read group tag)" help="Also used for the read group ID.">
+            <sanitizer invalid_char="">
+                <valid initial="string.letters,string.digits">
+                    <add value="_"/>
+                    <add value="-"/>
+                    <add value="."/>
+                </valid>
+            </sanitizer>
+        </param>
+        <param name="library_name" type="text" value="Library" label="Library name (LB read group tag)">
+            <sanitizer invalid_char="">
+                <valid initial="string.letters,string.digits">
+                    <add value="_"/>
+                    <add value="-"/>
+                    <add value="."/>
+                </valid>
+            </sanitizer>
+        </param>
+        <param name="platform" type="select" label="Sequencing platform (PL read group tag)">
+            <option value="illumina" selected="true">illumina</option>
+            <option value="iontorrent">iontorrent</option>
+            <option value="pacbio">pacbio</option>
+            <option value="ont">ont</option>
+        </param>
+        <param name="pu" type="text" value="" optional="true" label="Platform unit (PU read group tag)" help="Leave empty to omit the PU tag.">
+            <sanitizer invalid_char="">
+                <valid initial="string.letters,string.digits">
+                    <add value="_"/>
+                    <add value="-"/>
+                    <add value="."/>
+                </valid>
+            </sanitizer>
+        </param>
+        <param name="aln_n" argument="-n" type="float" value="0.01" label="Maximum edit distance (-n)" help="bwa aln mismatch allowance; a fraction of the read length if smaller than 1, otherwise the absolute number of mismatches."/>
+        <param name="aln_l" argument="-l" type="integer" min="1" value="1024" label="Seed length (-l)" help="Take the first this many bases of the read as seed."/>
+        <param name="aln_k" argument="-k" type="integer" min="1" value="2" label="Maximum seed edit distance (-k)" help="Maximum number of mismatches allowed within the seed."/>
+        <param name="filter" type="boolean" truevalue="true" falsevalue="" checked="false" label="Filter out reads not mapping to the circularised genome?" help="Removes reads that do not map to the circular sequences."/>
+    </inputs>
+    <outputs>
+        <data name="output_bam" format="bam" label="${tool.name} on ${on_string}: Mapped BAM"/>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="1">
+            <conditional name="read_type">
+                <param name="read_type" value="single"/>
+                <param name="reads" value="mt_read.fastq" ftype="fastqsanger"/>
+            </conditional>
+            <param name="elongated_fasta" value="circularmapper-elongated.fa" ftype="fasta"/>
+            <param name="elongated_ids" value="circularmapper-elongated.ids" ftype="tabular"/>
+            <param name="reference" value="circularmapper-ref.fa" ftype="fasta"/>
+            <param name="elongation" value="5"/>
+            <param name="sample_name" value="test"/>
+            <param name="library_name" value="lib1"/>
+            <output name="output_bam" ftype="bam" decompress="true">
+                <assert_contents>
+                    <!-- realignsamfile must project onto the original reference:
+                         an unprojected run keeps the elongated header (LN:405)
+                         and passes every size check -->
+                    <has_text text="@SQ&#9;SN:MT&#9;LN:400"/>
+                    <has_text text="@RG&#9;ID:ILLUMINA-test_lib1&#9;SM:test&#9;LB:lib1&#9;PL:illumina"/>
+                    <has_text text="MT_read1"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="read_type">
+                <param name="read_type" value="paired"/>
+                <param name="reads1" value="mt_r1.fastq" ftype="fastqsanger"/>
+                <param name="reads2" value="mt_r2.fastq" ftype="fastqsanger"/>
+            </conditional>
+            <param name="elongated_fasta" value="circularmapper-elongated.fa" ftype="fasta"/>
+            <param name="elongated_ids" value="circularmapper-elongated.ids" ftype="tabular"/>
+            <param name="reference" value="circularmapper-ref.fa" ftype="fasta"/>
+            <param name="elongation" value="5"/>
+            <param name="sample_name" value="test"/>
+            <param name="library_name" value="lib1"/>
+            <output name="output_bam" ftype="bam" decompress="true">
+                <assert_contents>
+                    <has_text text="@SQ&#9;SN:MT&#9;LN:400"/>
+                    <has_text text="@SQ&#9;SN:chr1&#9;LN:1600"/>
+                    <has_text text="@RG&#9;ID:ILLUMINA-test_lib1&#9;SM:test&#9;LB:lib1&#9;PL:illumina"/>
+                    <has_text text="MT_pair"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="read_type">
+                <param name="read_type" value="paired_collection"/>
+                <param name="reads_collection">
+                    <collection type="paired">
+                        <element name="forward" ftype="fastqsanger" value="mt_r1.fastq"/>
+                        <element name="reverse" ftype="fastqsanger" value="mt_r2.fastq"/>
+                    </collection>
+                </param>
+            </conditional>
+            <param name="elongated_fasta" value="circularmapper-elongated.fa" ftype="fasta"/>
+            <param name="elongated_ids" value="circularmapper-elongated.ids" ftype="tabular"/>
+            <param name="reference" value="circularmapper-ref.fa" ftype="fasta"/>
+            <param name="elongation" value="5"/>
+            <param name="sample_name" value="test"/>
+            <param name="library_name" value="lib1"/>
+            <output name="output_bam" ftype="bam" decompress="true">
+                <assert_contents>
+                    <has_text text="@SQ&#9;SN:MT&#9;LN:400"/>
+                    <has_text text="@SQ&#9;SN:chr1&#9;LN:1600"/>
+                    <has_text text="@RG&#9;ID:ILLUMINA-test_lib1&#9;SM:test&#9;LB:lib1&#9;PL:illumina"/>
+                    <has_text text="MT_pair"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="read_type">
+                <param name="read_type" value="single"/>
+                <param name="reads" value="chr1_read.fastq" ftype="fastqsanger"/>
+            </conditional>
+            <param name="elongated_fasta" value="circularmapper-elongated.fa" ftype="fasta"/>
+            <param name="elongated_ids" value="circularmapper-elongated.ids" ftype="tabular"/>
+            <param name="reference" value="circularmapper-ref.fa" ftype="fasta"/>
+            <param name="elongation" value="5"/>
+            <param name="sample_name" value="test"/>
+            <param name="library_name" value="lib1"/>
+            <param name="filter" value="true"/>
+            <output name="output_bam" ftype="bam" decompress="true">
+                <assert_contents>
+                    <!-- circularfilter semantics: the non-circular read is removed
+                         and chr1's @SQ entry is dropped from the header, while the
+                         circular MT entry is kept (the output is header-only here) -->
+                    <has_text text="@SQ&#9;SN:MT&#9;LN:400"/>
+                    <not_has_text text="SN:chr1"/>
+                    <not_has_text text="chr1_read1"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="read_type">
+                <param name="read_type" value="single"/>
+                <param name="reads" value="mt_read.fastq" ftype="fastqsanger"/>
+            </conditional>
+            <param name="elongated_fasta" value="circularmapper-elongated.fa" ftype="fasta"/>
+            <param name="elongated_ids" value="circularmapper-elongated.ids" ftype="tabular"/>
+            <param name="reference" value="circularmapper-ref.fa" ftype="fasta"/>
+            <param name="elongation" value="5"/>
+            <param name="sample_name" value="test"/>
+            <param name="library_name" value="lib1"/>
+            <param name="pu" value="run1.lane1"/>
+            <output name="output_bam" ftype="bam" decompress="true">
+                <assert_contents>
+                    <!-- PU must become its own tag, not be concatenated into PL
+                         (which rendered PL:illuminarun1.lane1 before) -->
+                    <has_text text="@RG&#9;ID:ILLUMINA-test_lib1&#9;SM:test&#9;LB:lib1&#9;PL:illumina&#9;PU:run1.lane1"/>
+                    <not_has_text text="illuminarun1"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="read_type">
+                <param name="read_type" value="single"/>
+                <param name="reads" value="mt_junction.fastq" ftype="fastqsanger"/>
+            </conditional>
+            <param name="elongated_fasta" value="circularmapper-elongated.fa.gz" ftype="fasta.gz"/>
+            <param name="elongated_ids" value="circularmapper-elongated.ids" ftype="tabular"/>
+            <param name="reference" value="circularmapper-ref.fa.gz" ftype="fasta.gz"/>
+            <param name="elongation" value="5"/>
+            <param name="sample_name" value="test"/>
+            <param name="library_name" value="lib1"/>
+            <!-- The read splits into 45M5S at position 356 and 45S5M at position 1;
+                 MD/NM tags must describe the two projected alignments. -->
+            <output name="output_bam" file="circularmapper-junction.bam" ftype="bam"/>
+        </test>
+    </tests>
+    <help format="restructuredtext"><![CDATA[
+**What it does**
+
+CircularMapper maps sequencing reads against an *elongated* reference and projects the alignments back onto the
+original reference. Circular molecules (mitochondrial genomes, plasmids, bacterial chromosomes) are
+conventionally broken at an arbitrary position to make a linear reference; reads spanning that artificial break
+cannot map. Mapping against the elongated reference (produced by the **CircularGenerator** tool) lets such
+reads align across the boundary, after which the realignment step converts the coordinates back to the original
+reference.
+
+**Workflow**
+
+1. ``bwa index`` the elongated reference.
+2. ``bwa aln`` the reads (seed-based short-read alignment).
+3. ``bwa samse`` / ``bwa sampe`` (single-end / paired-end) with a read group derived from the sample, library,
+   and platform parameters.
+4. ``realignsamfile`` projects the alignments from the elongated reference back onto the original reference;
+   optionally reads that did not map to the circularised sequences are filtered out. Filtering also removes the ``@SQ`` entries of non-circular sequences from the
+   output header, so the header then lists only the circularised sequences.
+5. ``samtools sort`` sorts the projected alignments by coordinate, and ``samtools calmd`` recomputes MD/NM tags
+   against the original reference. This repairs the tags of reads split across the circular junction.
+
+**Inputs**
+
+FASTQ reads (single-end or paired-end), the elongated reference and elongated sequence identifiers from the
+CircularGenerator tool, the original reference FASTA, and the elongation factor (which must match the one used
+to produce the elongated reference).
+
+**Outputs**
+
+A coordinate-sorted, indexed BAM mapped against the original reference.
+
+    ]]></help>
+    <citations>
+        <!-- Peltzer et al. 2016, EAGER (describes the CircularMapper workflow); the
+             previously cited 10.1186/s13059-018-1571-2 does not exist -->
+        <citation type="doi">10.1186/s13059-016-0918-z</citation>
+    </citations>
+    <creator>
+        <person givenName="Björn" familyName="Grüning" url="https://github.com/bgruening"/>
+    </creator>
+</tool>
