@@ -1,0 +1,197 @@
+<tool id="pmdtools" name="PMDTools" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>Postmortem DNA damage filtering and deamination profiling</description>
+    <macros>
+        <token name="@TOOL_VERSION@">0.60</token>
+        <token name="@VERSION_SUFFIX@">0</token>
+        <token name="@PROFILE@">25.1</token>
+    </macros>
+    <requirements>
+        <requirement type="package" version="@TOOL_VERSION@">pmdtools</requirement>
+        <requirement type="package" version="1.25">samtools</requirement>
+    </requirements>
+    <command detect_errors="exit_code"><![CDATA[
+## pmdtools reads a samtools calmd stream; without pipefail a calmd failure
+## would be masked by pmdtools' exit status (it prints a full table from an
+## empty stream), so establish pipefail where the shell supports it.
+set -o | grep -q pipefail && set -o pipefail;
+ln -s '$input' input.bam &&
+#if $reference.is_of_type('fasta.gz'):
+    gzip -cd '$reference' > reference.fa &&
+#else:
+    ln -s '$reference' reference.fa &&
+#end if
+samtools faidx reference.fa &&
+#if str($mode_cond.mode) == 'filter':
+samtools calmd input.bam reference.fa
+| pmdtools --threshold $mode_cond.threshold $treatment
+    #if $mode_cond.adjustbaseq:
+        --adjustbaseq
+    #end if
+    #if $mode_cond.writesamfield:
+        --writesamfield
+    #end if
+    --header
+| samtools view -Sb - > '$output_bam'
+#else:
+samtools calmd input.bam reference.fa
+| pmdtools $mode_cond.output_mode
+    --range $mode_cond.range
+    $treatment
+    #if $mode_cond.max_reads:
+        -n $mode_cond.max_reads
+    #end if
+> '$output_deamination'
+    #if $mode_cond.max_reads:
+        ## Reaching -n closes stdin early. Accept only calmd's SIGPIPE when
+        ## pmdtools succeeded; all other failures must still fail the job.
+        || { pipeline_status=( "\${PIPESTATUS[@]}" ); [ "\${pipeline_status[0]}" -eq 141 ] && [ "\${pipeline_status[1]}" -eq 0 ]; }
+    #end if
+#end if
+    ]]></command>
+    <inputs>
+        <param name="input" type="data" format="bam" label="Input BAM file" help="Coordinate-sorted BAM file with mapped reads. The MD tag required by PMDTools is computed from the reference with samtools calmd."/>
+        <param name="reference" type="data" format="fasta,fasta.gz" label="Reference FASTA" help="The reference genome the reads were aligned against."/>
+        <param name="treatment" type="select" label="UDG treatment of the library" help="Determines which cytosine/guanine positions are considered for the damage assessment">
+            <option value="--UDGminus" selected="true">None (UDGminus) - use all bases</option>
+            <option value="--UDGhalf">Half (UDGhalf) - use CpG context plus the terminal bases</option>
+            <option value="--CpG">Full (CpG) - use only CpG-context bases</option>
+        </param>
+        <conditional name="mode_cond">
+            <param name="mode" type="select" label="Operation mode">
+                <option value="filter" selected="true">Filter reads by postmortem damage score (PMD)</option>
+                <option value="deamination">Compute deamination patterns (C&gt;T / G&gt;A frequencies)</option>
+            </param>
+            <when value="filter">
+                <param argument="--threshold" type="float" value="0" label="PMD score threshold" help="Only output reads whose postmortem damage score is greater than or equal to this threshold (PMDTools keeps reads with score >= threshold)."/>
+                <param argument="--adjustbaseq" type="boolean" truevalue="--adjustbaseq" falsevalue="" checked="false" label="Adjust base quality scores?" help="Apply PMD-aware adjustment of base quality scores specific to C>T and G>A mismatches against the reference."/>
+                <param argument="--writesamfield" type="boolean" truevalue="--writesamfield" falsevalue="" checked="false" label="Write PMD score to the SAM record?" help="Add a 'DS:Z:' auxiliary field with the PMD score to each output record."/>
+            </when>
+            <when value="deamination">
+                <param name="output_mode" type="select" label="Output content" help="PMDTools prints the deamination pattern table (C&gt;T at the 5' end / G&gt;A at the 3' end) or, alternatively, the full per-position base frequency list consumed by the Platypus damage-aware genotyper. The two blocks are independent in PMDTools 0.60; this wrapper emits exactly one of them so the output stays a single table.">
+                    <option value="--deamination" selected="true">Deamination patterns (C&gt;T / G&gt;A frequencies)</option>
+                    <option value="--platypus">Platypus base frequency list</option>
+                </param>
+                <param argument="--range" type="integer" min="1" value="30" label="Deamination pattern range" help="Output deamination patterns for this many positions from the sequence terminus. Only used with the deamination output content."/>
+                <param argument="--number" name="max_reads" type="integer" min="1" value="" optional="true" label="Maximum number of reads" help="Stop after this many reads have been processed. Useful for very large BAM files."/>
+            </when>
+        </conditional>
+    </inputs>
+    <outputs>
+        <data name="output_bam" format="bam" label="${tool.name} on ${on_string}: Damage-filtered BAM">
+            <filter>mode_cond['mode'] == 'filter'</filter>
+        </data>
+        <data name="output_deamination" format="tabular" label="${tool.name} on ${on_string}: Deamination patterns">
+            <filter>mode_cond['mode'] == 'deamination'</filter>
+        </data>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="1">
+            <param name="input" value="pmdtools-in1.bam" ftype="bam"/>
+            <param name="reference" value="pmdtools-ref.fa" ftype="fasta"/>
+            <param name="treatment" value="--UDGminus"/>
+            <conditional name="mode_cond">
+                <param name="mode" value="filter"/>
+                <param name="threshold" value="2"/>
+            </conditional>
+            <output name="output_bam" ftype="bam">
+                <assert_contents>
+                    <!-- 347 B measured with the pinned samtools 1.25; degenerate
+                         outcomes are far outside the window (header-only 256 B,
+                         all six reads kept 445 B) -->
+                    <has_size value="347" delta="60"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="input" value="pmdtools-in1.bam" ftype="bam"/>
+            <param name="reference" value="pmdtools-ref.fa" ftype="fasta"/>
+            <param name="treatment" value="--UDGminus"/>
+            <conditional name="mode_cond">
+                <param name="mode" value="deamination"/>
+                <param name="output_mode" value="--deamination"/>
+                <param name="range" value="5"/>
+                <param name="max_reads" value="100"/>
+            </conditional>
+            <output name="output_deamination" ftype="tabular">
+                <assert_contents>
+                    <has_text text="CT"/>
+                    <has_text text="GA"/>
+                    <has_n_lines n="6" delta="1"/>
+                    <!-- row z=0 of the deamination table; the GA column carries
+                         0.5 for this fixture (an all-zeros table must fail); the
+                         trailing tab is part of pmdtools' row format -->
+                    <has_line_matching expression="^0\t0\.00000\t0\.00000\t0\.00000\t0\.00000\t0\.5\t0\.00000\t0\.00000\t0\.5\t$"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="input" value="pmdtools-in1.bam" ftype="bam"/>
+            <param name="reference" value="pmdtools-ref.fa" ftype="fasta"/>
+            <param name="treatment" value="--UDGminus"/>
+            <conditional name="mode_cond">
+                <param name="mode" value="deamination"/>
+                <param name="output_mode" value="--platypus"/>
+                <param name="range" value="5"/>
+                <param name="max_reads" value="100"/>
+            </conditional>
+            <output name="output_deamination" ftype="tabular">
+                <assert_contents>
+                    <has_text text="CT5"/>
+                    <not_has_text text="0.00000&#9; 0.00000&#9; 0.00000&#9; 0.00000&#9; 0.50000"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="input" value="pmdtools-many.bam" ftype="bam"/>
+            <param name="reference" value="pmdtools-ref.fa.gz" ftype="fasta.gz"/>
+            <param name="treatment" value="--UDGminus"/>
+            <conditional name="mode_cond">
+                <param name="mode" value="deamination"/>
+                <param name="output_mode" value="--deamination"/>
+                <param name="range" value="5"/>
+                <param name="max_reads" value="100"/>
+            </conditional>
+            <!-- Enough input to make calmd encounter SIGPIPE after pmdtools reaches -n. -->
+            <output name="output_deamination" file="pmdtools-limited.tsv" ftype="tabular"/>
+        </test>
+    </tests>
+    <help format="restructuredtext"><![CDATA[
+**What it does**
+
+PMDTools assesses and exploits postmortem DNA damage (PMD) in mapped sequencing reads. Reads are compared
+against the reference (``samtools calmd`` computes the MD tag), and a postmortem damage score is derived from
+the C>T / G>A mismatch patterns towards the read termini.
+
+**Filter mode**
+
+Filters the input BAM, keeping only reads whose PMD score exceeds the threshold, and writes a BAM (the SAM
+header is preserved). This is typically used to retain the most damaged, highest-confidence reads
+before genotyping. Optionally the PMD score can be written to each record (``DS:Z`` tag) and base quality
+scores can be adjusted in a PMD-aware manner.
+
+**Deamination mode**
+
+Tabulates the C>T (5') and G>A (3') deamination frequencies for the requested number of terminal positions,
+respecting the library's UDG treatment (which determines which cytosines are considered). Alternatively, the
+output content can be switched to the complete per-position base frequency list consumed by the Platypus
+damage-aware genotyper (--platypus in PMDTools; PMDTools prints the two blocks independently, so this wrapper
+emits exactly one of them and the output remains a single table).
+
+**UDG treatment**
+
+* **None (UDGminus)** - all bases are considered.
+* **Half (UDGhalf)** - CpG-context bases plus the first and last base of each read.
+* **Full (CpG)** - only cytosines/guanines in CpG dinucleotide context.
+
+**Inputs**
+
+A coordinate-sorted BAM file with mapped reads and the reference FASTA it was aligned against.
+
+    ]]></help>
+    <citations>
+        <citation type="doi">10.1073/pnas.1318934111</citation>
+    </citations>
+    <creator>
+        <person givenName="Björn" familyName="Grüning" url="https://github.com/bgruening"/>
+    </creator>
+</tool>
