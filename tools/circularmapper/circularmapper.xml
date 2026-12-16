@@ -3,13 +3,7 @@
     <macros>
         <import>macros.xml</import>
     </macros>
-    <requirements>
-        <requirement type="package" version="@WRAPPER_VERSION@">circularmapper</requirement>
-        <requirement type="package" version="0.7.17">bwa</requirement>
-        <!-- samtools must stay on 1.21: the co-solve with circularmapper 1.93.5 +
-             bwa 0.7.17 fails for samtools >= 1.22 (htslib/libzlib conflict) -->
-        <requirement type="package" version="1.21">samtools</requirement>
-    </requirements>
+    <expand macro="requirements"/>
     <!-- realignsamfile prints exceptions to stderr but exits 0 (e.g. when the
          elongated-ids file is missing it "succeeds" without projecting and the
          downstream sort still passes), so exit-code detection alone is not
@@ -39,16 +33,27 @@ bwa index elongated.fa &&
     #set $pu_tag = '\\tPU:' + str($pu)
 #end if
 
-#if str($read_type.read_type) == 'paired':
-    ln -s '$read_type.reads1' r1.fastq &&
-    ln -s '$read_type.reads2' r2.fastq &&
+#set $single = str($read_type.read_type) == 'single'
+#if $single:
+    ln -s '$read_type.reads' r1.fastq &&
+#else:
+    #if str($read_type.read_type) == 'paired':
+        #set $fq1 = $read_type.reads1
+        #set $fq2 = $read_type.reads2
+    #else:
+        #set $fq1 = $read_type.reads_collection.forward
+        #set $fq2 = $read_type.reads_collection.reverse
+    #end if
+    ln -s '$fq1' r1.fastq &&
+    ln -s '$fq2' r2.fastq &&
+#end if
+#if $single:
+    bwa aln -t "\${GALAXY_SLOTS:-1}" elongated.fa r1.fastq -n $aln_n -l $aln_l -k $aln_k -f r1.sai &&
+    bwa samse -r '@RG\tID:ILLUMINA-${sample_name}_${library_name}\tSM:${sample_name}\tLB:${library_name}\tPL:${platform}${pu_tag}' elongated.fa r1.sai r1.fastq > mapped.sam
+#else:
     bwa aln -t "\${GALAXY_SLOTS:-1}" elongated.fa r1.fastq -n $aln_n -l $aln_l -k $aln_k -f r1.sai &&
     bwa aln -t "\${GALAXY_SLOTS:-1}" elongated.fa r2.fastq -n $aln_n -l $aln_l -k $aln_k -f r2.sai &&
     bwa sampe -r '@RG\tID:ILLUMINA-${sample_name}_${library_name}\tSM:${sample_name}\tLB:${library_name}\tPL:${platform}${pu_tag}' elongated.fa r1.sai r2.sai r1.fastq r2.fastq > mapped.sam
-#else:
-    ln -s '$read_type.reads' r1.fastq &&
-    bwa aln -t "\${GALAXY_SLOTS:-1}" elongated.fa r1.fastq -n $aln_n -l $aln_l -k $aln_k -f r1.sai &&
-    bwa samse -r '@RG\tID:ILLUMINA-${sample_name}_${library_name}\tSM:${sample_name}\tLB:${library_name}\tPL:${platform}${pu_tag}' elongated.fa r1.sai r1.fastq > mapped.sam
 #end if
 && realignsamfile -Xmx"\${GALAXY_MEMORY_MB:-1024}m"
     -e $elongation
@@ -66,6 +71,7 @@ bwa index elongated.fa &&
             <param name="read_type" type="select" label="Read type">
                 <option value="single" selected="true">Single-end</option>
                 <option value="paired">Paired-end</option>
+                <option value="paired_collection">Paired-end collection</option>
             </param>
             <when value="single">
                 <param name="reads" type="data" format="fastqsanger,fastqsanger.gz" label="FASTQ reads"/>
@@ -73,6 +79,9 @@ bwa index elongated.fa &&
             <when value="paired">
                 <param name="reads1" type="data" format="fastqsanger,fastqsanger.gz" label="Forward (R1) FASTQ reads"/>
                 <param name="reads2" type="data" format="fastqsanger,fastqsanger.gz" label="Reverse (R2) FASTQ reads"/>
+            </when>
+            <when value="paired_collection">
+                <param name="reads_collection" type="data_collection" format="fastqsanger,fastqsanger.gz" collection_type="paired" label="Paired FASTQ collection" help="A paired collection with forward and reverse FASTQ reads; useful when the tool is mapped over a list of paired datasets."/>
             </when>
         </conditional>
         <param name="elongated_fasta" type="data" format="fasta,fasta.gz" label="Elongated reference FASTA" help="The elongated reference produced by the CircularGenerator tool, already indexed here with bwa index."/>
@@ -148,6 +157,31 @@ bwa index elongated.fa &&
                 <param name="read_type" value="paired"/>
                 <param name="reads1" value="mt_r1.fastq" ftype="fastqsanger"/>
                 <param name="reads2" value="mt_r2.fastq" ftype="fastqsanger"/>
+            </conditional>
+            <param name="elongated_fasta" value="circularmapper-elongated.fa" ftype="fasta"/>
+            <param name="elongated_ids" value="circularmapper-elongated.ids" ftype="tabular"/>
+            <param name="reference" value="circularmapper-ref.fa" ftype="fasta"/>
+            <param name="elongation" value="5"/>
+            <param name="sample_name" value="test"/>
+            <param name="library_name" value="lib1"/>
+            <output name="output_bam" ftype="bam" decompress="true">
+                <assert_contents>
+                    <has_text text="@SQ&#9;SN:MT&#9;LN:400"/>
+                    <has_text text="@SQ&#9;SN:chr1&#9;LN:1600"/>
+                    <has_text text="@RG&#9;ID:ILLUMINA-test_lib1&#9;SM:test&#9;LB:lib1&#9;PL:illumina"/>
+                    <has_text text="MT_pair"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="read_type">
+                <param name="read_type" value="paired_collection"/>
+                <param name="reads_collection">
+                    <collection type="paired">
+                        <element name="forward" ftype="fastqsanger" value="mt_r1.fastq"/>
+                        <element name="reverse" ftype="fastqsanger" value="mt_r2.fastq"/>
+                    </collection>
+                </param>
             </conditional>
             <param name="elongated_fasta" value="circularmapper-elongated.fa" ftype="fasta"/>
             <param name="elongated_ids" value="circularmapper-elongated.ids" ftype="tabular"/>
