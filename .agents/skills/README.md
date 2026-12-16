@@ -7,6 +7,8 @@
 - **License:** MIT — see [tool-dev/LICENSE](tool-dev/LICENSE)
 
 Do not edit files under `tool-dev/` directly in this repository; propose
-changes upstream in `galaxyproject/galaxy-skills` and re-sync, updating the
-recorded commit above (and keeping `tool-dev/LICENSE` in place).
+changes upstream in `galaxyproject/galaxy-skills`. The
+[Sync agent skills](../../.github/workflows/sync-skills.yaml) workflow checks
+for upstream changes every week and opens a PR that updates the copy and the
+recorded commit above. Maintainers can also start it by hand from the Actions tab.
 `skills-lock.json` is git-ignored because it records local sync state.
