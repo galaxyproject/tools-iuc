@@ -19,6 +19,14 @@ load()
     tokenizer are checked for custom-code hooks. The weights are handed to
     spacy-transformers (>= 2.0) as safetensors bytes, which it reads natively.
 
+Security premise: a model may only use functions and component factories that
+spaCy, spacy-transformers, thinc and spacy-legacy register themselves, and none of
+those can be made to run code or touch files outside the pipeline through the
+arguments a config gives them. Hooks that spaCy calls on the language class
+(nlp.before_creation, after_creation, after_pipeline_creation) are refused
+outright; no published model sets them. The Galaxy tools also set
+HF_HUB_OFFLINE/TRANSFORMERS_OFFLINE, so loading never reaches the network.
+
 Layout of the .safetensors file:
     metadata  "format" = "spacy-safetensors/1", plus name, version, spacy_version
     file::<path>                          uint8 tensor, bytes of one pipeline file
@@ -62,7 +70,11 @@ CODE_SUFFIXES = {
     ".py", ".pyc", ".pyo", ".pyx", ".pxd", ".pth", ".so", ".pyd", ".dll", ".dylib",
     ".sh", ".exe",
 }
-MAX_UNCOMPRESSED = 20 * 1024 ** 3  # zip bomb guard
+# Converting and loading keep the whole pipeline in memory (several copies), so
+# cap its size: also guards against zip bombs and disk-filling .safetensors files.
+MAX_SIZE = 4 * 1024 ** 3
+NLP_HOOKS = ("before_creation", "after_creation", "after_pipeline_creation")
+SHIM_KEYS = {"config", "state", "tokenizer", "_init_tokenizer_config", "_init_transformer_config"}
 
 
 class UnsafeModelError(ValueError):
@@ -95,6 +107,10 @@ def check_config(config_text):
         return getattr(func, "__module__", "").split(".")[0] in TRUSTED_PACKAGES
 
     def walk(node, where):
+        if isinstance(node, (list, tuple)):
+            for i, item in enumerate(node):
+                walk(item, f"{where}[{i}]")
+            return
         if not isinstance(node, dict):
             return
         for key, value in node.items():
@@ -105,6 +121,9 @@ def check_config(config_text):
             walk(value, f"{where}.{key}" if where else key)
 
     walk(cfg, "")
+    for hook in NLP_HOOKS:
+        if cfg.get("nlp", {}).get(hook) is not None:
+            raise UnsafeModelError(f"config [nlp] sets {hook}, which is not allowed")
 
     register_factories()  # spaCy registers its built-in factories lazily
     try:
@@ -125,8 +144,13 @@ def check_config(config_text):
 
 def check_hf_shim(msg, where):
     """Reject Hugging Face configs and tokenizers that would load custom code."""
-    if not isinstance(msg.get("config"), dict) or not isinstance(msg.get("tokenizer"), dict):
+    if set(msg) - SHIM_KEYS:
+        raise UnsafeModelError(f"{where}: unexpected transformer data {sorted(set(msg) - SHIM_KEYS)}")
+    if not isinstance(msg.get("config"), dict) or not msg["config"] or not isinstance(msg.get("tokenizer"), dict):
         raise UnsafeModelError(f"{where}: malformed transformer data")
+    # Only used to create a transformer from a Hugging Face name; a trained model has none.
+    if msg.get("_init_tokenizer_config") or msg.get("_init_transformer_config"):
+        raise UnsafeModelError(f"{where}: transformer data names a model to download")
     if "auto_map" in msg["config"]:
         raise UnsafeModelError(f"{where}: transformer config has auto_map (custom code)")
     for name, data in msg["tokenizer"].items():
@@ -154,7 +178,10 @@ def hf_shims(rel, data):
     found = []
     for n, node_shims in enumerate(outer["shims"]):
         for s, shim_bytes in enumerate(node_shims):
-            msg = srsly.msgpack_loads(shim_bytes)
+            try:
+                msg = srsly.msgpack_loads(shim_bytes)
+            except Exception:
+                raise UnsafeModelError(f"{rel}: malformed transformer data") from None
             if isinstance(msg, dict) and "state" in msg:
                 found.append((n, s, msg))
     return outer, found
@@ -194,8 +221,8 @@ def read_archive(path):
         # skip macOS resource forks and hidden entries such as .git/ or .gitattributes
         infos = [i for i in zf.infolist() if not i.is_dir() and not any(
             part.startswith(".") or part == "__MACOSX" for part in PurePosixPath(i.filename).parts)]
-        if sum(i.file_size for i in infos) > MAX_UNCOMPRESSED:
-            raise UnsafeModelError("archive is too large when uncompressed")
+        if sum(i.file_size for i in infos) > MAX_SIZE:
+            raise UnsafeModelError(f"archive is larger than {MAX_SIZE // 1024 ** 3} GB when uncompressed")
         roots = [i.filename[:-len("config.cfg")] for i in infos
                  if PurePosixPath(i.filename).name == "config.cfg"]
         if len(roots) != 1:
@@ -219,7 +246,10 @@ def read_archive(path):
 def state_to_tensors(state):
     if not state:
         return {}
+    if not isinstance(state, bytes):
+        raise UnsafeModelError("transformer weights are malformed")
     if state[:2] == b"PK":  # torch.save archive: restricted unpickler, tensors and containers only
+        # weights_only is only safe from torch 2.6 on (CVE-2025-32434); macros.xml pins torch for this.
         try:
             state_dict = torch.load(io.BytesIO(state), map_location="cpu", weights_only=True)
         except Exception as e:
@@ -227,7 +257,10 @@ def state_to_tensors(state):
             reason = next((line for line in lines if "unsupported" in line.lower()), lines[0] if lines else "")
             raise UnsafeModelError(f"transformer weights contain more than plain tensors, refused ({reason[:200]})") from None
     else:  # spacy-transformers >= 2.0 stores safetensors
-        state_dict = safetensors_load(state)
+        try:
+            state_dict = safetensors_load(state)
+        except Exception:
+            raise UnsafeModelError("transformer weights are neither a torch.save archive nor safetensors") from None
     if not isinstance(state_dict, dict) or not all(isinstance(v, torch.Tensor) for v in state_dict.values()):
         raise UnsafeModelError("transformer weights are not a plain state dict")
     # clone: safetensors refuses tensors that share memory (e.g. tied embeddings)
@@ -269,6 +302,8 @@ def convert(archive_path, out_path):
 
 def read_model(path):
     """Read and check a spacy-safetensors file: (files, weights, metadata)."""
+    if Path(path).stat().st_size > MAX_SIZE:
+        raise UnsafeModelError(f"{path} is larger than {MAX_SIZE // 1024 ** 3} GB")
     try:
         with safe_open(path, framework="pt") as f:
             metadata = f.metadata() or {}
@@ -323,6 +358,7 @@ def load(path, **spacy_load_kwargs):
     if set(weights) - used:
         raise UnsafeModelError("transformer weights without a matching model file")
 
+    # tempfile honours $TMPDIR, which Galaxy points into the job directory.
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         for rel, data in files.items():

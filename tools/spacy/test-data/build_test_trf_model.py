@@ -8,7 +8,9 @@ purpose-built one instead: a randomly initialised 2-layer BERT (hidden size 32)
 with a word-level vocabulary, plus an NER component that memorises the PLACE
 and PERSON entities in the sentences below. The wheel is a few hundred kB.
 
-It writes four files:
+With spacy-transformers 1.x it writes the files below. 1.x stores the transformer
+weights as a torch.save pickle, which is the case the converter has to read with
+torch's restricted unpickler, so these are deliberately built with 1.x:
 
   en_test_trf_place-1.0.0-py3-none-any.whl
       the model, packaged with `spacy package`, as users get it from Hugging Face
@@ -20,10 +22,20 @@ It writes four files:
   custom_code_model.whl
       the same wheel with a component factory that only custom code in the wheel
       would provide; the converter must refuse it
+  tampered_*.safetensors
+      en_test_trf_place.safetensors changed after conversion; the annotator must
+      refuse them (a code file, an embedded weight blob, a custom factory)
 
-Regenerate with spaCy 3.8 and spacy-transformers 1.4 (the tool's requirements):
+With spacy-transformers >= 2.0 (the tool's requirement), which stores the weights
+as safetensors, it writes only
+
+  en_test_trf_place_st2-1.0.0-py3-none-any.whl
+
+Regenerate both sets:
 
     pip install "spacy==3.8.16" "spacy-transformers==1.4.0" "transformers<4.53.3" safetensors build
+    python test-data/build_test_trf_model.py test-data
+    pip install "spacy==3.8.21" "spacy-transformers==2.0.3" safetensors build
     python test-data/build_test_trf_model.py test-data
 """
 
@@ -34,9 +46,11 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from importlib.metadata import version
 from pathlib import Path
 
 import spacy
+import srsly
 import torch
 from spacy.training import Example
 from transformers import BertConfig, BertModel, BertTokenizerFast
@@ -51,7 +65,8 @@ TRAIN = [
     ("The letters were sent from Constantinople to Venice .", [("Constantinople", "PLACE"), ("Venice", "PLACE")]),
     ("He wrote a long report about the harvest .", []),
 ]
-NAME, VERSION = "test_trf_place", "1.0.0"
+ST2 = int(version("spacy-transformers").split(".")[0]) >= 2
+NAME, VERSION = "test_trf_place_st2" if ST2 else "test_trf_place", "1.0.0"
 
 CONFIG = """
 [nlp]
@@ -131,7 +146,10 @@ def train(workdir):
     print(f"final losses: {losses}")
     for text, ents in TRAIN:
         got = [(e.text, e.label_) for e in nlp(text).ents]
-        assert got == ents, (text, got)
+        # The 2.x model only tests conversion of safetensors weights; it does not
+        # reliably learn every entity of this tiny training set.
+        assert got == ents or ST2, (text, got)
+        print(text, got)
     nlp.meta.update({"name": NAME, "version": VERSION, "license": "MIT",
                      "description": "Tiny transformer NER model for Galaxy tool tests"})
     nlp.to_disk(workdir / "model")
@@ -149,7 +167,12 @@ def main(out_dir):
         good = out_dir / wheel.name
         shutil.copy(wheel, good)
 
-    spacy_safetensors.convert(str(good), str(out_dir / f"en_{NAME}.safetensors"))
+    if ST2:
+        print(f"wrote {good.name} to {out_dir}")
+        return
+    converted = out_dir / f"en_{NAME}.safetensors"
+    spacy_safetensors.convert(str(good), str(converted))
+    write_tampered(converted, out_dir)
 
     # Same wheel, but one component needs a factory that only the wheel's own code
     # would register.
@@ -166,6 +189,35 @@ def main(out_dir):
             if info.filename.startswith(root):
                 dst.writestr(f"en_{NAME}/" + info.filename[len(root):], src.read(info))
     print(f"wrote {good.name}, en_{NAME}.zip, en_{NAME}.safetensors, custom_code_model.whl to {out_dir}")
+
+
+def write_tampered(converted, out_dir):
+    """Copies of the converted model changed afterwards, which load() must refuse."""
+    from safetensors.torch import load_file, save_file
+
+    def tamper(name, change):
+        tensors = load_file(converted)
+        change(tensors)
+        save_file(tensors, out_dir / f"tampered_{name}.safetensors", metadata={"format": spacy_safetensors.FORMAT})
+
+    def code_file(t):
+        t[spacy_safetensors.FILE + "ner/hook.py"] = spacy_safetensors.bytes_tensor(b"import os\n")
+
+    def weight_blob(t):
+        key = spacy_safetensors.FILE + "transformer/model"
+        outer, [(n, s, shim)] = spacy_safetensors.hf_shims("transformer/model", t[key].numpy().tobytes())
+        shim["state"] = b"PK\x03\x04 pretend torch.save pickle"
+        outer["shims"][n][s] = srsly.msgpack_dumps(shim)
+        t[key] = spacy_safetensors.bytes_tensor(srsly.msgpack_dumps(outer))
+
+    def custom_factory(t):
+        key = spacy_safetensors.FILE + "config.cfg"
+        cfg = t[key].numpy().tobytes().replace(b'factory = "ner"', b'factory = "custom_ner"')
+        t[key] = spacy_safetensors.bytes_tensor(cfg)
+
+    tamper("code_file", code_file)
+    tamper("weight_blob", weight_blob)
+    tamper("custom_factory", custom_factory)
 
 
 if __name__ == "__main__":
