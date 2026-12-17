@@ -3,136 +3,103 @@
     <macros>
         <import>macros.xml</import>
     </macros>
-    <creator>
-        <organization name="Norwegian Veterinary Institute" url="https://www.vetinst.no/"/>
-        <person givenName="Jeevan Karloss" familyName="Antony Samy" url="https://github.com/ajkarloss"/>
-    </creator>
-
-    <!-- Galaxy installs a single environment from these requirements.
-         -c prevents Snakemake from installing separate rule environments. -->
-    <requirements>
-        <requirement type="package" version="@TOOL_VERSION@">serovar_detector</requirement>
-    </requirements>
-
-    <version_command><![CDATA[
-serovar_detector --version
-    ]]></version_command>
-
+    <expand macro="requirements"/>
+    <version_command><![CDATA[serovar_detector --version]]></version_command>
     <command detect_errors="exit_code"><![CDATA[
 #import re
+#def stage_name($raw)
+    #set $name = re.sub('[^A-Za-z0-9_.-]', '_', $raw).lstrip('.')
+    #if re.search(r'_S[0-9]+_L[0-9]+$', $name)
+        #set $name = $name + '_sample'
+    #end if
+    #return $name
+#end def
 #set $mode = str($input_source.input_type)
+## Collect (name, forward, reverse) read pairs and (name, fasta) assemblies.
+#set $reads = []
+#set $assemblies = []
+#if $mode in ('reads_batch', 'assembly_batch', 'mixed_batch')
+    #set $read_ids = []
+    #set $assembly_ids = []
+    #if $mode in ('reads_batch', 'mixed_batch')
+        #for $pair in $input_source.reads_batch
+            #set $raw_id = str($pair.element_identifier)
+            #silent $read_ids.append($raw_id)
+            #silent $reads.append(($stage_name($raw_id), $pair.forward, $pair.reverse))
+        #end for
+    #end if
+    #if $mode in ('assembly_batch', 'mixed_batch')
+        #for $assembly in $input_source.assemblies_batch
+            #set $raw_id = str($assembly.element_identifier)
+            #silent $assembly_ids.append($raw_id)
+            #silent $assemblies.append(($stage_name($raw_id), $assembly))
+        #end for
+    #end if
+    ## The same identifier may occur in both collections for one isolate.
+    #set $raw_ids = set($read_ids + $assembly_ids)
+    #set $clean_ids = set()
+    #for $raw_id in $raw_ids
+        #silent $clean_ids.add($stage_name($raw_id))
+    #end for
+    #if '' in $clean_ids
+        echo 'ERROR: Empty sample identifier' >&2; exit 1;
+    #elif len($read_ids) != len(set($read_ids)) or len($assembly_ids) != len(set($assembly_ids)) or len($raw_ids) != len($clean_ids)
+        echo 'ERROR: Sample identifier collision after sanitization: staged names must be unique' >&2; exit 1;
+    #end if
+#else
+    ## Single sample: name from the assembly, forward reads or paired collection.
+    #if $mode in ('assembly', 'both')
+        #set $sn = $stage_name(re.sub(r'\.(fasta|fna|fa)$', '', str($input_source.assembly.name), flags=re.I)) or 'sample'
+        #silent $assemblies.append(($sn, $input_source.assembly))
+    #elif $mode == 'reads'
+        #set $sn = $stage_name(re.sub(r'([_.-]R?1(_001)?)?\.(fastq|fq)(\.gz)?$', '', str($input_source.r1.name), flags=re.I)) or 'sample'
+    #else
+        #set $sn = $stage_name(str($input_source.paired_reads.name)) or 'sample'
+        #silent $reads.append(($sn, $input_source.paired_reads.forward, $input_source.paired_reads.reverse))
+    #end if
+    #if $mode in ('reads', 'both')
+        #silent $reads.append(($sn, $input_source.r1, $input_source.r2))
+    #end if
+#end if
         export PYTHONNOUSERSITE=1 &&
-        mkdir -p inputs/reference inputs/reads inputs/assemblies results/tmp inputs/db_indices &&
+        mkdir -p inputs/reads inputs/assemblies results/tmp inputs/db_indices &&
         export TMPDIR="\$PWD/results/tmp" &&
         export TMP="\$TMPDIR" TEMP="\$TMPDIR" &&
-
-        #if $advanced.custom_database
-            cp '$advanced.custom_database' inputs/reference/galaxy_reference.fasta &&
-        #end if
-        ## Share read staging for all read input modes.
-        stage_read() {
-            if [ "\$2" = 'fastqsanger.gz' ]; then
-                ln -s "\$1" "\$3";
-            else
-                gzip -c "\$1" > "\$3";
-            fi;
-        } &&
-        ## Collection identifiers are unique before sanitization; check staged names in Cheetah.
-        #set $read_ids = []
-        #set $assembly_ids = []
-        #if $mode in ('reads_batch', 'mixed_batch')
-            #for $pair in $input_source.reads_batch
-                #set $unused = $read_ids.append(str($pair.element_identifier))
+        ## Upstream expects gzipped reads named <sample>_R1/_R2.fastq.gz.
+        #for $name, $forward, $reverse in $reads
+            #for $mate, $fastq in (('R1', $forward), ('R2', $reverse))
+                #if $fastq.ext == 'fastqsanger.gz'
+                    ln -s '$fastq' 'inputs/reads/${name}_${mate}.fastq.gz' &&
+                #else
+                    gzip -c '$fastq' > 'inputs/reads/${name}_${mate}.fastq.gz' &&
+                #end if
             #end for
-        #end if
-        #if $mode in ('assembly_batch', 'mixed_batch')
-            #for $assembly in $input_source.assemblies_batch
-                #set $unused = $assembly_ids.append(str($assembly.element_identifier))
-            #end for
-        #end if
-        ## The same original identifier may occur in both collections for one isolate.
-        #set $raw_ids = set($read_ids + $assembly_ids)
-        #set $clean_ids = []
-        #for $raw_id in $raw_ids
-            #set $clean_id = re.sub('[^A-Za-z0-9_.-]', '_', $raw_id).lstrip('.')
-            #if re.search(r'_S[0-9]+_L[0-9]+$', $clean_id)
-                #set $clean_id = $clean_id + '_sample'
-            #end if
-            #set $unused = $clean_ids.append($clean_id)
         #end for
-        #if '' in $clean_ids
-            echo 'ERROR: Empty sample identifier' >&2; exit 1;
-        #elif len($read_ids) != len(set($read_ids)) or len($assembly_ids) != len(set($assembly_ids)) or len($raw_ids) != len(set($clean_ids))
-            echo 'ERROR: Sample identifier collision after sanitization: staged names must be unique' >&2; exit 1;
-        #end if
-
-        #if $mode in ('assembly', 'both')
-            #set $sn = re.sub('[^A-Za-z0-9_.-]', '_', re.sub(r'\.(fasta|fna|fa)$', '', str($input_source.assembly.name), flags=re.I))
-        #elif $mode == 'reads'
-            #set $sn = re.sub('[^A-Za-z0-9_.-]', '_', re.sub(r'([_.-]R?1(_001)?)?\.(fastq|fq)(\.gz)?$', '', str($input_source.r1.name), flags=re.I))
-        #elif $mode == 'paired'
-            #set $sn = re.sub('[^A-Za-z0-9_.-]', '_', str($input_source.paired_reads.name))
-        #end if
-        #if $mode in ('assembly', 'both', 'reads', 'paired')
-            #set $sn = $sn.lstrip('.') or 'sample'
-            ## Upstream treats _S<number>_L<number> before _R1/_R2 as Illumina metadata.
-            ## Preserve read/assembly association by escaping that suffix in staged names.
-            #if re.search(r'_S[0-9]+_L[0-9]+$', $sn)
-                #set $sn = $sn + '_sample'
-            #end if
-        #end if
-        #if $mode in ('reads', 'both')
-            stage_read '$input_source.r1' '$input_source.r1.ext' 'inputs/reads/${sn}_R1.fastq.gz' &&
-            stage_read '$input_source.r2' '$input_source.r2.ext' 'inputs/reads/${sn}_R2.fastq.gz' &&
-        #elif $mode == 'paired'
-            stage_read '$input_source.paired_reads.forward' '$input_source.paired_reads.forward.ext' 'inputs/reads/${sn}_R1.fastq.gz' &&
-            stage_read '$input_source.paired_reads.reverse' '$input_source.paired_reads.reverse.ext' 'inputs/reads/${sn}_R2.fastq.gz' &&
-        #elif $mode in ('reads_batch', 'mixed_batch')
-            #for $pair in $input_source.reads_batch
-                #set $raw_id = str($pair.element_identifier)
-                #set $sn = re.sub('[^A-Za-z0-9_.-]', '_', $raw_id).lstrip('.')
-                #if re.search(r'_S[0-9]+_L[0-9]+$', $sn)
-                    #set $sn = $sn + '_sample'
-                #end if
-                stage_read '$pair.forward' '$pair.forward.ext' 'inputs/reads/${sn}_R1.fastq.gz' &&
-                stage_read '$pair.reverse' '$pair.reverse.ext' 'inputs/reads/${sn}_R2.fastq.gz' &&
-            #end for
-        #end if
-        #if $mode in ('assembly', 'both')
-            ln -s '$input_source.assembly' 'inputs/assemblies/${sn}.fasta' &&
-        #elif $mode in ('assembly_batch', 'mixed_batch')
-            #for $assembly in $input_source.assemblies_batch
-                #set $raw_id = str($assembly.element_identifier)
-                #set $sn = re.sub('[^A-Za-z0-9_.-]', '_', $raw_id).lstrip('.')
-                #if re.search(r'_S[0-9]+_L[0-9]+$', $sn)
-                    #set $sn = $sn + '_sample'
-                #end if
-                ln -s '$assembly' 'inputs/assemblies/${sn}.fasta' &&
-            #end for
-        #end if
+        #for $name, $fasta in $assemblies
+            ln -s '$fasta' 'inputs/assemblies/${name}.fasta' &&
+        #end for
 
         ## Snakemake initializes getpass.getuser(); IUC CI UID 1001 had no passwd entry.
         if ! python -c 'import getpass; getpass.getuser()' >/dev/null 2>&1; then
             export LOGNAME=galaxy;
         fi &&
         serovar_detector
-        #if $mode in ('reads', 'paired', 'reads_batch', 'both', 'mixed_batch')
+        #if $reads
             -r inputs/reads
         #end if
-        #if $mode in ('assembly', 'assembly_batch', 'both', 'mixed_batch')
+        #if $assemblies
             -a inputs/assemblies
         #end if
             -o results
             -p "\$PWD/inputs/db_indices"
         #if $advanced.custom_database
-            -D "\$PWD/inputs/reference/galaxy_reference.fasta"
+            -D '$advanced.custom_database'
         #end if
             -T '$advanced.threshold'
             -t "\${GALAXY_SLOTS:-1}"
             -c &&
         cp results/serovars.tsv '$serovars'
     ]]></command>
-
     <inputs>
         <conditional name="input_source">
             <param name="input_type" type="select" label="Input type">
@@ -145,207 +112,207 @@ serovar_detector --version
                 <option value="mixed_batch">List:paired reads and list of assemblies</option>
             </param>
             <when value="reads">
-                <param name="r1" type="data" format="fastqsanger,fastqsanger.gz" label="Forward FASTQ (R1)" />
-                <param name="r2" type="data" format="fastqsanger,fastqsanger.gz" label="Reverse FASTQ (R2)" />
+                <param name="r1" type="data" format="fastqsanger,fastqsanger.gz" label="Forward FASTQ (R1)"/>
+                <param name="r2" type="data" format="fastqsanger,fastqsanger.gz" label="Reverse FASTQ (R2)"/>
             </when>
             <when value="paired">
-                <param name="paired_reads" type="data_collection" collection_type="paired" format="fastqsanger,fastqsanger.gz" label="Paired FASTQ collection" />
+                <param name="paired_reads" type="data_collection" collection_type="paired" format="fastqsanger,fastqsanger.gz" label="Paired FASTQ collection"/>
             </when>
             <when value="reads_batch">
-                <param name="reads_batch" type="data_collection" collection_type="list:paired" format="fastqsanger,fastqsanger.gz" label="List of paired FASTQs" />
+                <param name="reads_batch" type="data_collection" collection_type="list:paired" format="fastqsanger,fastqsanger.gz" label="List of paired FASTQs"/>
             </when>
             <when value="assembly">
-                <param name="assembly" type="data" format="fasta" label="Genome assembly (FASTA)" />
+                <param name="assembly" type="data" format="fasta" label="Genome assembly (FASTA)"/>
             </when>
             <when value="assembly_batch">
-                <param name="assemblies_batch" type="data_collection" collection_type="list" format="fasta" label="List of FASTA assemblies" />
+                <param name="assemblies_batch" type="data_collection" collection_type="list" format="fasta" label="List of FASTA assemblies"/>
             </when>
             <when value="both">
-                <param name="r1" type="data" format="fastqsanger,fastqsanger.gz" label="Forward FASTQ (R1)" />
-                <param name="r2" type="data" format="fastqsanger,fastqsanger.gz" label="Reverse FASTQ (R2)" />
-                <param name="assembly" type="data" format="fasta" label="Matching assembly FASTA" />
+                <param name="r1" type="data" format="fastqsanger,fastqsanger.gz" label="Forward FASTQ (R1)"/>
+                <param name="r2" type="data" format="fastqsanger,fastqsanger.gz" label="Reverse FASTQ (R2)"/>
+                <param name="assembly" type="data" format="fasta" label="Matching assembly FASTA"/>
             </when>
             <when value="mixed_batch">
-                <param name="reads_batch" type="data_collection" collection_type="list:paired" format="fastqsanger,fastqsanger.gz" label="List of paired FASTQs" />
-                <param name="assemblies_batch" type="data_collection" collection_type="list" format="fasta" label="List of FASTA assemblies" />
+                <param name="reads_batch" type="data_collection" collection_type="list:paired" format="fastqsanger,fastqsanger.gz" label="List of paired FASTQs"/>
+                <param name="assemblies_batch" type="data_collection" collection_type="list" format="fasta" label="List of FASTA assemblies"/>
             </when>
         </conditional>
         <section name="advanced" title="Advanced options" expanded="false">
-            <param name="threshold" type="integer" value="98" min="0" max="100"
-                   label="Identity and coverage threshold (%)"
-                   help="Minimum percent identity and coverage for a capsule-gene hit. Set to 0 to disable." />
-            <param name="custom_database" type="data" format="fasta" optional="true"
-                   label="Custom capsule-gene reference FASTA"
-                   help="Leave empty to use the bundled reference. Gene identifiers must match the serovar profiles." />
+            <param name="threshold" type="integer" value="98" min="0" max="100" label="Identity and coverage threshold (%)" help="Minimum percent identity and coverage for a capsule-gene hit. Set to 0 to disable."/>
+            <param name="custom_database" type="data" format="fasta" optional="true" label="Custom capsule-gene reference FASTA" help="Leave empty to use the bundled reference. Gene identifiers must match the serovar profiles."/>
         </section>
     </inputs>
-
     <outputs>
-        <data name="serovars" format="tabular" label="${tool.name} on ${on_string}: serovars.tsv" />
+        <data name="serovars" format="tabular" label="${tool.name} on ${on_string}: serovars.tsv"/>
     </outputs>
-
     <!-- Test-data provenance:
          The positive assembly contains reference-derived S1
-         capsule genes cps1A, cps1B, cps1C and cps1D.
-         The FASTQ fixtures contain 619 simulated read pairs
-         generated deterministically from this assembly.
-         The negative assembly is synthetic.
-         No private NVI sequencing reads are included.
-         These tests establish software functionality,
+         capsule genes cps1A, cps1B, cps1C and cps1D.The FASTQ fixtures contain 619 simulated read pairs
+         generated deterministically from this assembly.The negative assembly is synthetic.
+         No private NVI sequencing reads are included. These tests establish software functionality,
          not independent biological prediction accuracy.
     -->
     <tests>
         <test expect_num_outputs="1">
             <conditional name="input_source">
-                <param name="input_type" value="assembly" />
-                <param name="assembly" value="synthetic_negative.fasta" ftype="fasta" />
+                <param name="input_type" value="assembly"/>
+                <param name="assembly" value="synthetic_negative.fasta" ftype="fasta"/>
             </conditional>
             <output name="serovars">
                 <assert_contents>
-                    <has_text_matching expression="^No serovars\s*$" />
+                    <has_text_matching expression="^No serovars\s*$"/>
                 </assert_contents>
             </output>
         </test>
         <test expect_num_outputs="1">
             <conditional name="input_source">
-                <param name="input_type" value="assembly" />
-                <param name="assembly" value="serovar1_positive.fasta" ftype="fasta" />
+                <param name="input_type" value="assembly"/>
+                <param name="assembly" value="serovar1_positive.fasta" ftype="fasta"/>
             </conditional>
             <section name="advanced">
-                <param name="threshold" value="98" />
+                <param name="threshold" value="98"/>
             </section>
             <output name="serovars">
                 <assert_contents>
-                    <has_text_matching expression="(?m)^serovar1_positive\tBlastn\tS1\t4 of 4\t" />
-                    <has_text text="cps1A, cps1B, cps1C, cps1D" />
+                    <has_text_matching expression="(?m)^serovar1_positive\tBlastn\tS1\t4 of 4\t"/>
+                    <has_text text="cps1A, cps1B, cps1C, cps1D"/>
                 </assert_contents>
             </output>
         </test>
         <test expect_num_outputs="1">
             <conditional name="input_source">
-                <param name="input_type" value="assembly_batch" />
+                <param name="input_type" value="assembly_batch"/>
                 <param name="assemblies_batch">
                     <collection type="list">
-                        <element name="positive" value="serovar1_positive.fasta" ftype="fasta" />
-                        <element name="negative" value="synthetic_negative.fasta" ftype="fasta" />
+                        <element name="positive" value="serovar1_positive.fasta" ftype="fasta"/>
+                        <element name="negative" value="synthetic_negative.fasta" ftype="fasta"/>
                     </collection>
                 </param>
             </conditional>
             <section name="advanced">
-                <param name="threshold" value="98" />
+                <param name="threshold" value="98"/>
             </section>
             <output name="serovars">
                 <assert_contents>
-                    <has_text_matching expression="(?m)^positive\tBlastn\tS1\t4 of 4\t" />
-                    <has_text text="cps1A, cps1B, cps1C, cps1D" />
+                    <has_text_matching expression="(?m)^positive\tBlastn\tS1\t4 of 4\t"/>
+                    <has_text text="cps1A, cps1B, cps1C, cps1D"/>
                 </assert_contents>
             </output>
         </test>
         <test expect_num_outputs="1">
             <conditional name="input_source">
-                <param name="input_type" value="assembly" />
-                <param name="assembly" value="serovar1_positive.fasta" ftype="fasta" />
+                <param name="input_type" value="assembly"/>
+                <param name="assembly" value="serovar1_positive.fasta" ftype="fasta"/>
             </conditional>
             <section name="advanced">
-                <param name="threshold" value="99" />
+                <param name="threshold" value="99"/>
             </section>
             <output name="serovars">
                 <assert_contents>
-                    <has_text_matching expression="(?m)^serovar1_positive\tBlastn\tS1\t4 of 4\t" />
-                    <has_text text="cps1A, cps1B, cps1C, cps1D" />
+                    <has_text_matching expression="(?m)^serovar1_positive\tBlastn\tS1\t4 of 4\t"/>
+                    <has_text text="cps1A, cps1B, cps1C, cps1D"/>
                 </assert_contents>
             </output>
         </test>
-
         <!-- Separate Sanger FASTQ datasets -->
         <test expect_num_outputs="1">
             <conditional name="input_source">
-                <param name="input_type" value="reads" />
-                <param name="r1" value="serovar1_simulated_R1.fastq.gz" ftype="fastqsanger.gz" />
-                <param name="r2" value="serovar1_simulated_R2.fastq.gz" ftype="fastqsanger.gz" />
+                <param name="input_type" value="reads"/>
+                <param name="r1" value="serovar1_simulated_R1.fastq.gz" ftype="fastqsanger.gz"/>
+                <param name="r2" value="serovar1_simulated_R2.fastq.gz" ftype="fastqsanger.gz"/>
             </conditional>
             <output name="serovars">
                 <assert_contents>
-                    <has_text_matching expression="(?m)^serovar1_simulated\tKMA\tS1\t4 of 4\t" />
-                    <has_text text="cps1A, cps1B, cps1C, cps1D" />
+                    <has_text_matching expression="(?m)^serovar1_simulated\tKMA\tS1\t4 of 4\t"/>
+                    <has_text text="cps1A, cps1B, cps1C, cps1D"/>
                 </assert_contents>
             </output>
         </test>
-
+        <!-- Uncompressed FASTQ datasets-->
+        <test expect_num_outputs="1">
+            <conditional name="input_source">
+                <param name="input_type" value="reads"/>
+                <param name="r1" value="serovar1_simulated_R1.fastq.gz" ftype="fastqsanger"/>
+                <param name="r2" value="serovar1_simulated_R2.fastq.gz" ftype="fastqsanger"/>
+            </conditional>
+            <output name="serovars">
+                <assert_contents>
+                    <has_text_matching expression="(?m)^[^\t\r\n]+\tKMA\tS1\t4 of 4\t"/>
+                    <has_text text="cps1A, cps1B, cps1C, cps1D"/>
+                </assert_contents>
+            </output>
+        </test>
         <!-- Paired FASTQ collection -->
         <test expect_num_outputs="1">
             <conditional name="input_source">
-                <param name="input_type" value="paired" />
+                <param name="input_type" value="paired"/>
                 <param name="paired_reads">
                     <collection type="paired">
-                        <element name="forward" value="serovar1_simulated_R1.fastq.gz" ftype="fastqsanger.gz" />
-                        <element name="reverse" value="serovar1_simulated_R2.fastq.gz" ftype="fastqsanger.gz" />
+                        <element name="forward" value="serovar1_simulated_R1.fastq.gz" ftype="fastqsanger.gz"/>
+                        <element name="reverse" value="serovar1_simulated_R2.fastq.gz" ftype="fastqsanger.gz"/>
                     </collection>
                 </param>
             </conditional>
             <output name="serovars">
                 <assert_contents>
-                    <has_text_matching expression="(?m)^[^\t\r\n]+\tKMA\tS1\t4 of 4\t" />
-                    <has_text text="cps1A, cps1B, cps1C, cps1D" />
+                    <has_text_matching expression="(?m)^[^\t\r\n]+\tKMA\tS1\t4 of 4\t"/>
+                    <has_text text="cps1A, cps1B, cps1C, cps1D"/>
                 </assert_contents>
             </output>
         </test>
-
         <!-- Mixed collections: same isolate identifier -->
         <test expect_num_outputs="1">
             <conditional name="input_source">
-                <param name="input_type" value="mixed_batch" />
+                <param name="input_type" value="mixed_batch"/>
                 <param name="reads_batch">
                     <collection type="list:paired">
                         <element name="isolate_1">
                             <collection type="paired">
-                                <element name="forward" value="serovar1_simulated_R1.fastq.gz" ftype="fastqsanger.gz" />
-                                <element name="reverse" value="serovar1_simulated_R2.fastq.gz" ftype="fastqsanger.gz" />
+                                <element name="forward" value="serovar1_simulated_R1.fastq.gz" ftype="fastqsanger.gz"/>
+                                <element name="reverse" value="serovar1_simulated_R2.fastq.gz" ftype="fastqsanger.gz"/>
                             </collection>
                         </element>
                     </collection>
                 </param>
                 <param name="assemblies_batch">
                     <collection type="list">
-                        <element name="isolate_1" value="serovar1_positive.fasta" ftype="fasta" />
+                        <element name="isolate_1" value="serovar1_positive.fasta" ftype="fasta"/>
                     </collection>
                 </param>
             </conditional>
             <output name="serovars">
                 <assert_contents>
-                    <has_text_matching expression="(?m)^isolate_1\tKMA\tS1\t4 of 4\t" />
-                    <has_text text="cps1A, cps1B, cps1C, cps1D" />
-                    <has_text_matching expression="(?m)^isolate_1\tBlastn\tS1\t4 of 4\t" />
+                    <has_text_matching expression="(?m)^isolate_1\tKMA\tS1\t4 of 4\t"/>
+                    <has_text text="cps1A, cps1B, cps1C, cps1D"/>
+                    <has_text_matching expression="(?m)^isolate_1\tBlastn\tS1\t4 of 4\t"/>
                 </assert_contents>
             </output>
         </test>
-
         <!-- Mixed collections: reject identifier collision -->
         <test expect_failure="true" expect_exit_code="1">
             <conditional name="input_source">
-                <param name="input_type" value="mixed_batch" />
+                <param name="input_type" value="mixed_batch"/>
                 <param name="reads_batch">
                     <collection type="list:paired">
                         <element name="isolate 1">
                             <collection type="paired">
-                                <element name="forward" value="serovar1_simulated_R1.fastq.gz" ftype="fastqsanger.gz" />
-                                <element name="reverse" value="serovar1_simulated_R2.fastq.gz" ftype="fastqsanger.gz" />
+                                <element name="forward" value="serovar1_simulated_R1.fastq.gz" ftype="fastqsanger.gz"/>
+                                <element name="reverse" value="serovar1_simulated_R2.fastq.gz" ftype="fastqsanger.gz"/>
                             </collection>
                         </element>
                     </collection>
                 </param>
                 <param name="assemblies_batch">
                     <collection type="list">
-                        <element name="isolate_1" value="serovar1_positive.fasta" ftype="fasta" />
+                        <element name="isolate_1" value="serovar1_positive.fasta" ftype="fasta"/>
                     </collection>
                 </param>
             </conditional>
             <assert_stderr>
-                <has_text text="ERROR: Sample identifier collision after sanitization:" />
+                <has_text text="ERROR: Sample identifier collision after sanitization:"/>
             </assert_stderr>
         </test>
     </tests>
-
     <help><![CDATA[
 **What it does**
 
@@ -397,8 +364,6 @@ The Galaxy integration is developed by the Norwegian Veterinary Institute
 (Veterinærinstituttet). The underlying software is developed by Kasper
 Thystrup Karstensen and collaborators. See the citation below.
     ]]></help>
-
-    <citations>
-        <citation type="doi">10.1099/mgen.0.001434</citation>
-    </citations>
+    <expand macro="creator"/>
+    <expand macro="citations"/>
 </tool>
