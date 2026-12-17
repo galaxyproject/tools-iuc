@@ -79,7 +79,7 @@ model.train(
     #if str($method.train_params.check_val_every_n_epoch) != '':
     check_val_every_n_epoch=$method.train_params.check_val_every_n_epoch,
     #end if
-    datasplitter_kwargs={'drop_last': adata.n_obs > $method.train_params.batch_size},
+    datasplitter_kwargs={'drop_last': False},
     plan_kwargs={'lr': $method.train_params.lr},
     @CMD_TRAINER_LOG_ARGS@
 )
@@ -136,7 +136,7 @@ scvi_model.train(
     #if str($method.train_params.check_val_every_n_epoch) != '':
     check_val_every_n_epoch=$method.train_params.check_val_every_n_epoch,
     #end if
-    datasplitter_kwargs={'drop_last': adata.n_obs > $method.train_params.batch_size},
+    datasplitter_kwargs={'drop_last': False},
     plan_kwargs={'lr': $method.train_params.lr},
     @CMD_TRAINER_LOG_ARGS@
 )
@@ -207,7 +207,7 @@ scanvi_model.train(
     #end if
     batch_size=$method.train_params.batch_size,
     accelerator='cpu',
-    datasplitter_kwargs={'drop_last': adata.n_obs > $method.train_params.batch_size},
+    datasplitter_kwargs={'drop_last': False},
     plan_kwargs={'lr': $method.train_params.lr},
     @CMD_TRAINER_LOG_ARGS@
 )
@@ -253,7 +253,7 @@ if len(query_model._labeled_indices) == 0:
             train_size=None,
             accelerator='cpu',
             batch_size=$method.query_transfer.query_batch_size,
-            datasplitter_kwargs={'drop_last': query_adata.n_obs > $method.query_transfer.query_batch_size},
+            datasplitter_kwargs={'drop_last': False},
             plan_kwargs={'weight_decay': 0.0},
             enable_progress_bar=False,
             logger=False,
@@ -266,7 +266,7 @@ else:
         train_size=None,
         accelerator='cpu',
         batch_size=$method.query_transfer.query_batch_size,
-        datasplitter_kwargs={'drop_last': query_adata.n_obs > $method.query_transfer.query_batch_size},
+        datasplitter_kwargs={'drop_last': False},
         plan_kwargs={'weight_decay': 0.0},
         enable_progress_bar=False,
         logger=False,
@@ -733,6 +733,103 @@ print(adata)
             <output name="anndata_out" ftype="h5ad">
                 <assert_contents>
                     <has_h5_keys keys="X,obsm/X_scVI_{7*7}_{__import__(&quot;os&quot;).system(&quot;printf PWNED%s MARKER&quot;)}"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 6: Dataset smaller than batch_size must train with drop_last=False -->
+        <test expect_num_outputs="1">
+            <param name="adata" value="scvi_reference.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="scvi"/>
+                <param name="layer" value="counts"/>
+                <section name="model_params">
+                    <param name="n_hidden" value="16"/>
+                    <param name="n_latent" value="5"/>
+                    <param name="n_layers" value="1"/>
+                    <param name="use_batch_norm" value="none"/>
+                </section>
+                <section name="train_params">
+                    <param name="max_epochs" value="2"/>
+                    <param name="batch_size" value="128"/>
+                </section>
+            </conditional>
+            <assert_stdout>
+                <has_text text="Stored scVI latent representation in adata.obsm['X_scVI']: (72, 5)"/>
+            </assert_stdout>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obsm/X_scVI"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 7: Non-divisible training set must preserve the incomplete batch -->
+        <test expect_num_outputs="1">
+            <param name="adata" value="scvi_reference.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="scvi"/>
+                <param name="layer" value="counts"/>
+                <section name="model_params">
+                    <param name="n_hidden" value="16"/>
+                    <param name="n_latent" value="5"/>
+                    <param name="n_layers" value="1"/>
+                    <param name="use_batch_norm" value="none"/>
+                </section>
+                <section name="train_params">
+                    <param name="max_epochs" value="2"/>
+                    <param name="batch_size" value="20"/>
+                    <param name="train_size" value="0.9"/>
+                </section>
+            </conditional>
+            <assert_stdout>
+                <has_text text="Stored scVI latent representation in adata.obsm['X_scVI']: (72, 5)"/>
+            </assert_stdout>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obsm/X_scVI"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 8: scANVI with small labeled subset and query smaller than batch_size -->
+        <test expect_num_outputs="2">
+            <param name="adata" value="scvi_reference.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="scanvi"/>
+                <param name="labels_key" value="cell_type"/>
+                <param name="unlabeled_category" value="Unknown"/>
+                <param name="layer" value="counts"/>
+                <conditional name="init_mode">
+                    <param name="pretrain_scvi" value="no"/>
+                </conditional>
+                <section name="model_params">
+                    <param name="n_hidden" value="16"/>
+                    <param name="n_latent" value="5"/>
+                    <param name="n_layers" value="1"/>
+                    <param name="use_batch_norm" value="none"/>
+                </section>
+                <section name="train_params">
+                    <param name="max_epochs" value="2"/>
+                    <param name="n_samples_per_label" value="5"/>
+                    <param name="batch_size" value="32"/>
+                </section>
+                <conditional name="query_transfer">
+                    <param name="use_query" value="yes"/>
+                    <param name="query_adata" value="scvi_query.h5ad"/>
+                    <param name="query_max_epochs" value="2"/>
+                    <param name="query_batch_size" value="32"/>
+                </conditional>
+            </conditional>
+            <assert_stdout>
+                <has_text text="Reference cells annotated: 72"/>
+                <has_text text="Query cells annotated: 24"/>
+            </assert_stdout>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obs/scANVI_pred,obsm/X_scANVI"/>
+                </assert_contents>
+            </output>
+            <output name="query_anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obs/scANVI_pred,obsm/X_scANVI"/>
                 </assert_contents>
             </output>
         </test>
