@@ -1,0 +1,246 @@
+<macros>
+    <token name="@TOOL_VERSION@">0.4.1</token>
+    <token name="@VERSION_SUFFIX@">0</token>
+    <token name="@PROFILE@">25.0</token>
+    <xml name="requirements">
+        <requirements>
+            <requirement type="package" version="@TOOL_VERSION@">sainsc</requirement>
+            <!-- Pin anndata to latest for h5ad format compatibility with downstream Galaxy tools -->
+            <requirement type="package" version="0.13.5">anndata</requirement>
+            <yield/>
+        </requirements>
+    </xml>
+    <xml name="creators">
+        <creator>
+            <person givenName="Amirhossein" familyName="Naghsh Nilchi" email="nilchia@informatik.uni-freiburg.de"/>
+            <organization name="European Galaxy Team" url="https://usegalaxy-eu.github.io/people"/>
+            <organization name="de.NBI" url="https://www.denbi.de"/>
+        </creator>
+    </xml>
+    <xml name="citations">
+        <citations>
+            <citation type="doi">10.1002/smtd.202401123</citation>
+            <yield/>
+        </citations>
+    </xml>
+    <xml name="version_command">
+        <version_command><![CDATA[python -c "import sainsc; print(sainsc.__version__)"]]></version_command>
+    </xml>
+    <!-- Sanitizers -->
+    <xml name="sanitize_query" token_validinitial="string.printable">
+        <sanitizer>
+            <valid initial="@VALIDINITIAL@">
+                <remove value="'"/>
+            </valid>
+        </sanitizer>
+    </xml>
+    <xml name="sanitize_numbers">
+        <sanitizer invalid_char="">
+            <valid initial="string.digits">
+                <add value="."/>
+                <add value=","/>
+                <add value="-"/>
+                <add value=" "/>
+            </valid>
+        </sanitizer>
+    </xml>
+    <!-- Common Inputs -->
+    <xml name="input_lazykde">
+        <param name="sainsc_h5" type="data" format="h5" label="Sainsc LazyKDE dataset (HDF5)" help="HDF5 file produced by Sainsc IO, Preprocess, or Cell Typing tools"/>
+    </xml>
+    <xml name="input_anndata">
+        <param name="adata" type="data" format="h5ad" label="Annotated data matrix (AnnData)"/>
+    </xml>
+    <xml name="param_crop_optional">
+        <conditional name="crop_cond">
+            <param name="do_crop" type="select" label="Crop region of interest (ROI)?">
+                <option value="no" selected="true">No</option>
+                <option value="yes">Yes</option>
+            </param>
+            <when value="no"/>
+            <when value="yes">
+                <param name="x_min" type="integer" value="" optional="true" min="0" label="X minimum (pixels)" help="Leave empty to start from 0"/>
+                <param name="x_max" type="integer" value="" optional="true" min="1" label="X maximum (pixels)" help="Leave empty to extend to maximum X"/>
+                <param name="y_min" type="integer" value="" optional="true" min="0" label="Y minimum (pixels)" help="Leave empty to start from 0"/>
+                <param name="y_max" type="integer" value="" optional="true" min="1" label="Y maximum (pixels)" help="Leave empty to extend to maximum Y"/>
+            </when>
+        </conditional>
+    </xml>
+    <xml name="param_scalebar">
+        <conditional name="scalebar_cond">
+            <param argument="scalebar" type="select" label="Add scalebar?">
+                <option value="True" selected="true">Yes</option>
+                <option value="False">No</option>
+            </param>
+            <when value="False"/>
+            <when value="True">
+                <param name="location" type="select" label="Scalebar location">
+                    <option value="lower right" selected="true">Lower right</option>
+                    <option value="lower left">Lower left</option>
+                    <option value="upper right">Upper right</option>
+                    <option value="upper left">Upper left</option>
+                </param>
+                <param name="box_alpha" type="float" value="0.0" min="0.0" max="1.0" label="Scalebar box alpha"/>
+                <param name="color" type="text" value="white" label="Scalebar color">
+                    <expand macro="sanitize_query"/>
+                </param>
+            </when>
+        </conditional>
+    </xml>
+    <xml name="param_im_kwargs">
+        <param name="cmap" type="text" value="viridis" optional="true" label="Colormap" help="Matplotlib colormap name (e.g. viridis, magma, plasma, inferno, gray)">
+            <expand macro="sanitize_query"/>
+        </param>
+        <param name="vmin" type="float" value="" optional="true" label="Minimum color scale value (vmin)"/>
+        <param name="vmax" type="float" value="" optional="true" label="Maximum color scale value (vmax)"/>
+    </xml>
+    <xml name="param_plot_format">
+        <param name="format" type="select" label="Output plot format">
+            <option value="png" selected="true">PNG</option>
+            <option value="pdf">PDF</option>
+            <option value="svg">SVG</option>
+        </param>
+        <param name="dpi" type="integer" value="150" min="50" max="600" label="Resolution (DPI)" help="Dots per inch for saved figure"/>
+    </xml>
+    <!-- Common Outputs -->
+    <xml name="output_lazykde">
+        <data name="output_h5" format="h5" from_work_dir="sainsc_data.h5" label="${tool.name} on ${on_string}: LazyKDE (HDF5)"/>
+    </xml>
+    <xml name="output_plot">
+        <data name="out_plot" format="png" from_work_dir="plot.out" label="${tool.name} (${method.method}) on ${on_string}">
+            <change_format>
+                <when input="plot_options.format" value="pdf" format="pdf"/>
+                <when input="plot_options.format" value="svg" format="svg"/>
+            </change_format>
+        </data>
+    </xml>
+    <!-- Shared Command & Script Tokens -->
+    <token name="@CMD_RUN_SCRIPT@"><![CDATA[
+cat '$script_file' &&
+python '$script_file'
+    ]]></token>
+    <token name="@CMD_ANNDATA_SETTINGS@"><![CDATA[
+import anndata
+if hasattr(anndata, "settings") and hasattr(anndata.settings, "allow_write_nullable_strings"):
+    anndata.settings.allow_write_nullable_strings = True
+    ]]></token>
+    <!-- Pickle-free HDF5 serialization for sainsc.LazyKDE -->
+    <token name="@CMD_SAINSC_H5_IO@"><![CDATA[
+import os
+import h5py
+import numpy as np
+from scipy.sparse import csr_array
+from sainsc import GridCounts, LazyKDE
+
+N_THREADS = int(os.environ.get("GALAXY_SLOTS", 1))
+
+
+def save_lazykde_h5(lk, path):
+    genes = lk.genes
+    rows_list, cols_list, data_list, nnz_list = [], [], [], []
+    for g in genes:
+        coo = lk.counts[g].tocoo()
+        nnz_list.append(coo.nnz)
+        if coo.nnz:
+            rows_list.append(coo.row.astype(np.int32, copy=False))
+            cols_list.append(coo.col.astype(np.int32, copy=False))
+            data_list.append(coo.data.astype(np.uint32, copy=False))
+
+    all_rows = np.concatenate(rows_list) if rows_list else np.empty(0, dtype=np.int32)
+    all_cols = np.concatenate(cols_list) if cols_list else np.empty(0, dtype=np.int32)
+    all_data = np.concatenate(data_list) if data_list else np.empty(0, dtype=np.uint32)
+    str_dt = h5py.string_dtype(encoding="utf-8")
+
+    with h5py.File(path, "w") as f:
+        f.attrs["sainsc_format"] = "LazyKDE"
+        f.attrs["shape"] = np.array(lk.shape, dtype=np.int64)
+        if lk.resolution is not None:
+            f.attrs["resolution"] = float(lk.resolution)
+
+        cg = f.create_group("counts")
+        cg.create_dataset("genes", data=np.array(genes, dtype=object), dtype=str_dt)
+        cg.create_dataset("nnz", data=np.array(nnz_list, dtype=np.uint64))
+        cg.create_dataset("row", data=all_rows, compression="gzip")
+        cg.create_dataset("col", data=all_cols, compression="gzip")
+        cg.create_dataset("data", data=all_data, compression="gzip")
+
+        for attr in (
+            "kernel",
+            "total_mRNA",
+            "total_mRNA_KDE",
+            "background",
+            "celltype_map",
+            "cosine_similarity",
+            "assignment_score",
+        ):
+            val = getattr(lk, attr)
+            if val is not None:
+                f.create_dataset(attr, data=val, compression="gzip")
+
+        if lk.local_maxima is not None:
+            f.create_dataset("local_maxima_x", data=np.asarray(lk.local_maxima[0], dtype=np.int64), compression="gzip")
+            f.create_dataset("local_maxima_y", data=np.asarray(lk.local_maxima[1], dtype=np.int64), compression="gzip")
+
+        if lk.celltypes is not None:
+            f.create_dataset("celltypes", data=np.array(lk.celltypes, dtype=object), dtype=str_dt)
+
+
+def load_lazykde_h5(path, n_threads=N_THREADS):
+    with h5py.File(path, "r") as f:
+        shape = tuple(int(v) for v in f.attrs["shape"])
+        resolution = float(f.attrs["resolution"]) if "resolution" in f.attrs else None
+
+        cg = f["counts"]
+        genes = [g.decode("utf-8") if isinstance(g, bytes) else str(g) for g in cg["genes"][:]]
+        nnz = cg["nnz"][:]
+        all_rows = cg["row"][:]
+        all_cols = cg["col"][:]
+        all_data = cg["data"][:]
+
+        counts_dict = {}
+        offset = 0
+        for g, n in zip(genes, nnz):
+            n = int(n)
+            r = all_rows[offset : offset + n]
+            c = all_cols[offset : offset + n]
+            d = all_data[offset : offset + n]
+            offset += n
+            counts_dict[g] = csr_array((d, (r, c)), shape=shape, dtype=np.uint32)
+
+        gc = GridCounts(counts_dict, resolution=resolution, n_threads=n_threads)
+        lk = LazyKDE(gc, n_threads=n_threads)
+
+        if "kernel" in f:
+            lk.kernel = f["kernel"][:]
+        if "total_mRNA" in f:
+            lk._total_mRNA = f["total_mRNA"][:]
+        if "total_mRNA_KDE" in f:
+            lk._total_mRNA_KDE = f["total_mRNA_KDE"][:]
+        if "background" in f:
+            lk._background = f["background"][:].astype(bool)
+        if "local_maxima_x" in f and "local_maxima_y" in f:
+            lk._local_maxima = (f["local_maxima_x"][:], f["local_maxima_y"][:])
+        if "celltype_map" in f:
+            lk._celltype_map = f["celltype_map"][:]
+        if "cosine_similarity" in f:
+            lk._cosine_similarity = f["cosine_similarity"][:]
+        if "assignment_score" in f:
+            lk._assignment_score = f["assignment_score"][:]
+        if "celltypes" in f:
+            lk._celltypes = [
+                c.decode("utf-8") if isinstance(c, bytes) else str(c) for c in f["celltypes"][:]
+            ]
+
+    return lk
+    ]]></token>
+    <token name="@CMD_PARSE_CROP@"><![CDATA[
+crop = None
+#if str($method.crop_cond.do_crop) == 'yes':
+x_min = int($method.crop_cond.x_min) if str($method.crop_cond.x_min).strip() else None
+x_max = int($method.crop_cond.x_max) if str($method.crop_cond.x_max).strip() else None
+y_min = int($method.crop_cond.y_min) if str($method.crop_cond.y_min).strip() else None
+y_max = int($method.crop_cond.y_max) if str($method.crop_cond.y_max).strip() else None
+crop = ((x_min, x_max), (y_min, y_max))
+#end if
+    ]]></token>
+</macros>
