@@ -1,0 +1,67 @@
+name: Sync agent skills
+# Opens a PR when the vendored tool-dev skill differs from galaxyproject/galaxy-skills.
+# The PR is opened with GITHUB_TOKEN, so a maintainer has to approve its CI runs.
+on:
+  schedule:
+    - cron: "41 4 * * 1"  # Mondays at 04:41 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  sync:
+    if: github.repository == 'galaxyproject/tools-iuc' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: sync-tool-dev-skill
+      SKILL: .agents/skills/tool-dev
+      README: .agents/skills/README.md
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Copy the skill and open or update the PR
+        run: |
+          upstream="$RUNNER_TEMP/galaxy-skills"
+          git clone --quiet --depth 1 https://github.com/galaxyproject/galaxy-skills "$upstream"
+          commit=$(git -C "$upstream" rev-parse HEAD)
+
+          rm -rf "$SKILL"
+          cp -R "$upstream/dev-skills/tool-dev" "$SKILL"
+          cp "$upstream/LICENSE" "$SKILL/LICENSE"
+          # --force: the Python rules in .gitignore must not drop upstream files
+          git add --all --force "$SKILL"
+          if git diff --cached --quiet; then
+            echo "The vendored skill is up to date."
+            exit 0
+          fi
+
+          # Leave an open PR alone if it already has this content, to keep its reviews and CI runs.
+          pr=$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository --jq '.[] | select(.isCrossRepository | not) | .number')
+          if [ -n "$pr" ]; then
+            git fetch --quiet --depth 1 origin "$BRANCH"
+            if git diff --cached --quiet FETCH_HEAD -- "$SKILL"; then
+              echo "PR #$pr already has the current skill."
+              exit 0
+            fi
+          fi
+
+          sed -i -E "s/[0-9a-f]{40}/$commit/g" "$README"
+          git add "$README"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --quiet -C "$BRANCH"
+          git commit --quiet -m "Sync tool-dev skill with galaxy-skills ${commit:0:7}"
+          git push --force origin "$BRANCH"
+
+          if [ -z "$pr" ]; then
+            gh pr create --base main --head "$BRANCH" \
+              --title "Sync tool-dev skill with galaxy-skills" \
+              --body "Updates \`$SKILL\` to match [galaxyproject/galaxy-skills](https://github.com/galaxyproject/galaxy-skills/tree/main/dev-skills/tool-dev). The copied commit is recorded in \`$README\`. Propose changes to the skill in galaxy-skills, not in this PR.
+
+          Opened by the \"Sync agent skills\" workflow. CI only starts once a maintainer selects \"Approve workflows to run\"."
+          fi

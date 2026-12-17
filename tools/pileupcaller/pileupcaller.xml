@@ -1,0 +1,239 @@
+<tool id="pileupcaller" name="pileupCaller" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>Sample genotypes from low-coverage ancient DNA sequencing data (Eigenstrat)</description>
+    <macros>
+        <token name="@TOOL_VERSION@">1.6.0.0</token>
+        <token name="@VERSION_SUFFIX@">0</token>
+        <token name="@PROFILE@">25.1</token>
+    </macros>
+    <requirements>
+        <requirement type="package" version="@TOOL_VERSION@">sequencetools</requirement>
+        <requirement type="package" version="1.25">samtools</requirement>
+    </requirements>
+    <version_command>pileupCaller --version</version_command>
+    <command detect_errors="exit_code"><![CDATA[
+## two-stage pipeline: without pipefail an mpileup failure (e.g. truncated
+## BAM) would be masked by pileupCaller's exit status, yielding an
+## all-missing geno file reported as a successful job.
+set -o | grep -q pipefail && set -o pipefail;
+#if $reference.is_of_type('fasta.gz'):
+    gzip -cd '$reference' > reference.fa &&
+#else:
+    ln -s '$reference' reference.fa &&
+#end if
+samtools faidx reference.fa &&
+#for $i, $bam in enumerate($input_bams):
+    ln -s '$bam' 'sample_${i}.bam' &&
+#end for
+samtools mpileup -B --ignore-RG
+    -q $min_map_quality
+    -Q $min_base_quality
+    #if $bed:
+        -l '$bed'
+    #end if
+    -f reference.fa
+    #for $i, $bam in enumerate($input_bams):
+        'sample_${i}.bam'
+    #end for
+| pileupCaller
+    --$method_cond.method
+    #if str($method_cond.method) == 'majorityCall' and $method_cond.down_sampling:
+        --downSampling
+    #end if
+    #if str($seed) != '':
+        --seed $seed
+    #end if
+    -d $min_depth
+    #if str($transitions_mode) == 'SkipTransitions':
+        --skipTransitions
+    #else if str($transitions_mode) == 'TransitionsMissing':
+        --transitionsMissing
+    #else if str($transitions_mode) == 'SingleStrandMode':
+        --singleStrandMode
+    #end if
+    #if $sample_pop_name:
+        --samplePopName '$sample_pop_name'
+    #end if
+    #if $sample_names:
+        --sampleNames '$sample_names'
+    #else:
+        #set $names = ','.join([str($b.element_identifier).replace("'", '').replace(',', '_') for $b in $input_bams])
+        --sampleNames '$names'
+    #end if
+    -f '$snp_file'
+    -e eigenstrat_out
+    ]]></command>
+    <inputs>
+        <param name="input_bams" type="data" format="bam" multiple="true" min="1" label="Input BAM file(s)" help="Coordinate-sorted BAM file(s) with mapped reads; one output column is produced per sample in the given order."/>
+        <param name="reference" type="data" format="fasta,fasta.gz" label="Reference FASTA" help="The reference genome the reads were aligned against."/>
+        <param name="snp_file" type="data" format="tabular" label="SNP file" help="Positions to genotype, in EIGENSTRAT .snp format (columns: SNP name, chromosome, genetic position, 1-based position, reference allele, alternative allele)."/>
+        <param name="sample_names" type="text" optional="true" label="Sample names" help="Comma-separated sample names, one per input BAM, in the same order as the BAM files. Leave empty to use the dataset names as sample names (commas in dataset names are replaced with underscores)."/>
+        <conditional name="method_cond">
+            <param name="method" type="select" label="Calling method" help="randomHaploid samples one read at random per site; randomDiploid samples two reads at random (for heterozygosity estimation); majorityCall picks the most-supported allele.">
+                <option value="randomHaploid" selected="true">randomHaploid - sample one read at random</option>
+                <option value="majorityCall">majorityCall - pick the most-supported allele</option>
+                <option value="randomDiploid">randomDiploid - sample two reads at random</option>
+            </param>
+            <when value="randomHaploid"/>
+            <when value="randomDiploid"/>
+            <when value="majorityCall">
+                <param argument="--downSampling" name="down_sampling" type="boolean" truevalue="--downSampling" falsevalue="" checked="false" label="Downsample reads?" help="Sample from the total number of reads a number equal to --minDepth without replacement, mitigating reference bias. Recommended for rare-allele calling as '--majorityCall --downSampling' with a minimum depth of 3."/>
+            </when>
+        </conditional>
+        <param argument="-d" name="min_depth" type="integer" min="1" value="1" label="Minimum depth" help="Minimum number of reads for a genotype call; sites with fewer reads are declared missing."/>
+        <param argument="--seed" type="integer" value="" optional="true" label="Random seed" help="Seed for the random number generator; leave empty to seed from the system clock."/>
+        <param name="transitions_mode" type="select" label="Transitions handling" help="Relevant for damage-reduced analyses of ancient DNA: C>T / G>A transitions carry the deamination signal. SingleStrandMode enables handling of single-stranded library preparation data; it is mutually exclusive with the transition filters upstream, which is why they share this control.">
+            <option value="AllSites" selected="true">AllSites - use all sites</option>
+            <option value="TransitionsMissing">TransitionsMissing - mark transitions as missing</option>
+            <option value="SkipTransitions">SkipTransitions - skip transition SNPs entirely</option>
+            <option value="SingleStrandMode">SingleStrandMode - single-stranded library mode</option>
+        </param>
+        <param argument="--samplePopName" name="sample_pop_name" type="text" optional="true" label="Sample population name" help="Population label written to the third column of the .ind file (default: Unknown). A single name applies to all samples. Population labels are consumed by ADMIXTOOLS analyses (grouping, merges)."/>
+        <param argument="-l" name="bed" type="data" format="bed" optional="true" label="Restrict mpileup to regions (BED)" help="Optional BED file of regions to genotype (0-based positions); restricts the pileup to the listed regions."/>
+        <param name="min_map_quality" argument="-q" type="integer" min="0" value="30" label="Minimum mapping quality" help="Minimum mapping quality of reads used for genotyping."/>
+        <param name="min_base_quality" argument="-Q" type="integer" min="0" value="30" label="Minimum base quality" help="Minimum base quality of bases used for genotyping."/>
+    </inputs>
+    <outputs>
+        <data name="output_geno" format="tabular" from_work_dir="eigenstrat_out.geno" label="${tool.name} on ${on_string}: Genotypes (geno)"/>
+        <data name="output_snp" format="tabular" from_work_dir="eigenstrat_out.snp" label="${tool.name} on ${on_string}: SNP positions (snp)"/>
+        <data name="output_ind" format="tabular" from_work_dir="eigenstrat_out.ind" label="${tool.name} on ${on_string}: Sample names (ind)"/>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="3">
+            <param name="input_bams" value="pileupcaller-in1.bam" ftype="bam"/>
+            <param name="reference" value="pileupcaller-ref.fa" ftype="fasta"/>
+            <param name="snp_file" value="pileupcaller-snp.snp" ftype="tabular"/>
+            <conditional name="method_cond">
+                <param name="method" value="randomHaploid"/>
+            </conditional>
+            <param name="min_map_quality" value="0"/>
+            <param name="min_base_quality" value="0"/>
+            <output name="output_geno" ftype="tabular">
+                <assert_contents>
+                    <!-- deterministic output verified against the v1.6.0.0
+                         release binary: SNP1=2, SNP2=9 (no data), SNP3=0 -->
+                    <has_line line="2"/>
+                    <has_line line="9"/>
+                    <has_line line="0"/>
+                    <has_n_lines n="3"/>
+                </assert_contents>
+            </output>
+            <output name="output_snp" ftype="tabular">
+                <assert_contents>
+                    <has_text text="SNP1"/>
+                    <has_text text="SNP3"/>
+                </assert_contents>
+            </output>
+            <output name="output_ind" ftype="tabular">
+                <assert_contents>
+                    <!-- no sample names given: the dataset name is used -->
+                    <has_line line="pileupcaller-in1.bam&#9;U&#9;Unknown"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="3">
+            <param name="input_bams" value="pileupcaller-in1.bam" ftype="bam"/>
+            <param name="reference" value="pileupcaller-ref.fa" ftype="fasta"/>
+            <param name="snp_file" value="pileupcaller-snp.snp" ftype="tabular"/>
+            <param name="sample_names" value="test"/>
+            <conditional name="method_cond">
+                <param name="method" value="majorityCall"/>
+            </conditional>
+            <param name="min_depth" value="2"/>
+            <param name="seed" value="42"/>
+            <param name="transitions_mode" value="SkipTransitions"/>
+            <param name="min_map_quality" value="0"/>
+            <param name="min_base_quality" value="0"/>
+            <output name="output_geno" ftype="tabular">
+                <assert_contents>
+                    <!-- deterministic output verified against the v1.6.0.0
+                         release binary: only SNP3 (transversion) survives the
+                         transitions filter -->
+                    <has_line line="9"/>
+                    <has_n_lines n="1"/>
+                </assert_contents>
+            </output>
+            <output name="output_snp" ftype="tabular">
+                <assert_contents>
+                    <has_text text="SNP3"/>
+                    <not_has_text text="SNP1"/>
+                    <not_has_text text="SNP2"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="3">
+            <param name="input_bams" value="seed-zero.bam" ftype="bam"/>
+            <param name="reference" value="seed-zero-ref.fa.gz" ftype="fasta.gz"/>
+            <param name="snp_file" value="seed-zero.snp" ftype="tabular"/>
+            <param name="sample_names" value="test"/>
+            <conditional name="method_cond">
+                <param name="method" value="randomHaploid"/>
+            </conditional>
+            <param name="seed" value="0"/>
+            <!-- Every site has both A and C reads: losing the seed changes the calls. -->
+            <output name="output_geno" file="seed-zero.geno" ftype="tabular"/>
+            <output name="output_snp" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="100"/>
+                    <has_text text="SNP100"/>
+                </assert_contents>
+            </output>
+            <output name="output_ind" ftype="tabular">
+                <assert_contents>
+                    <has_line line="test&#9;U&#9;Unknown"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+    <help format="restructuredtext"><![CDATA[
+**What it does**
+
+pileupCaller samples genotypes from low-coverage sequencing data at a fixed set of SNP positions and writes the
+result in EIGENSTRAT format (``.geno`` / ``.snp`` / ``.ind``), the input format of analyses such as PCA and
+admixture (ADMIXTOOLS, ADMIXTOOLS 2).
+
+The input BAMs are converted to a multi-sample mpileup (``samtools mpileup -B``, disabling BAQ to reduce
+reference bias in low-coverage data), and pileupCaller samples one genotype per site and sample:
+
+* **randomHaploid** - one read is sampled at random and its allele used (haploid call).
+* **randomDiploid** - two reads are sampled at random without replacement (diploid call, for heterozygosity
+  estimation).
+* **majorityCall** - the allele supported by the most reads is used; with *downsampling*, reads are sampled
+  (without replacement) down to the minimum depth first, which mitigates reference bias in the majority
+  calling model.
+
+Sites covered by fewer reads than the minimum depth are declared missing. Reads with alleles that are neither
+of the two SNP-file alleles are removed (tri-allelic filtering).
+
+**Transitions handling**
+
+For ancient DNA, C>T / G>A transitions carry the cytosine-deamination signal; the transitions options allow
+marking them missing or skipping them entirely. *SingleStrandMode* enables handling of single-stranded library
+preparation data; upstream it is mutually exclusive with the transition filters, so it is offered as a choice of
+the same control.
+
+**Inputs**
+
+* One or more coordinate-sorted BAM files, the reference FASTA, and the SNP positions in EIGENSTRAT ``.snp``
+  format.
+* Optional BED file to restrict the pileup to specific regions (e.g. the 1240K capture panel).
+* The SNP file and the pileup must both be ordered by chromosome and position (pileupCaller aborts otherwise),
+  and chromosome naming should be consistent with the EIGENSTRAT datasets the output will later be merged with
+  (a ``chr`` prefix prevents merging with datasets named ``1, 2, ...``).
+
+**Outputs**
+
+* **Genotypes (geno)** - one character per site and sample, following the EIGENSTRAT convention: 0 = homozygous
+  for the alternative allele, 1 = heterozygous, 2 = homozygous for the reference allele, 9 = missing (note that
+  0/2 are the opposite of the intuitive 0 = reference; haploid calls are written as 0 or 2).
+* **SNP positions (snp)** - the SNP file used.
+* **Sample names (ind)** - one line per sample with three columns: sample name, sex (U = unspecified), and
+  population label (set via *Sample population name*; ADMIXTOOLS reads it for grouping and merges).
+
+    ]]></help>
+    <citations>
+        <citation type="doi">10.21105/joss.08634</citation>
+    </citations>
+    <creator>
+        <person givenName="Björn" familyName="Grüning" url="https://github.com/bgruening"/>
+    </creator>
+</tool>

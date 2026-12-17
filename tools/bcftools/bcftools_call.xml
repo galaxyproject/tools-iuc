@@ -8,6 +8,9 @@
             <param name="novel_rate_del" type="float" value="" optional="true" label="Novel rate for deletions" help="Likelihood of novel mutation for constrained trio calling, see man page for details"/>
             <param name="novel_rate_ins" type="float" value="" optional="true" label="Novel rate for insertions" help="Likelihood of novel mutation for constrained trio calling, see man page for details"/>
         </xml>
+        <xml name="macro_group_samples_tag">
+            <param argument="--group-samples-tag" type="text" value="" optional="true" label="Group Samples Tag" help="The tag to use with -G, by default FORMAT/QS and FORMAT/AD are checked automatically"/>
+        </xml>
         <token name="@NOVEL_RATE@">
             #set $novel_rate = []
             #if str($section.genotypes.novel_rate_snp):
@@ -45,7 +48,7 @@ bcftools @EXECUTABLE@
 #if $section.method == 'multiallelic':
     -m
     #if str($section.gvcf):
-        --gvcf $section.gvcf
+        --gvcf '$section.gvcf'
     #end if
     #if str($section.prior_freqs):
         --prior-freqs '$section.prior_freqs'
@@ -88,8 +91,18 @@ bcftools @EXECUTABLE@
 
 ## Input/output section
 #set $section = $sec_input_output
-${section.group_samples}
+#if $section.group_samples.group_samples_mode != 'none':
+    #if $section.group_samples.group_samples_mode == 'single':
+        --group-samples -
+    #else:
+        --group-samples '${section.group_samples.group_samples_file}'
+    #end if
+    #if $section.group_samples.group_samples_tag:
+        --group-samples-tag '${section.group_samples.group_samples_tag}'
+    #end if
+#end if
 ${section.keep_alts}
+${section.keep_unseen_allele}
 #if $section.format_fields:
     --format-fields '${section.format_fields}'
 #end if
@@ -102,6 +115,10 @@ ${section.variants_only}
 #if $section.output_tags
     --annotate $section.output_tags
 #end if
+
+## General options
+#set $section = $sec_general
+@NO_VERSION@
 
 @OUTPUT_TYPE@
 @THREADS@
@@ -154,7 +171,9 @@ For example: --prior-freqs REF_AN,REF_AC
                         <validator type="regex" message="The INFO tags (separated by a comma), e.g. AN,AC">^(\w+,\w+)?$</validator>
                     </param>
                     <param argument="--prior" type="float" value="1.1e-3" optional="true" label="Prior" help="Expected substitution rate"/>
-                    <param argument="--gvcf" type="integer" optional="true" label="Output also gVCF blocks of homozygous REF calls" help="The parameter value is the minimum per-sample depth required to include a site in the non-variant block"/>
+                    <param argument="--gvcf" type="text" value="" optional="true" label="Output also gVCF blocks of homozygous REF calls" help="Group non-variant sites into gVCF blocks by minimum per-sample DP. Either a single integer threshold or a comma-separated list of thresholds (e.g. 5,15)">
+                        <validator type="regex" message="An integer or comma-separated list of integers">^([0-9]+(,[0-9]+)*)?$</validator>
+                    </param>
                 </when>
                 <when value="consensus">
                     <conditional name="genotypes">
@@ -175,18 +194,31 @@ For example: --prior-freqs REF_AN,REF_AC
         <section name="sec_file_format" expanded="false" title="File format Options">
             <param argument="--ploidy" type="select" optional="true" label="Select predefined ploidy">
                 <option value="GRCh37">GRCh37 - Human Genome reference assembly GRCh37 / hg19</option>
-                <option value="GRCh38">GRCh37 - Human Genome reference assembly GRCh38 / hg38</option>
+                <option value="GRCh38">GRCh38 - Human Genome reference assembly GRCh38 / hg38</option>
                 <option value="X">X - Treat male samples as haploid and female as diploid regardless of the chromosome name</option>
-                <option value="Y">Y - Treat male samples as haploid and female as no-copy, regardless of the chromosome name"</option>
+                <option value="Y">Y - Treat male samples as haploid and female as no-copy, regardless of the chromosome name</option>
                 <option value="1">1 - Treat all samples as haploid</option>
             </param>
             <param argument="--ploidy-file" type="data" format="tabular" optional="true" label="Ploidy file" help="Space/tab-delimited list of CHROM,FROM,TO,SEX,PLOIDY"/>
-            <expand macro="macro_region_restrict"/>
-            <expand macro="macro_samples"/>
         </section>
         <section name="sec_input_output" expanded="false" title="Input/output Options">
-            <param argument="--group-samples" type="boolean" truevalue="--group-samples -" falsevalue="" label="Single Sample Calling" help="Group samples by population for single-sample calling (-G - is the only option implemented so far)"/>
+            <conditional name="group_samples">
+                <param name="group_samples_mode" type="select" label="Group samples for calling">
+                    <option value="none" selected="true">Do not group samples</option>
+                    <option value="single">Single-sample calling (-G -)</option>
+                    <option value="file">Group samples by population file (-G FILE)</option>
+                </param>
+                <when value="none" />
+                <when value="single">
+                    <expand macro="macro_group_samples_tag" />
+                </when>
+                <when value="file">
+                    <param name="group_samples_file" type="data" format="tabular" label="Group samples by population file" help="Group samples by population using a two-column tab-delimited file ('sample\tgroup') (-G FILE). Requires FORMAT/QS or other Number=R,Type=Integer tag such as FORMAT/AD."/>
+                    <expand macro="macro_group_samples_tag" />
+                </when>
+            </conditional>
             <param argument="--keep-alts" type="boolean" truevalue="--keep-alts" falsevalue="" label="Keep alts" help="Output all alternate alleles present in the alignments even if they do not appear in any of the genotypes"/>
+            <param argument="--keep-unseen-allele" type="boolean" truevalue="--keep-unseen-allele" falsevalue="" label="Keep unseen allele" help="Keep the unobserved allele &lt;*&gt; or &lt;NON_REF&gt;"/>
             <param argument="--format-fields" type="text" value="" optional="true" label="Comma-separated list of FORMAT fields to output for each sample" help="Currently GQ and GP fields are supported">
                 <validator type="regex" message="FORMAT terms separated by commas">^([A-Za-z]+(,[A-Za-z]+)*)?$</validator>
             </param>
@@ -201,6 +233,9 @@ For example: --prior-freqs REF_AN,REF_AC
                 <option value="FORMAT/GQ">FORMAT/GQ: Phred-scaled genotype quality</option>
                 <option value="FORMAT/GP">FORMAT/GP: Phred-scaled genotype posterior probabilities</option>
             </expand>
+        </section>
+        <section name="sec_general" expanded="false" title="General Options">
+            <expand macro="macro_no_version" />
         </section>
         <expand macro="macro_select_output_type"/>
     </inputs>
@@ -218,12 +253,20 @@ For example: --prior-freqs REF_AN,REF_AC
             <section name="sec_input_output">
                 <param name="variants_only" value="true"/>
             </section>
+            <section name="sec_general">
+                <param name="no_version" value="true"/>
+            </section>
             <param name="output_type" value="v"/>
             <output name="output_file">
                 <assert_contents>
                     <has_text text="DP4=2,4,8,11;MQ=49"/>
+                    <not_has_text text="bcftools_callCommand"/>
                 </assert_contents>
             </output>
+            <assert_command>
+                <has_text text="--variants-only"/>
+                <has_text text="--no-version"/>
+            </assert_command>
         </test>
         <test>
             <param name="input_file" ftype="vcf" value="mpileup.vcf"/>
@@ -343,7 +386,9 @@ For example: --prior-freqs REF_AN,REF_AC
             </section>
             <param name="output_type" value="v"/>
             <section name="sec_input_output">
-                <param name="group_samples" value="true"/>
+                <conditional name="group_samples">
+                    <param name="group_samples_mode" value="single"/>
+                </conditional>
             </section>
             <output name="output_file">
                 <assert_contents>
@@ -378,6 +423,68 @@ For example: --prior-freqs REF_AN,REF_AC
                 </assert_contents>
             </output>
         </test>
+        <!-- Test 1.24 parameters -->
+        <test>
+            <param name="input_file" ftype="vcf" value="mpileup.AD.vcf"/>
+            <section name="sec_consensus_variant_calling">
+                <conditional name="variant_calling">
+                    <param name="method" value="multiallelic"/>
+                </conditional>
+            </section>
+            <param name="output_type" value="v"/>
+            <section name="sec_input_output">
+                <conditional name="group_samples">
+                    <param name="group_samples_mode" value="single"/>
+                    <param name="group_samples_tag" value="AD"/>
+                </conditional>
+                <param name="keep_unseen_allele" value="true"/>
+            </section>
+            <section name="sec_general">
+                <param name="no_version" value="true"/>
+            </section>
+            <output name="output_file">
+                <assert_contents>
+                    <has_text text="DP=1"/>
+                </assert_contents>
+            </output>
+            <assert_command>
+                <has_text text="--group-samples-tag 'AD'"/>
+                <has_text text="--keep-unseen-allele"/>
+                <has_text text="--no-version"/>
+            </assert_command>
+        </test>
+        <!-- Test group_samples_file option -->
+        <test>
+            <param name="input_file" ftype="vcf" value="mpileup.AD.vcf"/>
+            <section name="sec_consensus_variant_calling">
+                <conditional name="variant_calling">
+                    <param name="method" value="multiallelic"/>
+                </conditional>
+            </section>
+            <param name="output_type" value="v"/>
+            <section name="sec_input_output">
+                <conditional name="group_samples">
+                    <param name="group_samples_mode" value="file"/>
+                    <param name="group_samples_file" value="mpileup.groups"/>
+                    <param name="group_samples_tag" value="AD"/>
+                </conditional>
+                <param name="keep_unseen_allele" value="true"/>
+            </section>
+            <section name="sec_general">
+                <param name="no_version" value="true"/>
+            </section>
+            <output name="output_file">
+                <assert_contents>
+                    <has_text text="DP=1"/>
+                </assert_contents>
+            </output>
+            <assert_command>
+                <has_text text="--group-samples '"/>
+                <has_text text="--group-samples-tag 'AD'"/>
+                <has_text text="--keep-unseen-allele"/>
+                <has_text text="--no-version"/>
+            </assert_command>
+        </test>
     </tests>
     <help><![CDATA[
 ==================================
@@ -395,6 +502,7 @@ The novel-rate option can be set to modify the likelihood of novel mutation for 
 
 @REGIONS_HELP@
 @TARGETS_HELP@
+@EXPRESSIONS_HELP@
 
 @BCFTOOLS_MANPAGE@#@EXECUTABLE@
 

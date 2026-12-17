@@ -1,4 +1,4 @@
-<tool id="collection_column_join" name="Column join" version="0.0.3">
+<tool id="collection_column_join" name="Column join" version="0.0.3+galaxy1">
     <description>on multiple datasets</description>
     <requirements>
         <requirement type="package" version="8.25">coreutils</requirement>
@@ -11,6 +11,16 @@
     ]]>
     </command>
     <configfiles>
+        <!-- The dataset names used as column labels are free text. They are kept in this
+             data file, one line per dataset (index, tab, label), which awk reads; they are
+             never written into the shell script itself. -->
+        <configfile name="collection_column_join_labels"><![CDATA[#import re
+#set $delimiter = '\t'
+#for $i, $tabular_item in enumerate( $input_tabular ):
+#set $label = re.sub( '[\\x00-\\x1f\\x7f]', ' ', str( $tabular_item.element_identifier ) )
+${i}${delimiter}${label}
+#end for
+]]></configfile>
         <configfile name="collection_column_join_script"><![CDATA[
 #!/bin/sh
 touch header0.tmp &&
@@ -19,20 +29,21 @@ touch output0.tmp &&
 #set $left_identifier_column = $identifier_column
 #set $tail_offset = int( str( $has_header ) ) + 1
 #for $i, $tabular_item in enumerate( $input_tabular ):
+    #set $read_label = 'BEGIN { while( ( getline line < "%s" ) > 0 ){ p = index( line, "%s" ); if( p > 0 && substr( line, 1, p - 1 ) == "%d" ){ label = substr( line, p + 1 ) } } }' % ( $collection_column_join_labels, $delimiter, $i )
     #if $old_col_in_header:
         #if $has_header:
-            head -n ${has_header} "${tabular_item}" | awk '{ n = split(\$0,arr,"${delimiter}"); ctr=1; for(i=1;i<=n;i++){ if( i != $identifier_column ){ if( ctr > 1) {printf("${delimiter}")}; printf( "${tabular_item.element_identifier}_%s", arr[i] ); ctr++ } }; printf( "\n" ); }' > input_header.tmp &&
+            head -n ${has_header} "${tabular_item}" | awk '${read_label} { n = split(\$0,arr,"${delimiter}"); ctr=1; for(i=1;i<=n;i++){ if( i != $identifier_column ){ if( ctr > 1) {printf("${delimiter}")}; printf( "%s_%s", label, arr[i] ); ctr++ } }; printf( "\n" ); }' > input_header.tmp &&
             tail -n +${tail_offset} "${tabular_item}" | LC_ALL=C sort -t "${delimiter}" -k $identifier_column > input_file.tmp &&
         #else:
-            awk '{ n = split(\$0,arr,"${delimiter}"); ctr=1; for(i=1;i<=n;i++){ if( i != $identifier_column ){ if( ctr > 1) {printf("${delimiter}")}; printf( "${tabular_item.element_identifier}_%s", i ); ctr++ } }; exit }' "${tabular_item}" > input_header.tmp &&
+            awk '${read_label} { n = split(\$0,arr,"${delimiter}"); ctr=1; for(i=1;i<=n;i++){ if( i != $identifier_column ){ if( ctr > 1) {printf("${delimiter}")}; printf( "%s_%s", label, i ); ctr++ } }; exit }' "${tabular_item}" > input_header.tmp &&
             LC_ALL=C sort -t "${delimiter}" -k $identifier_column "${tabular_item}" > input_file.tmp &&
         #end if
     #else:
         #if $has_header:
-            head -n ${has_header} "${tabular_item}" | awk '{ n = split(\$0,arr,"${delimiter}"); ctr=1; for(i=1;i<=n;i++){ if( i != $identifier_column ){ if( ctr > 1) {printf("${delimiter}")}; printf( "${tabular_item.element_identifier}" ); ctr++ } }; printf( "\n" ); }' > input_header.tmp &&
+            head -n ${has_header} "${tabular_item}" | awk '${read_label} { n = split(\$0,arr,"${delimiter}"); ctr=1; for(i=1;i<=n;i++){ if( i != $identifier_column ){ if( ctr > 1) {printf("${delimiter}")}; printf( "%s", label ); ctr++ } }; printf( "\n" ); }' > input_header.tmp &&
             tail -n +${tail_offset} "${tabular_item}" | LC_ALL=C sort -t "${delimiter}" -k $identifier_column > input_file.tmp &&
         #else:
-            awk '{ n = split(\$0,arr,"${delimiter}"); ctr=1; for(i=1;i<=n;i++){ if( i != $identifier_column ){ if( ctr > 1) {printf("${delimiter}")}; printf( "${tabular_item.element_identifier}"); ctr++ } }; exit }' "${tabular_item}" > input_header.tmp &&
+            awk '${read_label} { n = split(\$0,arr,"${delimiter}"); ctr=1; for(i=1;i<=n;i++){ if( i != $identifier_column ){ if( ctr > 1) {printf("${delimiter}")}; printf( "%s", label ); ctr++ } }; exit }' "${tabular_item}" > input_header.tmp &&
             LC_ALL=C sort -t "${delimiter}" -k $identifier_column "${tabular_item}" > input_file.tmp &&
         #end if
     #end if
@@ -66,45 +77,45 @@ cat header${ ( $i + 1 ) % 2 }.tmp output${ ( $i + 1 ) % 2 }.tmp > "${tabular_out
     </inputs>
     <outputs>
         <data format="tabular" name="tabular_output"/>
-        <data format="txt" name="script_output">
+        <data format="txt" name="script_output" label="${tool.name} on ${on_string}: Shell script">
             <filter>include_outputs and "output_shell_script" in include_outputs</filter>
         </data>
     </outputs>
     <tests>
-        <test>
+        <test expect_num_outputs="1">
             <param name="input_tabular" value="in_1.tabular,in_2.tabular,in_3.tabular" ftype="tabular"/>
             <param name="identifier_column" value="1"/>
             <param name="has_header" value="1"/>
             <param name="old_col_in_header" value="true"/>
             <param name="fill_char" value="."/>
-            <param name="include_outputs" />
+            <param name="include_outputs" value_json="[]"/>
             <output name="tabular_output" file="out_1.tabular" ftype="tabular"/>
         </test>
-        <test>
+        <test expect_num_outputs="1">
             <param name="input_tabular" value="in_1_headerless.tabular,in_2_headerless.tabular,in_3_headerless.tabular" ftype="tabular"/>
             <param name="identifier_column" value="1"/>
             <param name="has_header" value="0"/>
             <param name="old_col_in_header" value="true"/>
             <param name="fill_char" value="."/>
-            <param name="include_outputs" />
+            <param name="include_outputs" value_json="[]"/>
             <output name="tabular_output" file="out_2.tabular" ftype="tabular"/>
         </test>
-        <test>
+        <test expect_num_outputs="1">
             <param name="input_tabular" value="in_1.tabular,in_2.tabular,in_3.tabular" ftype="tabular"/>
             <param name="identifier_column" value="1"/>
             <param name="has_header" value="1"/>
             <param name="old_col_in_header" value="false"/>
             <param name="fill_char" value="."/>
-            <param name="include_outputs" />
+            <param name="include_outputs" value_json="[]"/>
             <output name="tabular_output" file="out_3.tabular" ftype="tabular"/>
         </test>
-        <test>
+        <test expect_num_outputs="1">
             <param name="input_tabular" value="in_1_headerless.tabular,in_2_headerless.tabular,in_3_headerless.tabular" ftype="tabular"/>
             <param name="identifier_column" value="1"/>
             <param name="has_header" value="0"/>
             <param name="old_col_in_header" value="false"/>
             <param name="fill_char" value="."/>
-            <param name="include_outputs" />
+            <param name="include_outputs" value_json="[]"/>
             <output name="tabular_output" file="out_4.tabular" ftype="tabular"/>
         </test>
     </tests>
@@ -159,5 +170,6 @@ To join three files, with headers, based on the first column:
         ]]>
     </help>
     <citations>
+        <citation type="doi">10.1093/nar/gkae410</citation>
     </citations>
 </tool>

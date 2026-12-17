@@ -6,7 +6,7 @@
     <expand macro="bio_tools"/>
     <expand macro="requirements">
         <requirement type="package" version="0.2.3">scrublet</requirement>
-        <requirement type="package" version="0.5.2">scikit-misc</requirement>
+        <requirement type="package" version="0.5.3">scikit-misc</requirement>
     </expand>
     <expand macro="version_command"/>
     <command detect_errors="exit_code"><![CDATA[
@@ -110,7 +110,10 @@ sc.tl.filter_rank_genes_groups(
     #if $method.groupby
     groupby='$method.groupby',
     #end if
-    use_raw=$method.use_raw,
+    @CMD_PARAM_LAYER_USE@
+    #if str($method.layer) == '' and str($method.use_raw) == 'True'
+    use_raw=True,
+    #end if
     key_added='$method.key_added',
     min_in_group_fraction=$method.min_in_group_fraction,
     max_out_group_fraction=$method.max_out_group_fraction,
@@ -147,12 +150,11 @@ sc.pp.highly_variable_genes(
     #end if
     n_bins=$method.n_bins,
     subset=$method.subset,
-    @CMD_PARAM_LAYER@
+    @CMD_PARAM_LAYER_USE@
     #if $method.batch_key != ''
-    batch_key='$method.batch_key',
+    batch=A.obs['$method.batch_key'],
     #end if
-    filter_unexpressed_genes=$method.filter_unexpressed_genes,
-    inplace=True)
+    filter_unexpressed_genes=$method.filter_unexpressed_genes)
 
 @CMD_ANNDATA_WRITE_OUTPUTS@
 
@@ -186,9 +188,8 @@ sc.pp.downsample_counts(
     #if str($method.total_counts) != ''
     total_counts=$method.total_counts,
     #end if
-    random_state=$method.random_state,
-    replace=$method.replace,
-    copy=False)
+    rng=$method.random_state,
+    replace=$method.replace)
 
     #if str($method.counts_per_cell) != ''
 print("Sum of counts for the first cell after:", adata.X[0, :].sum())
@@ -238,7 +239,7 @@ df.to_csv('marker.tsv', sep='\t', index=True)
 sc.pp.scrublet(
     adata,
     #if $method.batch_key != ''
-    batch_key='$method.batch_key',
+    batch=A.obs['$method.batch_key'],
     #end if
     sim_doublet_ratio=$method.sim_doublet_ratio,
     expected_doublet_rate=$method.expected_doublet_rate,
@@ -257,7 +258,7 @@ sc.pp.scrublet(
     #if str($method.threshold) != ''
     threshold=$method.threshold,
     #end if
-    random_state=$method.random_state)
+    rng=$method.random_state)
 
 @CMD_ANNDATA_WRITE_OUTPUTS@
 #end if
@@ -385,6 +386,7 @@ sc.pp.scrublet(
                 <param argument="groupby" type="text" optional="true" label="The key of the observations grouping to consider">
                     <expand macro="sanitize_query"/>
                 </param>
+                <expand macro="param_layer" label="Layer to use for filtering instead of X (or raw)"/>
                 <expand macro="param_use_raw"/>
                 <param argument="key_added" type="text" value="rank_genes_groups_filtered" label="Key that will contain new values">
                     <expand macro="sanitize_query"/>
@@ -661,7 +663,6 @@ sc.pp.scrublet(
                 <assert_contents>
                     <has_text_matching expression="tl.filter_rank_genes_groups"/>
                     <has_text_matching expression="key='rank_genes_groups'"/>
-                    <has_text_matching expression="use_raw=False"/>
                     <has_text_matching expression="key_added='rank_genes_groups_filtered'"/>
                     <has_text_matching expression="min_in_group_fraction=0.25"/>
                     <has_text_matching expression="max_out_group_fraction=0.5"/>
@@ -809,7 +810,7 @@ sc.pp.scrublet(
                 <assert_contents>
                     <has_text_matching expression="sc.pp.downsample_counts"/>
                     <has_text_matching expression="total_counts=20000"/>
-                    <has_text_matching expression="random_state=0"/>
+                    <has_text_matching expression="rng=0"/>
                     <has_text_matching expression="replace=False"/>
                     <has_text_matching expression="Sum of total counts before: 4.9983776e\+07"/>
                     <has_text_matching expression="Sum of total counts after: 20000"/>
@@ -836,7 +837,7 @@ sc.pp.scrublet(
                 <assert_contents>
                     <has_text_matching expression="sc.pp.downsample_counts"/>
                     <has_text_matching expression="counts_per_cell=20000"/>
-                    <has_text_matching expression="random_state=0"/>
+                    <has_text_matching expression="rng=0"/>
                     <has_text_matching expression="replace=False"/>
                     <has_text_matching expression="Sum of counts for the first cell before: 489934.0"/>
                     <has_text_matching expression="Sum of counts for the last cell before: 503669.0"/>
@@ -906,6 +907,36 @@ sc.pp.scrublet(
                 </assert_contents>
             </output>
         </test>
+
+        <!-- test 15: compat 0.14 -->
+        <test expect_num_outputs="2">
+            <param name="adata" value="krumsiek11.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="pp.filter_cells"/>
+                <conditional name="filter">
+                    <param name="filter" value="min_counts"/>
+                    <param name="min_counts" value="3"/>
+                </conditional>
+            </conditional>
+            <section name="advanced_common">
+                <param name="show_log" value="true"/>
+                <param name="compat" value="0.14"/>
+            </section>
+            <assert_stdout>
+                <has_text_matching expression="336 × 11"/>
+            </assert_stdout>
+            <output name="hidden_output">
+                <assert_contents>
+                    <has_text_matching expression="sc.pp.filter_cells"/>
+                    <has_text_matching expression="compat='0.14'"/>
+                </assert_contents>
+            </output>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="obs/columns,var/columns,uns/keys"/>
+                </assert_contents>
+            </output>
+        </test>
     </tests>
     <help><![CDATA[
 
@@ -920,7 +951,7 @@ Only provide one of the optional parameters `min_counts`, `min_genes`,
 `max_counts`, `max_genes` per call.
 
 More details on the `scanpy documentation
-<https://scanpy.scverse.org/en/stable/generated/scanpy.pp.filter_cells.html>`__
+<https://scanpy.scverse.org/en/stable/api/generated/scanpy.pp.filter_cells.html>`__
 
 
 Filter genes based on number of cells or counts (`pp.filter_genes`)
@@ -934,14 +965,14 @@ Only provide one of the optional parameters `min_counts`, `min_cells`,
 `max_counts`, `max_cells` per call.
 
 More details on the `scanpy documentation
-<https://scanpy.scverse.org/en/stable/generated/scanpy.pp.filter_genes.html>`__
+<https://scanpy.scverse.org/en/stable/api/generated/scanpy.pp.filter_genes.html>`__
 
 
 Filters out genes based on fold change and fraction of genes expressing the gene within and outside the groupby categories (`tl.filter_rank_genes_groups`)
 ==========================================================================================================================================================
 
 More details on the `scanpy documentation
-<https://scanpy.scverse.org/en/stable/generated/scanpy.tl.filter_rank_genes_groups.html>`__
+<https://scanpy.scverse.org/en/stable/api/generated/scanpy.tl.filter_rank_genes_groups.html>`__
 
 
 Annotate highly variable genes (`pp.highly_variable_genes`)
@@ -967,7 +998,7 @@ Sample observations or variables to a fraction or a fixed number, with or
 without replacement.
 
 More details on the `scanpy documentation
-<https://scanpy.scverse.org/en/stable/generated/generated/scanpy.pp.sample.html>`__
+<https://scanpy.scverse.org/en/stable/api/generated/scanpy.pp.sample.html>`__
 
 
 Downsample counts (`pp.downsample_counts`)
@@ -977,7 +1008,7 @@ Downsample counts so that each cell has no more than `target_counts`. Cells with
 has been implemented by M. D. Luecken.
 
 More details on the `scanpy documentation
-<https://scanpy.scverse.org/en/stable/generated/generated/scanpy.pp.downsample_counts.html>`__
+<https://scanpy.scverse.org/en/stable/api/generated/scanpy.pp.downsample_counts.html>`__
 
 Filter marker genes (`filter_marker`)
 =====================================
@@ -995,7 +1026,7 @@ Predict cell doublets using a nearest-neighbor classifier of observed transcript
 Works best if the input is a raw (unnormalized) counts matrix from a single sample or a collection of similar samples from the same experiment. This function is a wrapper around functions that pre-process using Scanpy and directly call functions of Scrublet().
 
 More details on the `scanpy documentation
-<https://scanpy.scverse.org/en/stable/generated/generated/scanpy.pp.scrublet.html>`__
+<https://scanpy.scverse.org/en/stable/api/generated/scanpy.pp.scrublet.html>`__
 
     ]]></help>
     <expand macro="citations"/>
