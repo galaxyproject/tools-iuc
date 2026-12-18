@@ -5,14 +5,22 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
+
+
+def run(command_args):
+    proc = subprocess.Popen(args=command_args, shell=False)
+    return_code = proc.wait()
+    if return_code:
+        print("Error downloading Pharokka database.", file=sys.stderr)
+        sys.exit(return_code)
 
 
 def main():
     # Parse Command Line
     parser = argparse.ArgumentParser(description="Create data manager JSON.")
     parser.add_argument("--out", dest="output", action="store", help="JSON filename")
-    parser.add_argument("--version", dest="version", action="store", help="Version of the DB")
+    parser.add_argument("--version", dest="version", action="store", help="Version of the DB, e.g. 1.8.0")
     parser.add_argument(
         "--test",
         action="store_true",
@@ -20,6 +28,7 @@ def main():
     )
 
     args = parser.parse_args()
+    version = args.version.lstrip("v")
 
     # the output file of a DM is a json containing args that can be used by the DM
     # most tools mainly use these args to find the extra_files_path for the DM, which can be used
@@ -30,43 +39,37 @@ def main():
     workdir = params["output_data"][0]["extra_files_path"]
     os.mkdir(workdir)
 
-    time = datetime.utcnow().strftime("%Y-%m-%dT%H%M%SZ")
+    time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
     db_value = "db_from_{0}".format(time)
     db_path = os.path.join(workdir, db_value)
 
     # create DB
-    if args.test:  # the test only checks that the pharokka download script is available and copies the test DB
-
-        # check if install_databases.py is there
-        command_args = ["install_databases.py", "-h"]
-        proc = subprocess.Popen(args=command_args, shell=False)
-        return_code = proc.wait()
-        if return_code:
-            print("Error downloading Pharokka database.", file=sys.stderr)
-            sys.exit(return_code)
-
-        # copy the test DB
+    if args.test:  # the test only checks that pharokka is available and copies the test DB
+        run(["pharokka", "install", "-h"])
         test_db_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "subset_pharokka_db")
-        command_args = ["cp", "-r", test_db_path, db_path]
+        run(["cp", "-r", test_db_path, db_path])
     else:
-        command_args = ["install_databases.py", "-o", db_path]
-
-    proc = subprocess.Popen(args=command_args, shell=False)
-    return_code = proc.wait()
-    if return_code:
-        print("Error downloading Pharokka database.", file=sys.stderr)
-        sys.exit(return_code)
+        # `pharokka install` (formerly install_databases.py) downloads the DB from Zenodo,
+        # checks its MD5 sum and extracts it
+        run(["pharokka", "install", "-o", db_path])
+        # pharokka ships a marker file named after the DB version, e.g. VERSION_1_8_0
+        marker = os.path.join(db_path, "VERSION_" + version.replace(".", "_"))
+        if not os.path.isfile(marker):
+            print(f"Pharokka database is incomplete: {marker} is missing.", file=sys.stderr)
+            sys.exit(1)
 
     # Update Data Manager JSON and write to file
     data_manager_entry = {
         "data_tables": {
-            "pharokka_db_versioned": {
-                "value": db_value,
-                "dbkey": db_value,
-                "version": args.version,
-                "name": f"Pharokka DB version {args.version} downloaded at {datetime.now()}",
-                "path": db_path,
-            }
+            "pharokka_db_versioned": [
+                {
+                    "value": db_value,
+                    "dbkey": db_value,
+                    "version": f"v{version}",
+                    "name": f"Pharokka DB version v{version} downloaded at {datetime.now()}",
+                    "path": db_path,
+                }
+            ]
         }
     }
 
