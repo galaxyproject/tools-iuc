@@ -82,7 +82,8 @@ spec <- matrix(c(
     "contrast_definition", "K", 1, "character",
     "coefficient", "E", 1, "character",
     "count_matrix_mode", "M", 0, "logical",
-    "count_matrix", "X", 1, "character"
+    "count_matrix", "X", 1, "character",
+    "compared_levels_only", "u", 0, "logical"
 ), byrow = TRUE, ncol = 4)
 opt <- getopt(spec)
 
@@ -158,8 +159,24 @@ decode_base64_json <- function(encoded_str) {
     return(decoded_str)
 }
 
+# Keep, in every factor, only the samples of the levels kept for the primary factor
+keep_primary_factor_samples <- function(factor_list, primary_factor_index, n_samples) {
+    kept <- unlist(lapply(factor_list[[primary_factor_index]][[2]], function(level_entry) level_entry[[1]]))
+    cat(paste0("Fitting the model on the reference and target samples only: ", length(kept), " of ", n_samples, " samples\n"))
+    lapply(factor_list, function(factor) {
+        level_entries <- lapply(factor[[2]], function(level_entry) {
+            level_entry[[1]] <- intersect(level_entry[[1]], kept)
+            level_entry
+        })
+        list(factor[[1]], Filter(function(level_entry) length(level_entry[[1]]) > 0, level_entries))
+    })
+}
+
 # switch on if 'factors' was provided:
 library("rjson")
+
+# TRUE when a target level is set and the samples of the other levels of the primary factor are left out
+subset_to_compared_levels <- FALSE
 
 if (!is.null(opt$count_matrix_mode)) {
     # Count matrix mode: single file with all samples
@@ -258,7 +275,18 @@ if (!is.null(opt$count_matrix_mode)) {
                     cat(paste0("Error: Target level '", target_level, "' not found in factor '", factor_name, "'. Available levels: ", paste(all_levels, collapse = ", "), "\n"))
                     q(status = 1)
                 }
-                levels_to_use <- c(ref_level, target_level)
+                if (target_level == ref_level) {
+                    cat(paste0("Error: Target level and reference level are both '", ref_level, "'. Choose two different levels of factor '", factor_name, "'.\n"))
+                    q(status = 1)
+                }
+                if (!is.null(opt$compared_levels_only)) {
+                    # Only the samples of the reference and target levels are fitted
+                    levels_to_use <- c(ref_level, target_level)
+                    subset_to_compared_levels <- TRUE
+                } else {
+                    # Keep every level so that all samples stay in the model
+                    levels_to_use <- c(ref_level, target_level, setdiff(all_levels, c(ref_level, target_level)))
+                }
             } else {
                 other_levels <- all_levels[all_levels != ref_level]
                 levels_to_use <- c(ref_level, other_levels)
@@ -281,6 +309,10 @@ if (!is.null(opt$count_matrix_mode)) {
         }
 
         factor_list[[length(factor_list) + 1]] <- list(factor_name, factor_levels)
+    }
+
+    if (subset_to_compared_levels) {
+        factor_list <- keep_primary_factor_samples(factor_list, primary_factor_index, length(matrix_sample_names))
     }
 
     if (!is.null(opt$custom_design_formula)) {
@@ -454,8 +486,19 @@ if (!is.null(opt$count_matrix_mode)) {
                     cat(paste0("Error: Target level '", target_level, "' not found in factor '", factor_name, "'. Available levels: ", paste(all_levels, collapse = ", "), "\n"))
                     q(status = 1)
                 }
-                # Explicit target: reference first, target second
-                levels_to_use <- c(ref_level, target_level)
+                if (target_level == ref_level) {
+                    cat(paste0("Error: Target level and reference level are both '", ref_level, "'. Choose two different levels of factor '", factor_name, "'.\n"))
+                    q(status = 1)
+                }
+                if (!is.null(opt$compared_levels_only)) {
+                    # Only the samples of the reference and target levels are fitted
+                    levels_to_use <- c(ref_level, target_level)
+                    subset_to_compared_levels <- TRUE
+                } else {
+                    # Explicit target: reference first, target second, then the other levels, so that
+                    # all samples stay in the model
+                    levels_to_use <- c(ref_level, target_level, setdiff(all_levels, c(ref_level, target_level)))
+                }
             } else {
                 # Reference first, then others in order of appearance
                 other_levels <- all_levels[all_levels != ref_level]
@@ -485,6 +528,10 @@ if (!is.null(opt$count_matrix_mode)) {
         }
 
         factor_list[[length(factor_list) + 1]] <- list(factor_name, factor_levels)
+    }
+
+    if (subset_to_compared_levels) {
+        factor_list <- keep_primary_factor_samples(factor_list, primary_factor_index, length(collection_files))
     }
 
     # Set primary_factor for sample sheet mode
@@ -917,6 +964,10 @@ apply_batch_factors <- function(dds, batch_factors) {
 
 if (!is.null(opt$batch_factors)) {
     batch_factors <- read.table(opt$batch_factors, sep = "\t", header = TRUE)
+    if (subset_to_compared_levels) {
+        # The file may also list the samples of the levels left out of the model
+        batch_factors <- batch_factors[batch_factors$identifier %in% colnames(dds), ]
+    }
     dds <- apply_batch_factors(dds = dds, batch_factors = batch_factors)
     batch_design <- colnames(batch_factors)[-c(1, 2)]
 
