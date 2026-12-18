@@ -1,0 +1,147 @@
+<tool id="disassembler_merge" name="disassembler merge" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>collapse the alignments of several walk or tile jobs into one</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="requirements"/>
+    <expand macro="version_command"/>
+    <command detect_errors="exit_code"><![CDATA[
+        ## Each input is linked into inputs/ under its element identifier, made safe for a file
+        ## name and unique, and merge runs from there. merge names every input in its accession
+        ## table and summary, so they then show the names the user sees in the history rather
+        ## than Galaxy's dataset paths. The links keep the order of the inputs, which decides the
+        ## order of haplotypes with equal counts.
+        #import re
+        #set $used = set()
+        #set $staged = []
+        mkdir inputs &&
+        #for $alignment in $input:
+            #set $base = re.sub(r'[^\w.\-]', '_', str($alignment.element_identifier)).strip('.') or 'input'
+            #set $name = $base
+            #set $n = 1
+            #while $name in $used
+                #set $n = $n + 1
+                #set $name = '%s_%d' % ($base, $n)
+            #end while
+            #silent $used.add($name)
+            #silent $staged.append($name)
+            ln -s '$alignment' 'inputs/$name' &&
+        #end for
+        cd inputs &&
+        disassembler merge
+            #for $name in $staged:
+                --input '$name'
+            #end for
+            -o ../alignment.fasta
+            $allow_empty
+            $output_options.emit_accession_table
+            $output_options.emit_summary
+    ]]></command>
+    <inputs>
+        <param argument="--input" type="data" format="fasta,fasta.gz" multiple="true" label="Alignments from disassembler walk or tile" help="Usually the collection of a walk or tile run over the pieces of a cohort, with one row per accession. Already collapsed alignments are accepted too. They are read in the order given, which decides the order of haplotypes with equal counts."/>
+        <expand macro="allow_empty" what="alignment"/>
+        <section name="output_options" title="Optional outputs" expanded="false">
+            <param name="emit_accession_table" type="boolean" truevalue="--accession-table" falsevalue="" checked="false" label="Accession table" help="One line per accession in the alignment: the input it came from and the haplotype it joined. Every input must have one row per accession."/>
+            <expand macro="summary_param"/>
+        </section>
+    </inputs>
+    <outputs>
+        <data name="alignment" format="fasta" from_work_dir="alignment.fasta" label="${tool.name} on ${on_string}: alignment"/>
+        <data name="accession_table" format="tabular" from_work_dir="alignment.accessions.tsv" label="${tool.name} on ${on_string}: accession table">
+            <filter>output_options['emit_accession_table']</filter>
+        </data>
+        <expand macro="summary_output" stem="alignment"/>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="1">
+            <!-- Two pieces of the ERG11 cohort, tiled with one row per accession: merged, they
+                 give the alignment tile writes for the whole cohort in one job -->
+            <param name="input" value="tile_erg11_part_1.fasta,tile_erg11_part_2.fasta" ftype="fasta"/>
+            <output name="alignment" file="tile_erg11.fasta" ftype="fasta"/>
+        </test>
+        <test expect_num_outputs="3">
+            <param name="input" value="walk_shard_1.fasta,walk_shard_2.fasta" ftype="fasta"/>
+            <section name="output_options">
+                <param name="emit_accession_table" value="true"/>
+                <param name="emit_summary" value="true"/>
+            </section>
+            <output name="alignment" file="walk_whole.fasta" ftype="fasta"/>
+            <output name="accession_table" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="13"/>
+                    <has_line line="accession&#9;input&#9;haplotype_id"/>
+                    <has_line line="SRRA1&#9;walk_shard_1.fasta&#9;haplotype_00002"/>
+                    <has_line_matching expression="^SRR\w+\twalk_shard_2\.fasta\thaplotype_\d{5}$"/>
+                </assert_contents>
+            </output>
+            <output name="summary" ftype="json">
+                <assert_contents>
+                    <has_json_property_with_value property="per_accession" value="2"/>
+                    <has_json_property_with_value property="n_ok" value="12"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <!-- One already collapsed alignment merges to itself -->
+            <param name="input" value="walk_shard_1.collapsed.fasta" ftype="fasta"/>
+            <output name="alignment" file="walk_shard_1.collapsed.fasta" ftype="fasta"/>
+        </test>
+        <test expect_failure="true">
+            <param name="input" value="walk_shard_1.collapsed.fasta" ftype="fasta"/>
+            <section name="output_options">
+                <param name="emit_accession_table" value="true"/>
+            </section>
+            <assert_stderr>
+                <has_text text="--accession-table needs every input uncollapsed"/>
+            </assert_stderr>
+        </test>
+        <test expect_failure="true">
+            <!-- A sieved alignment has lost rows, so its counts cannot be merged -->
+            <param name="input" value="tile_erg11_part_1.fasta,sieve_erg11.fasta" ftype="fasta"/>
+            <assert_stderr>
+                <has_text text="sieve_erg11.fasta: a sieve has thinned it (3 of 4 rows kept)"/>
+            </assert_stderr>
+        </test>
+    </tests>
+    <help format="markdown"><![CDATA[
+@HELP_SUITE@
+
+-----
+
+**What it does**
+
+Collapses the alignments of several **disassembler walk** or **disassembler tile** jobs into
+one: the reference row, then each distinct clean haplotype with the number of accessions
+carrying it across every input. It is the step after a cohort split over several jobs, where
+each job's collapsed alignment would count only its own accessions and number its haplotypes
+on its own.
+
+-----
+
+**Input**
+
+The alignments, normally the collection a walk or tile run over the pieces of a cohort
+produced, run with one row per accession (*Alignment rows* in those tools). Collapsed
+alignments are accepted too, and the two kinds can be mixed; which one each input is is read
+from its content. Every input must be on the same reference. An alignment thinned by
+**disassembler sieve** is refused, since its counts no longer add up: sieve after merging.
+
+-----
+
+**Output**
+
+The alignment (FASTA), in the same form walk and tile write. When the pieces are contiguous
+parts of one accession list and the collection is in the list's order (in **Split file**,
+keep the lines in order), it is byte for byte the alignment one job over the whole list would
+have written. Any other order changes only the order of haplotypes with equal counts, never a
+count.
+
+The optional accession table gives, for every accession in the alignment, the input it came
+from and its haplotype; the accession tables of the walk or tile jobs leave that column empty
+when they ran with one row per accession, and join to this one on `accession`.
+
+merge cannot tell whether the jobs ran with the same settings. A tool run over a collection
+uses the same settings for every element, which is what makes their rows comparable.
+    ]]></help>
+    <expand macro="citations"/>
+</tool>
