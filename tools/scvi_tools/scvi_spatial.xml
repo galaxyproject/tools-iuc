@@ -1,0 +1,650 @@
+<tool id="scvi_spatial" name="scvi-tools Spatial" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>spatial transcriptomics deconvolution and background denoising with DestVI and resolVI</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="requirements"/>
+    <expand macro="version_command"/>
+    <!-- exit_code: script echoes generated code and scvi-tools logging output -->
+    <command detect_errors="exit_code"><![CDATA[
+@CMD@
+    ]]></command>
+    <configfiles>
+        <inputs name="params_json" data_style="paths"/>
+        <configfile name="script_file"><![CDATA[
+@CMD_IMPORTS@
+_histories = {}
+
+#if str($method.method) == 'destvi':
+from scvi.model import CondSCVI, DestVI
+
+sc_adata = ad.read_h5ad(_method_params['sc_adata'])
+st_adata = ad.read_h5ad(_method_params['st_adata'])
+print(f"Input reference scRNA-seq AnnData: {sc_adata.n_obs} cells x {sc_adata.n_vars} genes")
+print(f"Input spatial AnnData: {st_adata.n_obs} spots x {st_adata.n_vars} genes")
+
+shared_genes = sc_adata.var_names.intersection(st_adata.var_names)
+if len(shared_genes) == 0:
+    raise ValueError("Reference sc_adata and spatial st_adata share 0 var_names; ensure both use matching gene identifiers.")
+sc_adata = sc_adata[:, shared_genes].copy()
+st_adata = st_adata[:, shared_genes].copy()
+print(f"Shared genes retained: {len(shared_genes)}")
+
+
+_sc_batch_key = (_method_params.get('sc_batch_key') or '').strip()
+
+if _sc_batch_key:
+    for _name, _adata in (
+        ('reference sc_adata', sc_adata),
+        ('spatial st_adata', st_adata),
+    ):
+        if _sc_batch_key not in _adata.obs.columns:
+            raise KeyError(
+                f"Batch column {_sc_batch_key!r}, selected for the "
+                f"reference data, is missing from {_name}. "
+                "DestVI.from_rna_model reuses the CondSCVI setup "
+                "arguments, so this column must exist in both inputs."
+            )
+
+
+CondSCVI.setup_anndata(
+    sc_adata,
+    labels_key=_method_params['labels_key'],
+    #if str($method.sc_layer).strip() != '':
+    layer=_method_params['sc_layer'],
+    #end if
+    #if str($method.sc_batch_key).strip() != '':
+    batch_key=_method_params['sc_batch_key'],
+    #end if
+    #if str($method.fine_labels_key).strip() != '':
+    fine_labels_key=_method_params['fine_labels_key'],
+    #end if
+)
+
+sc_model = CondSCVI(
+    sc_adata,
+    n_hidden=$method.model_params.n_hidden,
+    n_latent=$method.model_params.n_latent,
+    n_layers=$method.model_params.n_layers,
+    weight_obs=$method.model_params.weight_obs,
+    dropout_rate=$method.model_params.dropout_rate,
+    prior='$method.model_params.prior',
+    num_classes_mog=$method.model_params.vamp_prior_p,
+)
+
+sc_model.train(
+    max_epochs=$method.train_params.condscvi_max_epochs,
+    lr=$method.train_params.condscvi_lr,
+    accelerator='cpu',
+    batch_size=$method.train_params.batch_size,
+    @CMD_TRAINER_LOG_ARGS@
+)
+_histories['CondSCVI'] = getattr(sc_model, 'history', {})
+
+_orig_vamp = sc_model.get_vamp_prior
+sc_model.get_vamp_prior = lambda *a, **kw: {
+    k: torch.as_tensor(v, dtype=torch.float32) for k, v in _orig_vamp(*a, **kw).items()
+}
+
+#if str($method.st_layer).strip() != str($method.sc_layer).strip():
+    #if str($method.sc_layer).strip() == '':
+st_adata.X = st_adata.layers[_method_params['st_layer']].copy()
+    #elif str($method.st_layer).strip() == '':
+st_adata.layers[_method_params['sc_layer']] = st_adata.X.copy()
+    #else:
+st_adata.layers[_method_params['sc_layer']] = st_adata.layers[_method_params['st_layer']].copy()
+    #end if
+#end if
+
+DestVI.setup_anndata(
+    st_adata,
+    #if str($method.sc_layer).strip() != '':
+    layer=_method_params['sc_layer'],
+    #end if
+)
+
+st_model = DestVI.from_rna_model(
+    st_adata,
+    sc_model,
+    vamp_prior_p=$method.model_params.vamp_prior_p,
+)
+
+st_model.train(
+    max_epochs=$method.train_params.destvi_max_epochs,
+    lr=$method.train_params.destvi_lr,
+    accelerator='cpu',
+    batch_size=$method.train_params.batch_size,
+    n_epochs_kl_warmup=$method.train_params.n_epochs_kl_warmup,
+    @CMD_TRAINER_LOG_ARGS@
+)
+_histories['DestVI'] = getattr(st_model, 'history', {})
+
+_proportions_obsm_key = _method_params['output_params']['proportions_obsm_key']
+proportions_df = st_model.get_proportions()
+st_adata.obsm[_proportions_obsm_key] = proportions_df
+print(f"Stored DestVI proportions in st_adata.obsm[{_proportions_obsm_key!r}]: {proportions_df.shape}")
+
+    #if $method.output_params.save_gamma:
+for ct_name, gamma_df in st_model.get_gamma().items():
+    st_adata.obsm[f"{ct_name}_gamma"] = gamma_df
+    #end if
+
+prop_out = proportions_df.copy()
+prop_out.index.name = 'spot_id'
+prop_out.reset_index().to_csv('proportions.tsv', sep='\t', index=False)
+
+@CMD_EXPORT_HISTORY@
+write_h5ad_safe(st_adata, 'anndata.h5ad')
+print(st_adata)
+
+#else if str($method.method) == 'resolvi':
+from scvi.external import RESOLVI
+
+adata = ad.read_h5ad(_method_params['adata'])
+print(f"Input spatial AnnData: {adata.n_obs} cells x {adata.n_vars} genes")
+
+_spatial_rep = _method_params['spatial_rep']
+if _spatial_rep not in adata.obsm:
+    raise KeyError(
+        f"Spatial coordinates key {_spatial_rep!r} not found in adata.obsm (available keys: {list(adata.obsm.keys())})."
+    )
+
+    #if str($method.categorical_covariate_keys).strip() != '':
+cat_covs = [x.strip() for x in (_method_params.get('categorical_covariate_keys') or '').split(',') if x.strip()]
+    #end if
+    #set $is_semi = str($method.supervision.semisupervised) == 'True'
+
+RESOLVI.setup_anndata(
+    adata,
+    #if str($method.layer).strip() != '':
+    layer=_method_params['layer'],
+    #end if
+    #if str($method.batch_key).strip() != '':
+    batch_key=_method_params['batch_key'],
+    #end if
+    #if $is_semi:
+    labels_key=_method_params['supervision']['labels_key'],
+    unlabeled_category=_method_params['supervision']['unlabeled_category'],
+    #end if
+    #if str($method.size_factor_key).strip() != '':
+    size_factor_key=_method_params['size_factor_key'],
+    #end if
+    #if str($method.categorical_covariate_keys).strip() != '':
+    categorical_covariate_keys=cat_covs,
+    #end if
+    prepare_data=True,
+    prepare_data_kwargs={
+        'spatial_rep': _spatial_rep,
+        'n_neighbors': $method.n_neighbors,
+    },
+)
+
+bg_ratio = None
+if adata.n_vars < 50:
+    _layer_key = (_method_params.get('layer') or '').strip()
+    _x = adata.layers[_layer_key] if _layer_key else adata.X
+    _n_small = max(1, adata.n_vars // 10)
+    _gene_sums = np.asarray(_x.sum(axis=0)).ravel()
+    _cell_means = np.maximum(np.asarray(_x.mean(axis=1)).ravel(), 1e-8)
+    _small_means = np.asarray(_x[:, np.argsort(_gene_sums)[:_n_small]].mean(axis=1)).ravel() / _cell_means
+    bg_ratio = max(float(np.mean(_small_means)), 1e-3)
+
+resolvi_model = RESOLVI(
+    adata,
+    n_hidden=$method.model_params.n_hidden,
+    n_hidden_encoder=$method.model_params.n_hidden_encoder,
+    n_latent=$method.model_params.n_latent,
+    n_layers=$method.model_params.n_layers,
+    dropout_rate=$method.model_params.dropout_rate,
+    dispersion='$method.model_params.dispersion',
+    gene_likelihood='$method.model_params.gene_likelihood',
+    background_ratio=bg_ratio,
+    semisupervised=$method.supervision.semisupervised,
+    mixture_k=$method.model_params.mixture_k,
+    downsample_counts=$method.model_params.downsample_counts,
+)
+
+resolvi_model.train(
+    max_epochs=$method.train_params.max_epochs,
+    lr=$method.train_params.lr,
+    lr_extra=$method.train_params.lr_extra,
+    batch_size=$method.train_params.batch_size,
+    n_epochs_kl_warmup=$method.train_params.n_epochs_kl_warmup,
+    accelerator='cpu',
+    @CMD_TRAINER_LOG_ARGS@
+)
+_histories['RESOLVI'] = getattr(resolvi_model, 'history', {})
+
+_latent_obsm_key = _method_params['output_params']['latent_obsm_key']
+adata.obsm[_latent_obsm_key] = resolvi_model.get_latent_representation()
+print(f"Stored resolVI latent representation in adata.obsm[{_latent_obsm_key!r}]: {adata.obsm[_latent_obsm_key].shape}")
+
+post_corr = resolvi_model.sample_posterior(
+    model=resolvi_model.module.model_corrected,
+    return_sites=['px_rate'],
+    summary_fun={'post_sample_means': np.mean},
+    num_samples=$method.train_params.num_samples,
+    batch_size=$method.train_params.batch_size,
+    accelerator='cpu',
+)
+adata.layers[_method_params['output_params']['denoised_layer_key']] = post_corr['post_sample_means']['px_rate']
+
+    #if $method.output_params.save_normalized_layer:
+adata.layers['resolvi_normalized'] = resolvi_model.get_normalized_expression(
+    library_size=10000.0,
+    n_samples=$method.train_params.num_samples,
+    return_numpy=True,
+    silent=True,
+)
+    #end if
+
+post_props = resolvi_model.sample_posterior(
+    model=resolvi_model.module.model_residuals,
+    return_sites=['diffusion_mixture_proportion', 'background_mixture_proportion'],
+    summary_fun={'post_sample_means': np.mean},
+    num_samples=$method.train_params.num_samples,
+    batch_size=$method.train_params.batch_size,
+    accelerator='cpu',
+)
+diff_prop = np.asarray(post_props['post_sample_means']['diffusion_mixture_proportion']).ravel()
+bg_prop = np.asarray(post_props['post_sample_means']['background_mixture_proportion']).ravel()
+true_prop = np.clip(1.0 - diff_prop - bg_prop, 0.0, 1.0)
+
+_true_prop_key = _method_params['output_params']['true_prop_key']
+_diffusion_prop_key = _method_params['output_params']['diffusion_prop_key']
+_background_prop_key = _method_params['output_params']['background_prop_key']
+adata.obs[_true_prop_key] = true_prop
+adata.obs[_diffusion_prop_key] = diff_prop
+adata.obs[_background_prop_key] = bg_prop
+
+    #if $is_semi:
+res_preds = resolvi_model.predict(num_samples=$method.train_params.num_samples)
+res_probs = resolvi_model.predict(soft=True, num_samples=$method.train_params.num_samples)
+adata.obs[_method_params['supervision']['pred_obs_key']] = pd.Categorical(res_preds)
+adata.obsm[_method_params['supervision']['prob_obsm_key']] = res_probs
+print(f"Semi-supervised resolVI classes predicted: {list(res_probs.columns)}")
+    #end if
+
+    #if $method.output_params.save_proportions_tsv:
+prop_df = pd.DataFrame(
+    {
+        'cell_id': adata.obs_names,
+        _true_prop_key: true_prop,
+        _diffusion_prop_key: diff_prop,
+        _background_prop_key: bg_prop,
+    }
+)
+prop_df.to_csv('proportions.tsv', sep='\t', index=False)
+    #end if
+
+@CMD_EXPORT_HISTORY@
+write_h5ad_safe(adata, 'anndata.h5ad')
+print(adata)
+#end if
+        ]]></configfile>
+    </configfiles>
+    <inputs>
+        <conditional name="method">
+            <param name="method" type="select" label="Spatial transcriptomics model">
+                <option value="destvi" selected="true">DestVI – Multi-resolution spatial deconvolution from a single-cell reference (CondSCVI + DestVI)</option>
+                <option value="resolvi">resolVI – Spatial transcriptomics background and diffusion spillover denoising</option>
+            </param>
+
+            <when value="destvi">
+                <param name="sc_adata" type="data" format="h5ad" label="Reference single-cell RNA-seq AnnData (raw integer counts)"/>
+                <param name="st_adata" type="data" format="h5ad" label="Spatial transcriptomics AnnData (raw integer counts)"/>
+                <param argument="labels_key" type="text" value="cell_type" label="Cell-type labels column in reference sc_adata.obs">
+                    <expand macro="sanitize_text_required"/>
+                </param>
+                <param name="sc_layer" type="text" value="" optional="true" label="Raw counts layer in reference sc_adata.layers" help="Leave empty to use sc_adata.X.">
+                    <expand macro="sanitize_text"/>
+                </param>
+                <param name="st_layer" type="text" value="" optional="true" label="Raw counts layer in spatial st_adata.layers" help="Leave empty to use st_adata.X.">
+                    <expand macro="sanitize_text"/>
+                </param>
+                <param name="sc_batch_key" type="text" value="" optional="true" label="Shared batch column in reference and spatial AnnData (optional)" help="If specified, this column must exist in both sc_adata.obs and st_adata.obs because DestVI.from_rna_model reuses the reference setup arguments.">
+                    <expand macro="sanitize_text"/>
+                </param>
+                <param argument="fine_labels_key" type="text" value="" optional="true" label="Fine cell-state sub-labels column in reference sc_adata.obs (optional)">
+                    <expand macro="sanitize_text"/>
+                </param>
+
+                <section name="model_params" title="CondSCVI and DestVI Architecture" expanded="true">
+                    <param argument="n_hidden" type="integer" min="8" value="128" label="Hidden units per layer"/>
+                    <param argument="n_latent" type="integer" min="1" value="5" label="Cell-type-specific latent space dimensions"/>
+                    <param argument="n_layers" type="integer" min="1" value="2" label="Number of hidden layers"/>
+                    <param argument="dropout_rate" type="float" min="0.0" max="0.99" value="0.05" label="Dropout rate"/>
+                    <param argument="weight_obs" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Reweight reference cells inversely by cell-type abundance?" help="Recommended when rare cell types are present in the scRNA-seq reference."/>
+                    <param argument="prior" type="select" label="Latent prior distribution in CondSCVI">
+                        <option value="normal" selected="true">normal (Gaussian prior with empirical VampPrior sub-clustering)</option>
+                        <option value="mog">mog (Learned Mixture-of-Gaussians prior)</option>
+                    </param>
+                    <param argument="vamp_prior_p" type="integer" min="1" value="15" label="Number of VampPrior / MoG sub-cluster components per cell type"/>
+                </section>
+
+                <section name="train_params" title="Training Options" expanded="true">
+                    <param argument="max_epochs" name="condscvi_max_epochs" type="integer" min="1" value="300" label="CondSCVI maximum training epochs"/>
+                    <param argument="lr" name="condscvi_lr" type="float" min="1e-6" value="0.001" label="CondSCVI learning rate"/>
+                    <param argument="max_epochs" name="destvi_max_epochs" type="integer" min="1" value="2500" label="DestVI maximum training epochs"/>
+                    <param argument="lr" name="destvi_lr" type="float" min="1e-6" value="0.003" label="DestVI learning rate"/>
+                    <param argument="n_epochs_kl_warmup" type="integer" min="0" value="200" label="DestVI KL divergence warmup epochs"/>
+                    <param argument="batch_size" type="integer" min="4" value="128" label="Minibatch size"/>
+                </section>
+
+                <section name="output_params" title="Output Options" expanded="true">
+                    <param name="proportions_obsm_key" type="text" value="proportions" label="Key in st_adata.obsm for deconvolved cell-type proportions">
+                        <expand macro="sanitize_text_required"/>
+                    </param>
+                    <param name="save_gamma" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Also store per-cell-type continuous latent state tables ({cell_type}_gamma) in st_adata.obsm?"/>
+                </section>
+            </when>
+
+            <when value="resolvi">
+                <param name="adata" type="data" format="h5ad" label="Spatial transcriptomics AnnData (raw integer counts)"/>
+                <param argument="spatial_rep" type="text" value="spatial" label="Key in adata.obsm containing spatial coordinates" help="Typically 'spatial' (Scanpy/Squidpy/SpatialData) or 'X_spatial'.">
+                    <expand macro="sanitize_text_required"/>
+                </param>
+                <param argument="n_neighbors" type="integer" min="6" value="10" label="Number of spatial nearest neighbors for diffusion estimation"/>
+                <expand macro="param_layer"/>
+                <expand macro="param_batch_key" label="Batch or slice column in adata.obs"/>
+                <param argument="categorical_covariate_keys" type="text" value="" optional="true" label="Additional categorical covariate columns in adata.obs (optional)" help="Comma-separated categorical column names. Leave empty if none.">
+                    <expand macro="sanitize_text"/>
+                </param>
+                <param argument="size_factor_key" type="text" value="" optional="true" label="Cell volume or area size-factor column in adata.obs (optional)">
+                    <expand macro="sanitize_text"/>
+                </param>
+
+                <conditional name="supervision">
+                    <param argument="semisupervised" type="select" label="Supervision mode">
+                        <option value="False" selected="true">Unsupervised spatial denoising and latent embedding</option>
+                        <option value="True">Semi-supervised denoising and cell-type label prediction</option>
+                    </param>
+                    <when value="False"/>
+                    <when value="True">
+                        <param argument="labels_key" type="text" value="cell_type" label="Cell-type labels column in adata.obs">
+                            <expand macro="sanitize_text_required"/>
+                        </param>
+                        <param argument="unlabeled_category" type="text" value="Unknown" label="Unlabeled category string in labels_key">
+                            <expand macro="sanitize_text_required"/>
+                        </param>
+                        <param name="pred_obs_key" type="text" value="resolVI_pred" label="Column in adata.obs for predicted cell-type labels">
+                            <expand macro="sanitize_text_required"/>
+                        </param>
+                        <param name="prob_obsm_key" type="text" value="resolVI_probabilities" label="Key in adata.obsm for per-class prediction probabilities">
+                            <expand macro="sanitize_text_required"/>
+                        </param>
+                    </when>
+                </conditional>
+
+                <section name="model_params" title="resolVI Model Architecture" expanded="true">
+                    <param argument="n_hidden" type="integer" min="8" value="32" label="Hidden units per decoder layer"/>
+                    <param argument="n_hidden_encoder" type="integer" min="8" value="128" label="Hidden units per encoder layer"/>
+                    <param argument="n_latent" type="integer" min="1" value="10" label="Latent space dimensions"/>
+                    <param argument="n_layers" type="integer" min="1" value="2" label="Number of hidden layers"/>
+                    <param argument="mixture_k" type="integer" min="2" value="50" label="Number of Mixture-of-Gaussians prior components"/>
+                    <param argument="dropout_rate" type="float" min="0.0" max="0.99" value="0.05" label="Dropout rate"/>
+                    <param argument="dispersion" type="select" label="Gene dispersion parameterization">
+                        <option value="gene" selected="true">gene (constant per gene across cells)</option>
+                        <option value="gene-batch">gene-batch (per gene and batch/slice)</option>
+                    </param>
+                    <param argument="gene_likelihood" type="select" label="Generative count likelihood">
+                        <option value="nb" selected="true">nb (Negative Binomial)</option>
+                        <option value="poisson">poisson (Poisson)</option>
+                    </param>
+                    <param argument="downsample_counts" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Use log-normal library downsampling prior?"/>
+                </section>
+
+                <section name="train_params" title="Training and Posterior Sampling Options" expanded="true">
+                    <param argument="max_epochs" type="integer" min="1" value="50" label="Maximum training epochs"/>
+                    <param argument="lr" type="float" min="1e-6" value="0.003" label="Learning rate for amortized network parameters"/>
+                    <param argument="lr_extra" type="float" min="1e-6" value="0.01" label="Learning rate for diffusion and prior parameters"/>
+                    <param argument="batch_size" type="integer" min="4" value="512" label="Minibatch size"/>
+                    <param argument="n_epochs_kl_warmup" type="integer" min="0" value="20" label="KL divergence warmup epochs"/>
+                    <param argument="num_samples" type="integer" min="1" value="20" label="Posterior samples for denoised counts and mixture proportions"/>
+                </section>
+
+                <section name="output_params" title="Output Options" expanded="true">
+                    <param name="latent_obsm_key" type="text" value="X_resolVI" label="Key in adata.obsm for resolVI latent representation">
+                        <expand macro="sanitize_text_required"/>
+                    </param>
+                    <param name="denoised_layer_key" type="text" value="resolvi_denoised" label="Layer name in adata.layers for corrected denoised expression">
+                        <expand macro="sanitize_text_required"/>
+                    </param>
+                    <param name="save_normalized_layer" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Also store CP10K normalized expression layer (resolvi_normalized)?"/>
+                    <param name="true_prop_key" type="text" value="true_proportion" label="Column in adata.obs for endogenous transcript proportion">
+                        <expand macro="sanitize_text_required"/>
+                    </param>
+                    <param name="diffusion_prop_key" type="text" value="diffusion_proportion" label="Column in adata.obs for neighbor diffusion spillover proportion">
+                        <expand macro="sanitize_text_required"/>
+                    </param>
+                    <param name="background_prop_key" type="text" value="background_proportion" label="Column in adata.obs for nonspecific background proportion">
+                        <expand macro="sanitize_text_required"/>
+                    </param>
+                    <param name="save_proportions_tsv" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Also output per-cell true/diffusion/background proportions as TSV?"/>
+                </section>
+            </when>
+        </conditional>
+
+        <expand macro="params_training_history"/>
+        <expand macro="inputs_common_advanced"/>
+    </inputs>
+    <outputs>
+        <data name="anndata_out" format="h5ad" from_work_dir="anndata.h5ad" label="${tool.name} (${method.method}) on ${on_string}: Spatial AnnData"/>
+        <data name="proportions_tsv" format="tabular" from_work_dir="proportions.tsv" label="${tool.name} (${method.method}) on ${on_string}: Proportions">
+            <filter>method['method'] == 'destvi' or (method['method'] == 'resolvi' and method['output_params']['save_proportions_tsv'])</filter>
+        </data>
+        <expand macro="outputs_training_history"/>
+        <expand macro="output_script_log"/>
+    </outputs>
+    <tests>
+        <!-- Test 1: DestVI (CondSCVI + DestVI.from_rna_model) with proportions TSV, gamma tables, loss TSV + PNG -->
+        <test expect_num_outputs="4">
+            <conditional name="method">
+                <param name="method" value="destvi"/>
+                <param name="sc_adata" value="scvi_reference.h5ad"/>
+                <param name="st_adata" value="scvi_spatial.h5ad"/>
+                <param name="labels_key" value="cell_type_full"/>
+                <param name="sc_layer" value="counts"/>
+                <param name="st_layer" value="counts"/>
+                <section name="model_params">
+                    <param name="n_hidden" value="32"/>
+                    <param name="n_latent" value="5"/>
+                    <param name="n_layers" value="1"/>
+                    <param name="prior" value="normal"/>
+                    <param name="vamp_prior_p" value="5"/>
+                </section>
+                <section name="train_params">
+                    <param name="condscvi_max_epochs" value="3"/>
+                    <param name="destvi_max_epochs" value="3"/>
+                    <param name="n_epochs_kl_warmup" value="2"/>
+                    <param name="batch_size" value="32"/>
+                </section>
+                <section name="output_params">
+                    <param name="proportions_obsm_key" value="proportions"/>
+                    <param name="save_gamma" value="true"/>
+                </section>
+            </conditional>
+            <section name="history_options">
+                <param name="save_loss_tsv" value="true"/>
+                <conditional name="loss_plot">
+                    <param name="plot_loss" value="yes"/>
+                    <param name="plot_format" value="png"/>
+                </conditional>
+            </section>
+            <assert_stdout>
+                <has_text text="CondSCVI.setup_anndata"/>
+                <has_text text="DestVI.from_rna_model"/>
+                <has_text text="Shared genes retained: 55"/>
+                <has_text text="Stored DestVI proportions in st_adata.obsm['proportions']: (60, 2)"/>
+            </assert_stdout>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obsm/proportions,obsm/T CD4+_gamma,obsm/B Plasma_gamma"/>
+                </assert_contents>
+            </output>
+            <output name="proportions_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="61"/>
+                    <has_text text="spot_id&#009;B Plasma&#009;T CD4+"/>
+                    <has_text text="spot_000&#009;"/>
+                </assert_contents>
+            </output>
+            <output name="loss_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="7"/>
+                    <has_text text="model&#009;epoch"/>
+                    <has_text text="CondSCVI&#009;0"/>
+                    <has_text text="DestVI&#009;0"/>
+                </assert_contents>
+            </output>
+            <output name="loss_plot_png" ftype="png">
+                <assert_contents>
+                    <has_image_channels channels="4"/>
+                    <has_image_width width="2100"/>
+                    <has_image_height height="600"/>
+                </assert_contents>
+            </output>
+        </test>
+
+        <!-- Test 2: Unsupervised RESOLVI spatial spillover/background denoising + proportions TSV + PDF loss plot -->
+        <test expect_num_outputs="3">
+            <conditional name="method">
+                <param name="method" value="resolvi"/>
+                <param name="adata" value="scvi_spatial.h5ad"/>
+                <param name="spatial_rep" value="spatial"/>
+                <param name="n_neighbors" value="8"/>
+                <param name="layer" value="counts"/>
+                <param name="batch_key" value="batch"/>
+                <conditional name="supervision">
+                    <param name="semisupervised" value="False"/>
+                </conditional>
+                <section name="model_params">
+                    <param name="n_hidden" value="16"/>
+                    <param name="n_hidden_encoder" value="32"/>
+                    <param name="n_latent" value="5"/>
+                    <param name="n_layers" value="1"/>
+                    <param name="mixture_k" value="5"/>
+                </section>
+                <section name="train_params">
+                    <param name="max_epochs" value="3"/>
+                    <param name="batch_size" value="32"/>
+                    <param name="n_epochs_kl_warmup" value="2"/>
+                    <param name="num_samples" value="3"/>
+                </section>
+                <section name="output_params">
+                    <param name="save_normalized_layer" value="true"/>
+                    <param name="save_proportions_tsv" value="true"/>
+                </section>
+            </conditional>
+            <section name="history_options">
+                <conditional name="loss_plot">
+                    <param name="plot_loss" value="yes"/>
+                    <param name="plot_format" value="pdf"/>
+                </conditional>
+            </section>
+            <assert_stdout>
+                <has_text text="RESOLVI.setup_anndata"/>
+                <has_text text="Stored resolVI latent representation in adata.obsm['X_resolVI']: (60, 5)"/>
+            </assert_stdout>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obsm/X_resolVI,layers/resolvi_denoised,layers/resolvi_normalized,obs/true_proportion,obs/diffusion_proportion,obs/background_proportion"/>
+                </assert_contents>
+            </output>
+            <output name="proportions_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="61"/>
+                    <has_text text="cell_id&#009;true_proportion&#009;diffusion_proportion&#009;background_proportion"/>
+                    <has_text text="spot_000&#009;"/>
+                </assert_contents>
+            </output>
+            <output name="loss_plot_pdf" ftype="pdf">
+                <assert_contents>
+                    <has_text text="%PDF-"/>
+                    <has_size min="1000"/>
+                </assert_contents>
+            </output>
+        </test>
+
+        <!-- Test 4: Missing/hostile obsm key fails safely with KeyError without executing shell metacharacters or Python expressions -->
+        <test expect_failure="true">
+            <conditional name="method">
+                <param name="method" value="resolvi"/>
+                <param name="adata" value="scvi_spatial.h5ad"/>
+                <param name="spatial_rep" value="nonexistent_spatial_{7*7}_{__import__(&quot;os&quot;).system(&quot;printf PWNED%s MARKER&quot;)}; echo injected"/>
+            </conditional>
+            <assert_stdout>
+                <not_has_text text="PWNEDMARKER"/>
+            </assert_stdout>
+            <assert_stderr>
+                <has_text text="KeyError"/>
+                <not_has_text text="PWNEDMARKER"/>
+                <not_has_text text="49"/>
+            </assert_stderr>
+        </test>
+
+        <!-- Test 5: Hostile output key with braces and Python expression is treated strictly as data -->
+        <test expect_num_outputs="2">
+            <conditional name="method">
+                <param name="method" value="destvi"/>
+                <param name="sc_adata" value="scvi_reference.h5ad"/>
+                <param name="st_adata" value="scvi_spatial.h5ad"/>
+                <param name="labels_key" value="cell_type_full"/>
+                <param name="sc_layer" value="counts"/>
+                <param name="st_layer" value="counts"/>
+                <section name="model_params">
+                    <param name="n_hidden" value="16"/>
+                    <param name="n_latent" value="5"/>
+                    <param name="n_layers" value="1"/>
+                    <param name="vamp_prior_p" value="5"/>
+                </section>
+                <section name="train_params">
+                    <param name="condscvi_max_epochs" value="2"/>
+                    <param name="destvi_max_epochs" value="2"/>
+                    <param name="n_epochs_kl_warmup" value="1"/>
+                    <param name="batch_size" value="32"/>
+                </section>
+                <section name="output_params">
+                    <param name="proportions_obsm_key" value="proportions_{7*7}_{__import__(&quot;os&quot;).system(&quot;printf PWNED%s MARKER&quot;)}"/>
+                </section>
+            </conditional>
+            <assert_stdout>
+                <has_text text="Stored DestVI proportions in st_adata.obsm['proportions_{7*7}_{__import__(&quot;os&quot;).system(&quot;printf PWNED%s MARKER&quot;)}']: (60, 2)"/>
+                <not_has_text text="PWNEDMARKER"/>
+                <not_has_text text="proportions_49"/>
+            </assert_stdout>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obsm/proportions_{7*7}_{__import__(&quot;os&quot;).system(&quot;printf PWNED%s MARKER&quot;)}"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+    <help format="markdown"><![CDATA[
+## What it does
+
+Trains probabilistic spatial transcriptomics models from **scvi-tools** on raw integer count `AnnData` (`.h5ad`) matrices:
+
+- **DestVI (`scvi.model.CondSCVI` + `scvi.model.DestVI`):** Multi-resolution deconvolution of spot-based spatial transcriptomics using a labeled single-cell RNA-seq reference. Fits `CondSCVI` on the reference `.h5ad` and `DestVI.from_rna_model` on the spatial `.h5ad` in a single job, returning per-spot cell-type proportions in `st_adata.obsm['proportions']` and as a tabular TSV (plus optional cell-type-specific continuous state `gamma` matrices).
+- **resolVI (`scvi.external.RESOLVI`):** Deep generative model for single-cell-resolved spatial transcriptomics (for example Xenium, MERSCOPE, CosMx) that separates true endogenous expression from lateral neighbor diffusion spillover and nonspecific background noise. Supports both unsupervised and semi-supervised cell-type annotation modes.
+
+## Inputs
+
+- **DestVI:** Reference single-cell `AnnData` (`h5ad`, raw integer counts + cell-type `obs` column) and spatial `AnnData` (`h5ad`, raw integer counts). Genes are automatically intersected across both datasets.
+- **resolVI:** Spatial `AnnData` (`h5ad`, raw integer counts + 2D/3D spatial coordinates in `adata.obsm['spatial']` or a custom `obsm` key).
+
+## Outputs
+
+- **Spatial AnnData (`h5ad`):**
+  - *DestVI:* `st_adata` containing `obsm['proportions']` and optional `obsm['{cell_type}_gamma']`.
+  - *resolVI:* `adata` containing `obsm['X_resolVI']`, corrected counts in `layers['resolvi_denoised']`, optional `layers['resolvi_normalized']`, per-cell mixture fractions in `obs['true_proportion']`, `obs['diffusion_proportion']`, `obs['background_proportion']`, and (in semi-supervised mode) `obs['resolVI_pred']` and `obsm['resolVI_probabilities']`.
+- **Proportions (`tabular`):** Per-spot cell-type proportions (DestVI) or optional per-cell endogenous/diffusion/background proportions (resolVI).
+- **Training loss history (`tabular` and `png`/`pdf`/`svg`, optional):** Per-epoch training ELBO curves.
+- **Python script (`txt`, optional):** Rendered Python script executed by the job when **Output Python script?** is enabled under *Advanced Options*.
+    ]]></help>
+    <expand macro="citations">
+        <citation type="doi">10.1038/s41587-022-01272-8</citation>
+        <citation type="doi">10.1038/s41592-026-03212-9</citation>
+    </expand>
+    <expand macro="creators"/>
+</tool>
