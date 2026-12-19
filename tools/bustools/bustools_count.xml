@@ -1,0 +1,144 @@
+<tool id="bustools_count" name="bustools count" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>gene or transcript compatibility counts from a BUS file</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="xrefs"/>
+    <expand macro="requirements"/>
+    <command detect_errors="exit_code"><![CDATA[
+        #if $sort_input:
+            bustools sort
+                @SORT_OPTIONS@
+                --output sorted.bus
+                '$input_bus' &&
+            #set $sorted_bus = 'sorted.bus'
+        #else:
+            #set $sorted_bus = $input_bus
+        #end if
+        #if $mode.output_type == 'tcc':
+            ## In TCC mode the gene map only decides which records --multimapping
+            ## keeps; map each transcript to itself and keep them all.
+            awk 'BEGIN { OFS = "\t" } { print \$1, \$1 }' '$txnames' > t2g.txt &&
+            #set $genemap = 't2g.txt'
+        #else:
+            #set $genemap = $mode.genemap
+        #end if
+        mkdir counts &&
+        bustools count
+            --output counts/output
+            --genemap '$genemap'
+            --ecmap '$ecmap'
+            --txnames '$txnames'
+            $count_by
+            #if $mode.output_type == 'tcc':
+                --multimapping
+            #else:
+                --genecounts
+                $mode.multimapping
+            #end if
+            '$sorted_bus'
+    ]]></command>
+    <inputs>
+        <param name="input_bus" type="data" format="bus" label="BUS file" help="From kallisto bus"/>
+        <param name="sort_input" type="boolean" checked="true" label="Sort the BUS file first" help="bustools count needs a BUS file sorted by barcode, UMI and equivalence class. Disable only if the input comes from bustools sort with the default order."/>
+        <param argument="--ecmap" type="data" format="tabular" label="Equivalence classes" help="matrix.ec from the same kallisto bus run"/>
+        <param argument="--txnames" type="data" format="txt,tabular" label="Transcript names" help="transcripts.txt from the same kallisto bus run"/>
+        <conditional name="mode">
+            <param name="output_type" type="select" label="Count">
+                <option value="tcc" selected="true">Transcript compatibility counts (one column per equivalence class)</option>
+                <option value="genes">Gene counts (--genecounts)</option>
+            </param>
+            <when value="tcc"/>
+            <when value="genes">
+                <param argument="--genemap" type="data" format="tabular" label="Transcript to gene map" help="TAB-separated: transcript ID, gene ID and optionally further columns"/>
+                <param argument="--multimapping" type="boolean" truevalue="--multimapping" falsevalue="" checked="false" label="Include records that pseudoalign to several genes" help="By default they are discarded"/>
+            </when>
+        </conditional>
+        <param name="count_by" type="select" label="Count reads or UMIs">
+            <option value="--cm" selected="true">Reads (--cm): bulk RNA-Seq, and reads without UMIs</option>
+            <option value="">Distinct UMIs: single-cell RNA-Seq with UMIs</option>
+        </param>
+    </inputs>
+    <outputs>
+        <data name="matrix" format="mtx" from_work_dir="counts/output.mtx" label="${tool.name} on ${on_string}: matrix"/>
+        <data name="ec_output" format="tabular" from_work_dir="counts/output.ec.txt" label="${tool.name} on ${on_string}: equivalence classes">
+            <filter>mode['output_type'] == 'tcc'</filter>
+        </data>
+        <data name="genes_output" format="txt" from_work_dir="counts/output.genes.txt" label="${tool.name} on ${on_string}: genes">
+            <filter>mode['output_type'] == 'genes'</filter>
+        </data>
+        <data name="barcodes_output" format="txt" from_work_dir="counts/output.barcodes.txt" label="${tool.name} on ${on_string}: barcodes"/>
+    </outputs>
+    <tests>
+        <!-- TCC from an unsorted BUS file: every pseudoaligned pair is counted -->
+        <test expect_num_outputs="3">
+            <param name="input_bus" ftype="bus" value="kallisto_bus_out1.bus"/>
+            <param name="ecmap" ftype="tabular" value="kallisto_bus_out1.ec"/>
+            <param name="txnames" ftype="txt" value="kallisto_bus_out1.transcripts.txt"/>
+            <output name="matrix" file="bustools_count_out1.mtx" ftype="mtx"/>
+            <output name="ec_output" file="bustools_count_out1.ec.txt" ftype="tabular"/>
+            <output name="barcodes_output" ftype="txt">
+                <assert_contents>
+                    <has_n_lines n="1"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- already sorted input gives the same matrix -->
+        <test expect_num_outputs="3">
+            <param name="input_bus" ftype="bus" value="bustools_sort_out1.bus"/>
+            <param name="sort_input" value="false"/>
+            <param name="ecmap" ftype="tabular" value="kallisto_bus_out1.ec"/>
+            <param name="txnames" ftype="txt" value="kallisto_bus_out1.transcripts.txt"/>
+            <output name="matrix" file="bustools_count_out1.mtx" ftype="mtx"/>
+            <output name="ec_output" file="bustools_count_out1.ec.txt" ftype="tabular"/>
+            <assert_command>
+                <not_has_text text="bustools sort"/>
+            </assert_command>
+        </test>
+        <!-- gene counts -->
+        <test expect_num_outputs="3">
+            <param name="input_bus" ftype="bus" value="kallisto_bus_out1.bus"/>
+            <param name="ecmap" ftype="tabular" value="kallisto_bus_out1.ec"/>
+            <param name="txnames" ftype="txt" value="kallisto_bus_out1.transcripts.txt"/>
+            <conditional name="mode">
+                <param name="output_type" value="genes"/>
+                <param name="genemap" ftype="tabular" value="hg38_t2g.tabular"/>
+            </conditional>
+            <output name="matrix" file="bustools_count_genes.mtx" ftype="mtx"/>
+            <output name="genes_output" ftype="txt">
+                <assert_contents>
+                    <has_n_lines n="34"/>
+                    <has_line line="ENSG00000184500.14"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+    <help><![CDATA[
+**What it does**
+
+Counts the records of a BUS file, as written by **Kallisto bus**, with ``bustools count``.
+The output is a Matrix Market matrix with one row per barcode (one row for bulk RNA-Seq) and one column per
+equivalence class or gene.
+
+**Transcript compatibility counts (TCC)**
+
+Counts reads per equivalence class: the set of transcripts a read is compatible with.
+Every record is counted, also those compatible with transcripts of several genes.
+The equivalence classes output lists the transcripts of each column; give it, with the matrix,
+to **Kallisto quant-tcc** to estimate transcript abundances.
+
+TCCs are additive: counts of the same library from several runs of **Kallisto bus** can be summed,
+but each run numbers its equivalence classes differently, so columns have to be matched by their transcript sets.
+
+**Gene counts**
+
+Counts reads per gene, using a transcript to gene map. Records compatible with several genes are discarded unless
+*Include records that pseudoalign to several genes* is set.
+
+**Reads or UMIs**
+
+For bulk RNA-Seq, count reads (``--cm``). Counting distinct UMIs would count each equivalence class once,
+as bulk reads have no UMIs.
+    ]]></help>
+    <expand macro="citations"/>
+</tool>
