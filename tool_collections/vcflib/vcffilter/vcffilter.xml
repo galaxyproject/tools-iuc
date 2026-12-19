@@ -3,34 +3,48 @@
     <macros>
         <import>macros.xml</import>
     </macros>
-    <expand macro="requirements">
-        <requirement type="package" version="1.10.2">htslib</requirement>
-    </expand>
-    <expand macro="stdio" />
-    <command><![CDATA[
-ln -s '$input1' input1.vcf &&
-bgzip input1.vcf &&
-tabix -p vcf input1.vcf.gz &&
-vcffilter
-#for $filter_el in $filter_repeat:
-    $filter_el.filter_type '$filter_el.filter_value'
-#end for
-$filter_sites
-$tag_pass
-$tag_fail
-$append_filter
-$allele_tag
-$invert
-$or
-#if str($region):
-    --region '$region'
-#end if
-input1.vcf.gz
-> '${out_file1}'
+    <expand macro="xrefs"/>
+    <expand macro="requirements"/>
+    <expand macro="version_command"/>
+    <command detect_errors="exit_code"><![CDATA[
+        #if $input1.is_of_type('vcf_bgzip'):
+            ln -s '${input1}' input1.vcf.gz &&
+            ln -s '${input1.metadata.tabix_index}' input1.vcf.gz.tbi &&
+            #set $input_file = 'input1.vcf.gz'
+        #elif str($region) != '':
+            bgzip -c '${input1}' > input1.vcf.gz &&
+            tabix -p vcf input1.vcf.gz &&
+            #set $input_file = 'input1.vcf.gz'
+        #else:
+            #set $input_file = $input1
+        #end if
+        vcffilter
+        #for $filter_el in $filter_repeat:
+            ${filter_el.filter_type} '${filter_el.filter_value}'
+        #end for
+        ${filter_options.filter_sites}
+        ${filter_options.keep_info}
+        ${filter_options.invert}
+        ${filter_options.or}
+        #if str($tagging.tag_pass) != '':
+            --tag-pass '${tagging.tag_pass}'
+        #end if
+        #if str($tagging.tag_fail) != '':
+            --tag-fail '${tagging.tag_fail}'
+        #end if
+        ${tagging.append_filter}
+        #if str($tagging.allele_tag) != '':
+            --allele-tag '${tagging.allele_tag}'
+        #end if
+        #if str($region) != '':
+            --region '${region}'
+        #end if
+        '${input_file}'
+        > '${out_file1}'
     ]]></command>
     <inputs>
-        <param name="input1" type="data" format="vcf" label="VCF dataset to filter"/>
-        <repeat name="filter_repeat" title="more filters" min="1">
+        <param name="input1" type="data" format="vcf,vcf_bgzip" label="VCF dataset to filter"/>
+        <repeat name="filter_repeat" title="Filters" min="1">
             <param name="filter_type" type="select" label="Select the filter type">
                 <option value="-f">Info filter (-f)</option>
                 <option value="-g">Genotype filter (-g)</option>
@@ -49,17 +63,24 @@ input1.vcf.gz
                 <validator type="expression" message="Invalid operator provided, valid operators are =, !, &lt;, &gt;, |, &amp;.">value is not None and not any(x in value for x in ["&lt;=", "=&lt;", "&gt;=", "=&gt;"])</validator>
             </param>
         </repeat>
-        <param argument="--filter-sites" type="boolean" truevalue="--filter-sites" falsevalue="" label="Filter entire records, not just alleles"/>
-        <param argument="--tag-pass" type="boolean" truevalue="--tag-pass" falsevalue="" label="Tag vcf records as positively filtered with this tag, print all records"/>
-        <param argument="--tag-fail" type="boolean" truevalue="--tag-fail" falsevalue="" label="Tag vcf records as negatively filtered with this tag, print all records"/>
-        <param argument="--append-filter" type="boolean" truevalue="--append-filter" falsevalue="" label="Append the existing filter tag, don't just replace it"/>
-        <param argument="--allele-tag" type="boolean" truevalue="--allele-tag" falsevalue="" label="Apply --tag-pass on a per-allele basis, adds or sets the corresponding INFO field tag"/>
-        <param argument="--invert" type="boolean" truevalue="--invert" falsevalue="" label="Inverts the filter, e.g. grep -v"/>
-        <param argument="--or" type="boolean" truevalue="--or" falsevalue="" label="Use logical OR instead of AND to combine filters"/>
-        <param argument="--region" type="text" label="Specify a region on which to target the filtering" help="Regions should be specified as chr:start-end, e.g X:1000-2000"/>
+        <section name="filter_options" title="Filter behavior" expanded="false">
+            <param argument="--filter-sites" type="boolean" truevalue="--filter-sites" falsevalue="" label="Filter entire records, not just alleles"/>
+            <param argument="--keep-info" type="boolean" truevalue="--keep-info" falsevalue="" label="Keep variant INFO but remove genotype" help="Used in conjunction with genotype filter (-g)."/>
+            <param argument="--invert" type="boolean" truevalue="--invert" falsevalue="" label="Invert the filter (e.g. grep -v)"/>
+            <param argument="--or" type="boolean" truevalue="--or" falsevalue="" label="Combine filters with logical OR instead of AND"/>
+        </section>
+        <section name="tagging" title="Tagging options" expanded="false">
+            <param argument="--tag-pass" type="text" value="" optional="true" label="Tag passing records with FILTER value" help="Tag VCF records as positively filtered with this tag, printing all records."/>
+            <param argument="--tag-fail" type="text" value="" optional="true" label="Tag failing records with FILTER value" help="Tag VCF records as negatively filtered with this tag, printing all records."/>
+            <param argument="--append-filter" type="boolean" truevalue="--append-filter" falsevalue="" label="Append to existing FILTER tag instead of replacing it"/>
+            <param argument="--allele-tag" type="text" value="" optional="true" label="Per-allele pass INFO tag" help="Apply --tag-pass on a per-allele basis; adds or sets the corresponding INFO field tag."/>
+        </section>
+        <param argument="--region" type="text" value="" optional="true" label="Specify a genomic region on which to target filtering" help="Region specifier of the form chrN:x-y (e.g. X:1000-2000). Plain VCF inputs are automatically bgzipped and tabix-indexed when a region is specified.">
+            <validator type="regex" message="Region must be in format chr, chr:start, or chr:start-end">^[A-Za-z0-9_.-]+(:[0-9]+(-[0-9]+)?)?\Z</validator>
+        </param>
     </inputs>
     <outputs>
-        <data name="out_file1" format="vcf" />
+        <data name="out_file1" format="vcf"/>
     </outputs>
     <tests>
         <test>
@@ -71,16 +92,41 @@ input1.vcf.gz
         <test>
             <param name="filter_repeat_0|filter_type" value="-f"/>
             <param name="filter_repeat_0|filter_value" value="!( DP &gt; 10 )"/>
-            <param name="invert" value="true"/>
+            <section name="filter_options">
+                <param name="invert" value="true"/>
+            </section>
             <param name="input1" value="vcflib.vcf"/>
             <output name="out_file1" file="vcffilter-test2.vcf"/>
         </test>
+        <test>
+            <param name="filter_repeat_0|filter_type" value="-f"/>
+            <param name="filter_repeat_0|filter_value" value="DP &gt; 10"/>
+            <section name="tagging">
+                <param name="tag_pass" value="MYPASS"/>
+                <param name="tag_fail" value="MYFAIL"/>
+            </section>
+            <param name="region" value="20:14370-17330"/>
+            <param name="input1" value="vcflib.vcf"/>
+            <assert_command>
+                <has_text text="--tag-pass 'MYPASS'"/>
+                <has_text text="--tag-fail 'MYFAIL'"/>
+                <has_text text="--region '20:14370-17330'"/>
+            </assert_command>
+            <output name="out_file1">
+                <assert_contents>
+                    <has_text text="rs6054257"/>
+                    <has_text text="MYPASS"/>
+                    <not_has_text text="1110696"/>
+                </assert_contents>
+            </output>
+        </test>
     </tests>
     <help><![CDATA[
-You can specify the following options within the **Specify filtering expression** box in any combination::
+You can specify the following options within the **Filters** box in any combination::
 
     -f, --info-filter     specifies a filter to apply to the info fields of records, removes alleles which do not pass the filter
     -g, --genotype-filter specifies a filter to apply to the genotype fields of records
+    -k, --keep-info       used in conjunction with '-g', keeps variant info, but removes genotype
     -s, --filter-sites    filter entire records, not just alleles
     -t, --tag-pass        tag vcf records as positively filtered with this tag, print all records
     -F, --tag-fail        tag vcf records as negatively filtered with this tag, print all records
