@@ -843,7 +843,7 @@ get_result_output_columns <- function(lfc_shrinkage_type) {
 if (verbose) {
     cat(paste("primary factor:", primary_factor, "\n"))
     if (length(factors) > 1) {
-        cat(paste("other factors in design:", paste(factors[-length(factors)], collapse = ","), "\n"))
+        cat(paste("other factors in design:", paste(setdiff(factors, primary_factor), collapse = ","), "\n"))
     }
     cat("\n---------------------\n")
 }
