@@ -3,7 +3,7 @@
 ## `tool-dev`
 
 - **Source:** [galaxyproject/galaxy-skills](https://github.com/galaxyproject/galaxy-skills) (`dev-skills/tool-dev`)
-- **Upstream commit:** [`5ec0fea302cae826708e1e198e89f9206886d8f9`](https://github.com/galaxyproject/galaxy-skills/tree/5ec0fea302cae826708e1e198e89f9206886d8f9/dev-skills/tool-dev)
+- **Upstream commit:** [`8e0eeda47bf0afd5738a81afa8adfb4a197139ed`](https://github.com/galaxyproject/galaxy-skills/tree/8e0eeda47bf0afd5738a81afa8adfb4a197139ed/dev-skills/tool-dev)
 - **License:** MIT — see [tool-dev/LICENSE](tool-dev/LICENSE)
 
 Do not edit files under `tool-dev/` directly in this repository; propose
