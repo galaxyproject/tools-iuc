@@ -40,7 +40,7 @@ Order of precedence:
 | [data_managers][std-dm] | Data managers (out of scope for this skill) |
 | [management][std-management] | Publishing to the ToolShed (IUC CI does this; do not upload by hand) |
 
-Last aligned against galaxy-iuc/standards 3f6039ac (2026-10-21) plus [PR #95][std-pr95]. PR #95 is a proposal (Markdown help preferred for new tools, when `exit_code` is right, the `@PROFILE@` token, the profile ceiling); where this skill cites it, the published standards may not say it yet.
+Last aligned against galaxy-iuc/standards 3f6039ac (2026-10-21) plus [PR #95][std-pr95], and [PR #96][std-pr96] for `detect_errors`. PR #95 is a proposal (Markdown help preferred for new tools, when `exit_code` is right, the `@PROFILE@` token, the profile ceiling); where this skill cites it, the published standards may not say it yet.
 
 Other references:
 
@@ -116,7 +116,7 @@ Galaxy XML elements must appear in the standards' order. `planemo lint` checks i
 
     <version_command>mytool --version</version_command>
 
-    <command detect_errors="aggressive"><![CDATA[
+    <command detect_errors="exit_code"><![CDATA[
         ...
     ]]></command>
 
@@ -198,22 +198,35 @@ Optional. Reviewers invite it ("you can add yourself as creator") but do not req
 
 Tripwire: every text parameter, input path, and output path goes in **single** quotes. Double quotes are not equivalent. See Section 4 and [security item 1][sec-1].
 
-**`detect_errors`:** `aggressive` is the default. It fails the job on a non-zero exit code or when `error:` or `exception:` appears in the tool's output (case-insensitive; the standards say stderr, and Galaxy's `stdio.py` checks stdout as well). A line that only says `WARNING` is not a trigger. Use `exit_code` instead in two cases, and put a comment above `<command>` saying which one applies ([PR #95][std-pr95]):
+**`detect_errors`:** use `exit_code` ([PR #96][std-pr96]). It fails the job on a non-zero exit code. That is also Galaxy's default from profile 16.04, but set the attribute explicitly. On a cluster, the job runner detects jobs killed for exceeding their memory limit, whatever this attribute says.
 
-- the tool prints `error:` or `exception:` text on stderr during normal, successful operation;
-- reporting errors is the tool's job (validators, linters, QC reporters).
-
-"The tool is chatty" is not a reason by itself. Check the actual stderr of a successful run for the two trigger strings before switching, and check what sibling tools for the same upstream do.
+Some tools exit 0 even though the job should fail. Either they do not propagate an error (a bug: report it upstream), or they finish with a warning when the output is unusable in Galaxy, for example when every input record was skipped. Keep `exit_code` and add a `<stdio>` regex with `level="fatal"` that matches the specific message, with a comment above `<command>` saying why. `<stdio>` goes before `<version_command>` and `<command>` ([Coding Style][std-style]):
 
 ```xml
-<!-- exit_code: mytool prints "0 error: none found" on stderr when a run succeeds -->
+<stdio>
+    <regex match="all records were skipped" source="stderr" level="fatal" description="No usable input records"/>
+</stdio>
+<version_command>mytool --version</version_command>
+<!-- stdio regex: mytool exits 0 when it skips every input record, which leaves an empty output -->
 <command detect_errors="exit_code"><![CDATA[
+    ...
+]]></command>
+```
+
+Use `aggressive` only when the failure messages cannot be matched reliably, again with a comment. On top of the exit code, it fails the job when `error:` or `exception:` appears in stdout or stderr (case-insensitive), and detects a few common out-of-memory messages. Do not use it for a tool that prints those strings during normal operation, or whose job is reporting errors found in its input (validators, linters, QC reporters).
+
+A tool that reports running out of memory without being killed, such as a Java tool that exhausts its heap below the job's memory limit, keeps `exit_code` and adds a `fatal_oom` regex. Galaxy then reports the job as out of memory, and a server configured to do so resubmits it with more memory:
+
+```xml
+<stdio>
+    <regex match="java.lang.OutOfMemoryError" source="both" level="fatal_oom" description="Out of memory"/>
+</stdio>
 ```
 
 Wrap the command in CDATA and chain multiple commands with `&&`. Most tools call the upstream binary directly:
 
 ```xml
-<command detect_errors="aggressive"><![CDATA[
+<command detect_errors="exit_code"><![CDATA[
     mytool align
         --input '$input_fastq'
         --reference '$reference'
@@ -229,7 +242,7 @@ Wrap the command in CDATA and chain multiple commands with `&&`. Most tools call
 For multi-step commands, chain with `&&`:
 
 ```xml
-<command detect_errors="aggressive"><![CDATA[
+<command detect_errors="exit_code"><![CDATA[
     ln -s '$input_fasta' input.fa &&
     mytool index input.fa &&
     mytool align input.fa --output '$output_bam'
@@ -239,7 +252,7 @@ For multi-step commands, chain with `&&`:
 When the CLI can't produce the output Galaxy needs (format conversion, multi-step pipelines), use a Python wrapper script and declare it in `<required_files>`:
 
 ```xml
-<command detect_errors="aggressive"><![CDATA[
+<command detect_errors="exit_code"><![CDATA[
     python '$__tool_directory__/mytool_convert.py'
         --input '$input_file'
         --output '$output_file'
@@ -265,7 +278,7 @@ When the CLI can't produce the output Galaxy needs (format conversion, multi-ste
 When a CLI tool writes to a fixed filename or prefix, use a staging directory so Galaxy can find the output predictably:
 
 ```xml
-<command detect_errors="aggressive"><![CDATA[
+<command detect_errors="exit_code"><![CDATA[
     mkdir -p staging &&
     mytool --output-prefix staging/result '$input_file' &&
     mv staging/result.tsv '$output_file'
@@ -499,7 +512,7 @@ This causes more bugs than anything else in Galaxy XML. The rules:
 Single quotes protect a value from the outer shell only. A parameter placed inside `bash -c '...'`, an `awk` or `sed` program, `Rscript -e`, `python -c`, or a generated script is parsed again by that inner language, and the outer quoting does nothing there. Do not interpolate parameters into program text. Hand them over as data:
 
 ```xml
-<command detect_errors="aggressive"><![CDATA[
+<command detect_errors="exit_code"><![CDATA[
     Rscript '$__tool_directory__/plot.R' '$params_json' '$output'
 ]]></command>
 <configfiles>
@@ -1190,7 +1203,7 @@ Reviewer habits and wrapper conventions not already covered by 10a-10c. Rows tha
 |-------|-------------------|-----|
 | Cheetah snippet in `<xml>` macro | "This should be a `<token>`, not `<xml>`" | Move to `<token name="@CMD_...@">` with CDATA |
 | `display="checkboxes"` on multi-select | "Remove display attribute" | Delete it; let Galaxy pick the widget |
-| Missing `detect_errors` | "Add error detection" / "Why not aggressive?" | Add `detect_errors="aggressive"`; `exit_code` only for the two cases in Section 2, with a comment |
+| Missing `detect_errors` | "Add error detection" | Add `detect_errors="exit_code"`; for a tool that exits 0 on failure, add a `fatal` `<stdio>` regex, or `aggressive` if the messages cannot be matched, with a comment (Section 2) |
 | Version not from tokens | "Use @TOOL_VERSION@ token" | Replace hardcoded version strings |
 | Profile hardcoded per tool in a suite | "Please use a macro token for the profile" | `@PROFILE@` token in `macros.xml` |
 | `version_command` that echoes a constant | "Use the tool's version command" | `<tool> --version` |
@@ -1335,7 +1348,7 @@ If any layer is restricted, follow the licensing page rather than improvising; i
 docker run quay.io/biocontainers/<package>:<version> <command> --help
 ```
 
-Identify: required inputs, outputs, key parameters, threading flags, version string. Capture the stderr of a successful run too; it decides `detect_errors` (Section 2).
+Identify: required inputs, outputs, key parameters, threading flags, version string. Run a failing case too: if it exits 0, the wrapper needs a `<stdio>` regex (Section 2).
 
 ### Step 2: Set Up Structure
 
@@ -1485,6 +1498,7 @@ planemo serve tools/mytool/
 <!-- IUC standards link targets. Deep-link anchors are unverified; see the note under Authority. -->
 [std]: https://galaxy-iuc-standards.readthedocs.io/en/latest/
 [std-pr95]: https://github.com/galaxy-iuc/standards/pull/95
+[std-pr96]: https://github.com/galaxy-iuc/standards/pull/96
 [std-tool-xml]: https://galaxy-iuc-standards.readthedocs.io/en/latest/best_practices/tool_xml.html
 [std-security]: https://galaxy-iuc-standards.readthedocs.io/en/latest/best_practices/security.html
 [std-checklist]: https://galaxy-iuc-standards.readthedocs.io/en/latest/best_practices/integration_checklist.html
