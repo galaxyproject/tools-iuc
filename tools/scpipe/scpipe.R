@@ -22,35 +22,35 @@ suppressPackageStartupMessages({
 })
 
 option_list <- list(
-    make_option(c("-bam", "--bam"), type = "character", help = "BAM file"),
-    make_option(c("-fasta", "--fasta"), type = "character", help = "Genome fasta file"),
-    make_option(c("-exons", "--exons"), type = "character", help = "Exon annotation gff3 file"),
-    make_option(c("-organism", "--organism"), type = "character", help = "Organism e.g. hsapiens_gene_ensembl"),
-    make_option(c("-barcodes", "--barcodes"), type = "character", help = "Cell barcodes csv file"),
-    make_option(c("-read1", "--read1"), type = "character", help = "Read 1 fastq.gz"),
-    make_option(c("-read2", "--read2"), type = "character", help = "Read 2 fastq.gz"),
-    make_option(c("-samplename", "--samplename"), type = "character", help = "Name to use for sample"),
-    make_option(c("-bs1", "--bs1"), type = "integer", help = "Barcode start in Read 1"),
-    make_option(c("-bl1", "--bl1"), type = "integer", help = "Barcode length in Read 1"),
-    make_option(c("-bs2", "--bs2"), type = "integer", help = "Barcode start in Read 2"),
-    make_option(c("-bl2", "--bl2"), type = "integer", help = "Barcode length in Read 2"),
-    make_option(c("-us", "--us"), type = "integer", help = "UMI start in Read 2"),
-    make_option(c("-ul", "--ul"), type = "integer", help = "UMI length in Read 2"),
-    make_option(c("-rmlow", "--rmlow"), type = "logical", help = "Remove reads with N in barcode or UMI"),
-    make_option(c("-rmN", "--rmN"), type = "logical", help = "Remove reads with low quality"),
-    make_option(c("-minq", "--minq"), type = "integer", help = "Minimum read quality"),
-    make_option(c("-numbq", "--numbq"), type = "integer", help = "Maximum number of bases below minq"),
-    make_option(c("-stnd", "--stnd"), type = "logical", help = "Perform strand-specific mapping"),
-    make_option(c("-max_mis", "--max_mis"), type = "integer", help = "Maximum mismatch allowed in barcode"),
-    make_option(c("-UMI_cor", "--UMI_cor"), type = "integer", help = "Correct UMI sequence error"),
-    make_option(c("-gene_fl", "--gene_fl"), type = "logical", help = "Remove low abundant genes"),
-    make_option(c("-max_reads", "--max_reads"), type = "integer", help = "Maximum reads processed"),
-    make_option(c("-min_count", "--min_count"), type = "integer", help = "Minimum count to keep"),
-    make_option(c("-metrics_matrix", "--metrics_matrix"), type = "logical", help = "QC metrics matrix"),
-    make_option(c("-keep_outliers", "--keep_outliers"), type = "logical", help = "Keep outlier cells"),
-    make_option(c("-report", "--report"), type = "logical", help = "HTML report of plots"),
-    make_option(c("-rdata", "--rdata"), type = "logical", help = "Output RData file"),
-    make_option(c("-nthreads", "--nthreads"), type = "integer", help = "Number of threads")
+    make_option(c("--bam"), type = "character", help = "BAM file"),
+    make_option(c("--fasta"), type = "character", help = "Genome fasta file"),
+    make_option(c("--exons"), type = "character", help = "Exon annotation gff3 file"),
+    make_option(c("--organism"), type = "character", help = "Organism e.g. hsapiens_gene_ensembl"),
+    make_option(c("--barcodes"), type = "character", help = "Cell barcodes csv file"),
+    make_option(c("--read1"), type = "character", help = "Read 1 fastq.gz"),
+    make_option(c("--read2"), type = "character", help = "Read 2 fastq.gz"),
+    make_option(c("--samplename"), type = "character", help = "Name to use for sample"),
+    make_option(c("--bs1"), type = "integer", help = "Barcode start in Read 1"),
+    make_option(c("--bl1"), type = "integer", help = "Barcode length in Read 1"),
+    make_option(c("--bs2"), type = "integer", help = "Barcode start in Read 2"),
+    make_option(c("--bl2"), type = "integer", help = "Barcode length in Read 2"),
+    make_option(c("--us"), type = "integer", help = "UMI start in Read 2"),
+    make_option(c("--ul"), type = "integer", help = "UMI length in Read 2"),
+    make_option(c("--rmlow"), type = "logical", help = "Remove reads with N in barcode or UMI"),
+    make_option(c("--rmN"), type = "logical", help = "Remove reads with low quality"),
+    make_option(c("--minq"), type = "integer", help = "Minimum read quality"),
+    make_option(c("--numbq"), type = "integer", help = "Maximum number of bases below minq"),
+    make_option(c("--stnd"), type = "logical", help = "Perform strand-specific mapping"),
+    make_option(c("--max_mis"), type = "integer", help = "Maximum mismatch allowed in barcode"),
+    make_option(c("--UMI_cor"), type = "integer", help = "Correct UMI sequence error"),
+    make_option(c("--gene_fl"), type = "logical", help = "Remove low abundant genes"),
+    make_option(c("--max_reads"), type = "integer", help = "Maximum reads processed"),
+    make_option(c("--min_count"), type = "integer", help = "Minimum count to keep"),
+    make_option(c("--metrics_matrix"), type = "logical", help = "QC metrics matrix"),
+    make_option(c("--keep_outliers"), type = "logical", help = "Keep outlier cells"),
+    make_option(c("--report"), type = "logical", help = "HTML report of plots"),
+    make_option(c("--rdata"), type = "logical", help = "Output RData file"),
+    make_option(c("--nthreads"), type = "integer", help = "Number of threads")
 )
 
 parser <- OptionParser(usage = "%prog [options] file", option_list = option_list)
@@ -150,6 +150,15 @@ if (has_umi) {
     print(p)
 }
 sce <- calculate_QC_metrics(sce)
+
+## Newer scPipe versions refuse to detect outliers on cells without counts,
+## which small data sets can contain, so drop them first.
+no_counts <- colSums(counts(sce)) == 0
+if (any(no_counts)) {
+    message("Removing ", sum(no_counts), " cells without counts")
+    sce <- sce[, !no_counts]
+}
+
 sce <- detect_outlier(sce)
 p <- plot_mapping(sce, percentage = TRUE, dataname = args$samplename)
 print(p)
