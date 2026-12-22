@@ -134,6 +134,11 @@ prepare_peaks <- function(path, id) {
     if (any(!is.finite(score))) {
         fail("Peak scores must be numeric for sample ", id, ".")
     }
+    # DiffBind divides by the maximum score, which is zero for all-zero peaksets.
+    if (all(score == 0)) {
+        warning("All peak scores are zero for sample ", id, "; using equal weights for this peakset.", call. = FALSE)
+        score[] <- 1
+    }
     peaks <- data.frame(chrom = peaks[[1]], start = start + 1L, end = end, score = score)
     # The upstream BED sorter loses chromosome names on a one-row peakset.
     if (nrow(peaks) == 1L) {
