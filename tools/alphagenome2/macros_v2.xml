@@ -1,0 +1,139 @@
+<macros>
+    <token name="@V2_TOOL_VERSION@">2.1.0</token>
+    <token name="@V2_VERSION_SUFFIX@">0</token>
+    <token name="@PROFILE@">25.0</token>
+    <xml name="requirements_v2">
+        <requirements>
+            <requirement type="package" version="@V2_TOOL_VERSION@">alphagenome</requirement>
+            <requirement type="package" version="0.13.5">anndata</requirement>
+            <requirement type="package" version="2026.9.0">fsspec</requirement>
+            <requirement type="package" version="2.3.3">pandas</requirement>
+            <requirement type="package" version="0.9.4">pyfaidx</requirement>
+            <requirement type="package" version="1.18.1">scipy</requirement>
+            <credentials name="alphagenome" version="1.0" label="AlphaGenome API" description="API key from Google DeepMind AlphaGenome">
+                <secret name="api_key" inject_as_env="ALPHAGENOME_API_KEY" label="API Key" description="Your personal AlphaGenome API key (https://deepmind.google.com/science/alphagenome)"/>
+            </credentials>
+        </requirements>
+    </xml>
+    <xml name="requirements_v2_offline">
+        <requirements>
+            <requirement type="package" version="2.5.5">numpy</requirement>
+            <requirement type="package" version="2.3.3">pandas</requirement>
+        </requirements>
+    </xml>
+    <xml name="v2_organism_param">
+        <param name="organism" type="select" label="Organism">
+            <option value="human" selected="true">Human (GRCh38 / hg38)</option>
+            <option value="mouse">Mouse (GRCm38 / mm10)</option>
+        </param>
+    </xml>
+    <xml name="v2_sequence_length_param">
+        <param name="sequence_length" type="select" label="Prediction window size" help="Genomic context window in bases centered on the variant (1 Mb = 1,048,576 bp recommended for distal regulatory variants)">
+            <option value="16KB">16 kb</option>
+            <option value="128KB">128 kb</option>
+            <option value="512KB">512 kb</option>
+            <option value="1MB" selected="true">1 Mb</option>
+        </param>
+    </xml>
+    <xml name="v2_model_version_param">
+        <param name="model_version" type="select" label="AlphaGenome 2 model version" help="ALL_FOLDS uses the full ensemble. FOLD_1 holds out Borzoi folds 3 and 4 to check whether candidate variant predictions generalize on held-out loci.">
+            <option value="ALL_FOLDS" selected="true">All folds (ALL_FOLDS)</option>
+            <option value="FOLD_1">Fold 1 holdout diagnostic (FOLD_1)</option>
+        </param>
+    </xml>
+    <xml name="v2_reference_fasta_conditional" token_genome_regex="^(hg38|GRCh38|mm10|GRCm38).*" token_no_options_msg="No indexed hg38/mm10 reference genome is configured on this Galaxy server">
+        <conditional name="ref_guard">
+            <param name="ref_source" type="select" label="Reference genome REF-allele guard" help="Recommended: verify every input variant REF allele and window boundary against GRCh38/mm10 before making any API call">
+                <option value="none" selected="true">Bounds check only (no FASTA)</option>
+                <option value="cached">Built-in indexed genome</option>
+                <option value="history">FASTA from history</option>
+            </param>
+            <when value="none"/>
+            <when value="cached">
+                <param name="ref_genome" type="select" label="Reference genome">
+                    <options from_data_table="fasta_indexes">
+                        <filter type="regexp" column="1" value="@GENOME_REGEX@"/>
+                        <validator type="no_options" message="@NO_OPTIONS_MSG@"/>
+                    </options>
+                </param>
+            </when>
+            <when value="history">
+                <param name="ref_fasta" type="data" format="fasta" label="Reference genome FASTA"/>
+            </when>
+        </conditional>
+    </xml>
+    <xml name="v2_conditioning_conditional">
+        <conditional name="conditioning">
+            <param name="mode" type="select" label="Biological conditioning mode" help="Choose a curated AlphaGenome 2 ontology condition CURIE (e.g. EFO:0002784, UBERON:0002107) or upload a raw integer UMI single-cell AnnData (.h5ad) profile">
+                <option value="reference" selected="true">Reference ontology condition (CURIE)</option>
+                <option value="single_cell">Single-cell raw UMI AnnData (.h5ad)</option>
+            </param>
+            <when value="reference">
+                <param name="condition_curie" type="text" value="EFO:0002784" label="Condition ontology CURIE" help="Single or '_'-joined composite AlphaGenome 2 condition CURIE, e.g. EFO:0002784 (GM12878 LCL), UBERON:0002107 (liver), UBERON:0000178_CL:0001054 (blood monocyte)">
+                    <validator type="regex" message="Provide an ontology CURIE such as EFO:0002784 or composite UBERON:0000178_CL:0001054">^(CLO|UBERON|CL|EFO|NTR):[0-9]+(_(CLO|UBERON|CL|EFO|NTR):[0-9]+)*$</validator>
+                </param>
+            </when>
+            <when value="single_cell">
+                <param name="cell_h5ad" type="data" format="h5ad" label="Single-cell raw UMI AnnData (.h5ad)" help="Raw integer UMI counts (cells x genes). Automatically strips Ensembl version/_PAR_Y suffixes, removes explicit CSR zeros and empty cells, and deterministically subsamples up to 256 cells."/>
+                <param name="cell_condition_name" type="text" value="custom_single_cell" label="Condition label" help="Short alphanumeric label recorded in output metadata">
+                    <validator type="regex" message="Use letters, digits, underscores, or hyphens">^[A-Za-z0-9_-]+$</validator>
+                </param>
+                <param name="n_cells" type="integer" value="256" min="1" max="256" label="Maximum cells to sample" help="AlphaGenome 2 accepts at most 256 cells per conditioning profile"/>
+                <param name="gene_id_col" type="text" value="" optional="true" label="Ensembl gene ID column in adata.var (optional)" help="Leave blank to auto-detect across var_names, ensembl_id, feature_id, gene_ids, and gene_id">
+                    <validator type="regex" message="Use column-safe letters, digits, underscores, dots, or hyphens">^[A-Za-z0-9_.-]*$</validator>
+                </param>
+                <param name="layer" type="text" value="" optional="true" label="Raw count layer in adata.layers (optional)" help="Leave blank to read adata.X">
+                    <validator type="regex" message="Use layer-safe letters, digits, underscores, dots, or hyphens">^[A-Za-z0-9_.-]*$</validator>
+                </param>
+                <param name="use_raw" type="boolean" truevalue="--use-raw" falsevalue="" checked="false" label="Read raw UMI counts from adata.raw.X"/>
+            </when>
+        </conditional>
+    </xml>
+    <xml name="v2_test_fixture_param">
+        <param name="test_fixture" type="hidden" value="">
+            <validator type="regex" message="Test fixture must reside under test-data/">^(test-data/[A-Za-z0-9_.-]+\.json)?$</validator>
+        </param>
+    </xml>
+    <token name="@CMD_V2_REF_GUARD@"><![CDATA[
+        #if $ref_guard.ref_source == 'cached'
+            --reference-fasta '$ref_guard.ref_genome.fields.path'
+        #elif $ref_guard.ref_source == 'history'
+            --reference-fasta '$ref_guard.ref_fasta'
+        #end if
+    ]]></token>
+    <token name="@CMD_V2_CONDITIONING@"><![CDATA[
+        #if $conditioning.mode == 'reference'
+            --condition '$conditioning.condition_curie'
+        #else
+            --cell-h5ad '$conditioning.cell_h5ad'
+            --cell-condition-name '$conditioning.cell_condition_name'
+            --n-cells $conditioning.n_cells
+            #if str($conditioning.gene_id_col).strip()
+                --gene-id-col '$conditioning.gene_id_col'
+            #end if
+            #if str($conditioning.layer).strip()
+                --layer '$conditioning.layer'
+            #end if
+            $conditioning.use_raw
+        #end if
+    ]]></token>
+    <token name="@CMD_V2_TEST_FIXTURE@"><![CDATA[
+        #if $test_fixture
+            --test-fixture '$__tool_directory__/$test_fixture'
+        #end if
+    ]]></token>
+    <token name="@HELP_V2_API_AND_CALIBRATION@"><![CDATA[
+**API credentials and terms**
+
+AlphaGenome 2 and AlphaGenome Atlas call Google DeepMind's hosted API using a personal non-commercial API key. Request a key at https://deepmind.google.com/science/alphagenome and store it under **User > Preferences > Manage Your Tools Credentials**.
+
+**Important calibration note**
+
+Conditioned AlphaGenome 2 endpoints (``score_variants``, ``cell_conditioning``, and ``predict_interval_gradients``) emit ``raw_score`` values without precomputed genome-wide quantiles or p-values. Pair single-locus candidate runs with at least 200 regulatory-class-matched accessible cCRE control variants and calibrate empirical p-values using **AlphaGenome 2 Empirical Null Calibrator** (``alphagenome2_null_calibrator``). Note that ``.h5ad`` ``cell_conditioning`` exhibits small server-side TPU ``bfloat16`` variance (~0.01) across repeat runs, whereas Atlas AVI and reference ontology conditions are deterministic.
+    ]]></token>
+    <xml name="citations_v2">
+        <citations>
+            <citation type="doi">10.1038/s41586-025-10014-0</citation>
+        </citations>
+    </xml>
+</macros>
