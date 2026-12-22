@@ -4,7 +4,10 @@ options(useFancyQuotes = FALSE)
 args <- commandArgs(trailingOnly = TRUE)
 opt <- rjson::fromJSON(file = args[1])
 cores <- as.integer(args[2])
-method <- switch(opt$method, DBA_DESEQ2 = DBA_DESEQ2, DBA_EDGER = DBA_EDGER)
+method <- switch(opt$method,
+    DBA_DESEQ2 = DBA_DESEQ2,
+    DBA_EDGER = DBA_EDGER
+)
 
 fail <- function(...) stop(..., call. = FALSE)
 
@@ -120,7 +123,9 @@ prepare_peaks <- function(path, id) {
     if (anyNA(start) || anyNA(end) || any(start < 0L | end <= start)) {
         fail("Invalid BED coordinates for sample ", id, ". Expected 0 <= start < end.")
     }
-    score <- if (opt$scorecol == 0L || ncol(peaks) == 3L) rep(1, length(start)) else {
+    score <- if (opt$scorecol == 0L || ncol(peaks) == 3L) {
+        rep(1, length(start))
+    } else {
         if (opt$scorecol > ncol(peaks)) {
             fail("Peak score column is missing for sample ", id, ". Choose the correct column or 0 for unscored peaks.")
         }
@@ -145,8 +150,10 @@ sample_table$Peaks <- mapply(prepare_peaks, sample_table$Peaks, sample_table$Sam
 sample <- dba(
     sampleSheet = sample_table, peakFormat = "bed", scoreCol = 4L,
     bLowerScoreBetter = opt$lowerbetter, minOverlap = overlap,
-    config = list(AnalysisMethod = method, cores = cores, RunParallel = cores > 1,
-                  mergeOverlap = 0)
+    config = list(
+        AnalysisMethod = method, cores = cores, RunParallel = cores > 1,
+        mergeOverlap = 0
+    )
 )
 
 if (opt$blacklist || opt$greylist) {
@@ -166,8 +173,10 @@ subtract_controls <- switch(control_subtraction,
     never = FALSE,
     always = TRUE
 )
-sample_count <- dba.count(sample, minOverlap = overlap, summits = if (summits == -1L) FALSE else summits,
-                          bSubControl = subtract_controls)
+sample_count <- dba.count(sample,
+    minOverlap = overlap, summits = if (summits == -1L) FALSE else summits,
+    bSubControl = subtract_controls
+)
 if (subtract_controls && summits > 0L && !isTRUE(sample_count$bSubControl)) {
     # In 3.20, the internal re-count after summit centering drops bSubControl.
     # Recount the resulting windows explicitly using the intended setting.
@@ -239,14 +248,18 @@ if (opt$plots) {
 for (i in seq_along(comparisons)) {
     # An empty thresholded report is NULL in DiffBind. Get its schema at th=1
     # and retain zero rows, rather than failing or dropping the output dataset.
-    report <- dba.report(sample_analyze, contrast = i, method = method, th = 1,
-                         precision = 0, DataType = DBA_DATA_FRAME)
+    report <- dba.report(sample_analyze,
+        contrast = i, method = method, th = 1,
+        precision = 0, DataType = DBA_DATA_FRAME
+    )
     if (is.null(report)) {
         fail("DiffBind returned no tested sites for ", labels[i], ".")
     }
     report <- report[which(report$FDR <= opt$th), , drop = FALSE]
     report <- report[order(report$FDR, report[["p-value"]]), , drop = FALSE]
-    path <- if (length(comparisons) == 1L) "sites" else {
+    path <- if (length(comparisons) == 1L) {
+        "sites"
+    } else {
         file.path("contrasts", sprintf("%010d_%s.%s", i, labels[i], opt$format))
     }
     write_report(report, path)
@@ -270,20 +283,23 @@ if (opt$rdata) {
 }
 
 if (opt$info) {
-    capture.output({
-        cat("dba.count Info\n\n")
-        print(sample_count)
-        cat("\ndba.analyze Info\n\n")
-        print(sample_analyze)
-        cat("\nNormalization\n\n")
-        print(dba.normalize(sample_analyze, method = method, bRetrieve = TRUE))
-        if (has_blocks) {
-            cat("\nBlock labels (Replicate encodes the blocking factor)\n\n")
-            print(sample_table[, c("SampleID", "Condition", "Block", "Replicate")], row.names = FALSE)
-        }
-        cat("\nSessionInfo\n\n")
-        print(sessionInfo())
-    }, file = "DiffBind_analysis_info.txt")
+    capture.output(
+        {
+            cat("dba.count Info\n\n")
+            print(sample_count)
+            cat("\ndba.analyze Info\n\n")
+            print(sample_analyze)
+            cat("\nNormalization\n\n")
+            print(dba.normalize(sample_analyze, method = method, bRetrieve = TRUE))
+            if (has_blocks) {
+                cat("\nBlock labels (Replicate encodes the blocking factor)\n\n")
+                print(sample_table[, c("SampleID", "Condition", "Block", "Replicate")], row.names = FALSE)
+            }
+            cat("\nSessionInfo\n\n")
+            print(sessionInfo())
+        },
+        file = "DiffBind_analysis_info.txt"
+    )
 }
 
 if (opt$frip) {
