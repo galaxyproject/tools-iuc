@@ -1,5 +1,6 @@
-# Build a dominoSignal object from expression data, SCENIC results and a
-# CellPhoneDB database. Parameters are read from the JSON file written by
+# Build a dominoSignal object from expression data, TF activity (pySCENIC or
+# any activity matrix with a regulon network) and a CellPhoneDB database.
+# Parameters are read from the JSON file written by
 # Galaxy (<inputs data_style="paths"/>). Results are written to the working
 # directory: domino.rds, linkages.tsv and signaling.tsv.
 
@@ -103,7 +104,7 @@ load_expression <- function(expr) {
     list(counts = counts, norm = norm, clusters = clusters, is_z = is_z)
 }
 
-# --------------------------------------------------------------------- SCENIC
+# -------------------------------------------------------------- TF activity
 read_regulons <- function(path) {
     raw <- utils::read.table(
         path,
@@ -134,22 +135,43 @@ clean_regulon_names <- function(x) {
     sub("(\\(\\+\\)|\\.\\.\\.)$", "", x)
 }
 
-read_auc <- function(path, cells) {
-    auc <- read_table_auto(path, row.names = 1)
-    auc <- as.matrix(auc)
-    # pySCENIC writes cells as rows; dominoSignal needs regulons as rows
-    if (sum(rownames(auc) %in% cells) > sum(colnames(auc) %in% cells)) {
-        auc <- t(auc)
+# TF activity matrix with TFs as rows and cells as columns. Either orientation
+# is accepted: pySCENIC and decoupler both write cells as rows.
+read_activity <- function(path, cells, clean_names) {
+    act <- as.matrix(read_table_auto(path, row.names = 1))
+    if (!is.numeric(act)) {
+        stop("The TF activity matrix contains non-numeric values.")
     }
-    rownames(auc) <- clean_regulon_names(rownames(auc))
-    dups <- unique(rownames(auc)[duplicated(rownames(auc))])
+    if (sum(rownames(act) %in% cells) > sum(colnames(act) %in% cells)) {
+        act <- t(act)
+    }
+    if (clean_names) {
+        rownames(act) <- clean_regulon_names(rownames(act))
+    }
+    dups <- unique(rownames(act)[duplicated(rownames(act))])
     if (length(dups) > 0) {
         stop(
-            "Regulon names are duplicated after removing the '(+)' suffix: ",
-            paste(head(dups, 10), collapse = ", ")
+            "Transcription factor names are duplicated in the activity matrix",
+            if (clean_names) " after removing the '(+)' suffix" else "",
+            ": ", paste(head(dups, 10), collapse = ", ")
         )
     }
-    auc
+    act
+}
+
+# Long-format regulon network (one row per TF-target pair), e.g. CollecTRI or
+# DoRothEA as used by decoupler.
+read_network <- function(path, source_col, target_col) {
+    net <- read_table_auto(path, colClasses = "character", na.strings = character(0))
+    missing <- setdiff(c(source_col, target_col), colnames(net))
+    if (length(missing) > 0) {
+        stop(
+            "The regulon network lacks the column(s): ", paste(missing, collapse = ", "),
+            ". Available columns: ", paste(colnames(net), collapse = ", ")
+        )
+    }
+    net <- net[nzchar(net[[source_col]]) & nzchar(net[[target_col]]), , drop = FALSE]
+    lapply(split(net[[target_col]], net[[source_col]]), unique)
 }
 
 # ----------------------------------------------------------------- CellPhoneDB
@@ -178,16 +200,38 @@ counts <- expr$counts
 norm <- expr$norm
 clusters <- expr$clusters
 
-auc <- read_auc(params$scenic$auc, union(colnames(norm), names(clusters)))
-regulons <- read_regulons(params$scenic$regulons)
-regulons$TF <- clean_regulon_names(regulons$TF)
-tf_targets <- create_regulon_list_scenic(regulons = regulons)
+tf_in <- params$tf$tf_source
+all_cells <- union(colnames(norm), names(clusters))
+if (tf_in$tf_source_type == "pyscenic") {
+    auc <- read_activity(tf_in$auc, all_cells, clean_names = TRUE)
+    regulons <- read_regulons(tf_in$regulons)
+    regulons$TF <- clean_regulon_names(regulons$TF)
+    tf_targets <- create_regulon_list_scenic(regulons = regulons)
+} else if (tf_in$tf_source_type == "generic") {
+    auc <- read_activity(tf_in$activity, all_cells, clean_names = FALSE)
+    tf_targets <- read_network(tf_in$network, tf_in$source_column, tf_in$target_column)
+} else {
+    stop("Unknown TF activity source: ", tf_in$tf_source_type)
+}
+no_targets <- setdiff(rownames(auc), names(tf_targets))
+if (length(no_targets) == nrow(auc)) {
+    stop(
+        "None of the transcription factors in the activity matrix have targets in the ",
+        "regulon table. Check that TF names match."
+    )
+}
+if (length(no_targets) > 0) {
+    message(
+        length(no_targets), " TF(s) in the activity matrix have no targets in the regulon table: ",
+        paste(head(no_targets, 10), collapse = ", ")
+    )
+}
 
 cells <- Reduce(intersect, list(colnames(counts), colnames(norm), names(clusters), colnames(auc)))
 if (length(cells) == 0) {
     stop(
         "No cell barcodes are shared between the expression data, the cluster ",
-        "assignments and the SCENIC AUC matrix."
+        "assignments and the TF activity matrix."
     )
 }
 n_all <- length(union(colnames(norm), colnames(auc)))
