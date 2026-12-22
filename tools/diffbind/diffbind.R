@@ -19,6 +19,17 @@ has_blocks <- any(vapply(groups, function(group) nzchar(group$blocks), logical(1
 if (opt$greylist && !has_controls) {
     fail("Greylist generation requires control BAMs for every sample.")
 }
+control_subtraction <- opt$control_subtraction
+if (is.null(control_subtraction)) {
+    control_subtraction <- "auto"
+}
+if (!is.character(control_subtraction) || length(control_subtraction) != 1L ||
+    !control_subtraction %in% c("auto", "never", "always")) {
+    fail("Invalid control subtraction mode.")
+}
+if (control_subtraction == "always" && !has_controls) {
+    fail("Control subtraction mode 'always' requires control BAMs for every sample.")
+}
 
 group_samples <- lapply(seq_along(groups), function(i) {
     group <- groups[[i]]
@@ -128,10 +139,14 @@ prepare_peaks <- function(path, id) {
 }
 sample_table$Peaks <- mapply(prepare_peaks, sample_table$Peaks, sample_table$SampleID, USE.NAMES = FALSE)
 
+# prepare_peaks() creates 1-based closed intervals. DiffBind's mergePeaks only
+# merges when the next start is strictly below the current end, so mergeOverlap
+# 0 makes one-base overlaps merge after that coordinate conversion.
 sample <- dba(
     sampleSheet = sample_table, peakFormat = "bed", scoreCol = 4L,
     bLowerScoreBetter = opt$lowerbetter, minOverlap = overlap,
-    config = list(AnalysisMethod = method, cores = cores, RunParallel = cores > 1)
+    config = list(AnalysisMethod = method, cores = cores, RunParallel = cores > 1,
+                  mergeOverlap = 0)
 )
 
 if (opt$blacklist || opt$greylist) {
@@ -146,7 +161,11 @@ if (opt$blacklist || opt$greylist) {
 }
 
 summits <- if (!nzchar(opt$summits) || opt$summits == "None") 200L else as.integer(opt$summits)
-subtract_controls <- has_controls && is.null(sample$greylist)
+subtract_controls <- switch(control_subtraction,
+    auto = has_controls && is.null(sample$greylist),
+    never = FALSE,
+    always = TRUE
+)
 sample_count <- dba.count(sample, minOverlap = overlap, summits = if (summits == -1L) FALSE else summits,
                           bSubControl = subtract_controls)
 if (subtract_controls && summits > 0L && !isTRUE(sample_count$bSubControl)) {
@@ -155,6 +174,9 @@ if (subtract_controls && summits > 0L && !isTRUE(sample_count$bSubControl)) {
     centered <- dba.peakset(sample_count, bRetrieve = TRUE)
     sample_count <- dba.count(sample, peaks = centered, summits = FALSE, bSubControl = TRUE)
 }
+# dba.count() drops this field from its result, so dba.normalize() would
+# otherwise fall back to the greylist-only default and ignore the selected mode.
+sample_count$bSubControl <- subtract_controls
 
 sample_normalized <- switch(opt$normalization,
     full = dba.normalize(sample_count, method = method, normalize = DBA_NORM_LIB, library = DBA_LIBSIZE_FULL),

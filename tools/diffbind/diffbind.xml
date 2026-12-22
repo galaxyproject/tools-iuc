@@ -80,7 +80,7 @@ Rscript --vanilla '$__tool_directory__/diffbind.R' '$settings' "\${GALAXY_SLOTS:
         #silent $comparisons.append([int(str($contrast.numerator)), int(str($contrast.denominator))])
     #end for
 #end if
-${json.dumps(dict(groups=$groups, mode=str($contrast_mode.mode), comparisons=$comparisons, method=str($method), minoverlap=float(str($minoverlap)), scorecol=int(str($scorecol)), lowerbetter=bool($lowerbetter), summits=str($summits), th=float(str($th)), blacklist=bool($use_blacklist), greylist=bool($advanced.use_greylist), normalization=str($advanced.normalization), format=str($out.format), plots=bool($out.pdf), bmatrix=bool($out.binding_matrix), rdata=bool($out.rdata), info=bool($out.analysis_info), frip=bool($out.frip)))}
+${json.dumps(dict(groups=$groups, mode=str($contrast_mode.mode), comparisons=$comparisons, method=str($method), minoverlap=float(str($minoverlap)), scorecol=int(str($scorecol)), lowerbetter=bool($lowerbetter), summits=str($summits), th=float(str($th)), blacklist=bool($use_blacklist), greylist=bool($advanced.use_greylist), control_subtraction=str($advanced.control_subtraction), normalization=str($advanced.normalization), format=str($out.format), plots=bool($out.pdf), bmatrix=bool($out.binding_matrix), rdata=bool($out.rdata), info=bool($out.analysis_info), frip=bool($out.frip)))}
         ]]></configfile>
     </configfiles>
     <inputs>
@@ -131,7 +131,12 @@ ${json.dumps(dict(groups=$groups, mode=str($contrast_mode.mode), comparisons=$co
         <param name="summits" type="integer" min="-1" optional="true" label="Summit half-width (bp)" help="Blank: DiffBind default (200, yielding 401 bp peaks). Positive: re-center and count in 2 × value + 1 bp windows. 0: calculate summits without re-centering. -1: skip summit calculation; useful for broad peaks."/>
         <param name="th" type="float" min="0" max="1" value="0.05" label="FDR threshold" help="Report sites with adjusted p-value at or below this threshold. Set 1 to report all tested sites."/>
         <section name="advanced" title="Advanced analysis settings" expanded="false">
-            <param name="use_greylist" type="boolean" checked="false" label="Generate a greylist from control BAMs" help="Requires controls for every sample and a supported reference assembly. This can be slow. DiffBind filters anomalous intervals instead of subtracting the control counts."/>
+            <param name="control_subtraction" type="select" label="Control read subtraction" help="Automatic subtracts scaled control counts when controls are present and no greylist is applied (DiffBind default). Never disables subtraction (bSubControl = FALSE). Always forces subtraction when control BAMs are supplied, even with a greylist.">
+                <option value="auto" selected="true">Automatic (DiffBind default)</option>
+                <option value="never">Never</option>
+                <option value="always">Always (requires controls)</option>
+            </param>
+            <param name="use_greylist" type="boolean" checked="false" label="Generate a greylist from control BAMs" help="Requires controls for every sample and a supported reference assembly. This can be slow. With automatic control subtraction, DiffBind filters anomalous intervals instead of subtracting the control counts."/>
             <param name="normalization" type="select" label="Normalization strategy">
                 <option value="full" selected="true">Full library size (DiffBind default)</option>
                 <option value="background">Background bins, with RLE (DESeq2) or TMM (edgeR)</option>
@@ -609,6 +614,101 @@ ${json.dumps(dict(groups=$groups, mode=str($contrast_mode.mode), comparisons=$co
                 <has_text text="Blocking design is confounded"/>
             </assert_stderr>
         </test>
+        <!-- Never disables control subtraction even when controls are available. -->
+        <test expect_num_outputs="2">
+            <repeat name="rep_group">
+                <param name="groupName" value="Resistant"/>
+                <param name="peaks" ftype="bed" value="BT474_ER_1.bed.gz,BT474_ER_2.bed.gz"/>
+                <param name="bamreads" ftype="bam" value="BT474_ER_1.bam,BT474_ER_2.bam"/>
+                <param name="bamcontrol" ftype="bam" value="input1.bam,input2.bam"/>
+            </repeat>
+            <repeat name="rep_group">
+                <param name="groupName" value="Responsive"/>
+                <param name="peaks" ftype="bed" value="MCF7_ER_1.bed.gz,MCF7_ER_2.bed.gz"/>
+                <param name="bamreads" ftype="bam" value="MCF7_ER_1.bam,MCF7_ER_2.bam"/>
+                <param name="bamcontrol" ftype="bam" value="input1.bam,input2.bam"/>
+            </repeat>
+            <param name="scorecol" value="5"/>
+            <section name="advanced">
+                <param name="control_subtraction" value="never"/>
+            </section>
+            <section name="out">
+                <param name="format" value="tabular"/>
+                <param name="analysis_info" value="True"/>
+            </section>
+            <output name="outfile" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="8"/>
+                    <has_n_columns n="12"/>
+                    <has_line_matching expression="chr18\t395762\t396163\tDiffBind\t0\t\.\t[^\t]+\t[^\t]+\t[^\t]+\t2\.8927[0-9]*\t.*"/>
+                </assert_contents>
+            </output>
+            <output name="analysis_info">
+                <assert_contents>
+                    <has_text text="4 Samples, 14 sites in matrix"/>
+                    <not_has_text text="$control.subtract"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Always subtracts controls even when greylist filtering is enabled. -->
+        <test expect_num_outputs="2">
+            <repeat name="rep_group">
+                <param name="groupName" value="Resistant"/>
+                <param name="peaks" ftype="bed" value="BT474_ER_1.bed.gz,BT474_ER_2.bed.gz"/>
+                <param name="bamreads" ftype="bam" value="BT474_ER_1.bam,BT474_ER_2.bam"/>
+                <param name="bamcontrol" ftype="bam" value="input1.bam,input2.bam"/>
+            </repeat>
+            <repeat name="rep_group">
+                <param name="groupName" value="Responsive"/>
+                <param name="peaks" ftype="bed" value="MCF7_ER_1.bed.gz,MCF7_ER_2.bed.gz"/>
+                <param name="bamreads" ftype="bam" value="MCF7_ER_1.bam,MCF7_ER_2.bam"/>
+                <param name="bamcontrol" ftype="bam" value="input1.bam,input2.bam"/>
+            </repeat>
+            <param name="scorecol" value="5"/>
+            <section name="advanced">
+                <param name="control_subtraction" value="always"/>
+                <param name="use_greylist" value="true"/>
+            </section>
+            <section name="out">
+                <param name="format" value="tabular"/>
+                <param name="analysis_info" value="True"/>
+            </section>
+            <output name="outfile" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="9"/>
+                    <has_n_columns n="12"/>
+                    <has_line_matching expression="chr18\t395762\t396163\tDiffBind\t0\t\.\t[^\t]+\t[^\t]+\t[^\t]+\t3\.7655[0-9]*\t.*"/>
+                </assert_contents>
+            </output>
+            <output name="analysis_info">
+                <assert_contents>
+                    <has_text text="4 Samples, 12 sites in matrix"/>
+                    <has_text_matching expression="\$control\.subtract\s+\[1\] TRUE"/>
+                </assert_contents>
+            </output>
+            <assert_stderr>
+                <has_text text="Master greylist: 7 ranges"/>
+            </assert_stderr>
+        </test>
+        <!-- Always mode requires control BAMs for every sample. -->
+        <test expect_failure="true">
+            <repeat name="rep_group">
+                <param name="groupName" value="Resistant"/>
+                <param name="peaks" ftype="bed" value="BT474_ER_1.bed.gz,BT474_ER_2.bed.gz"/>
+                <param name="bamreads" ftype="bam" value="BT474_ER_1.bam,BT474_ER_2.bam"/>
+            </repeat>
+            <repeat name="rep_group">
+                <param name="groupName" value="Responsive"/>
+                <param name="peaks" ftype="bed" value="MCF7_ER_1.bed.gz,MCF7_ER_2.bed.gz"/>
+                <param name="bamreads" ftype="bam" value="MCF7_ER_1.bam,MCF7_ER_2.bam"/>
+            </repeat>
+            <section name="advanced">
+                <param name="control_subtraction" value="always"/>
+            </section>
+            <assert_stderr>
+                <has_text text="Control subtraction mode 'always' requires control BAMs for every sample."/>
+            </assert_stderr>
+        </test>
     </tests>
     <help><![CDATA[
 
@@ -659,8 +759,11 @@ between conditions using DESeq2 (default) or edgeR.
   headers. Check the job log to confirm an assembly was recognized. Greylisting
   masks abnormally high-coverage intervals estimated from the control BAMs.
   It requires controls for every sample and a supported assembly, and can be
-  slow. With controls, DiffBind subtracts scaled control counts by default;
-  when a greylist is applied, it does not subtract them.
+  slow. **Control read subtraction** defaults to Automatic: DiffBind subtracts
+  scaled control counts when controls are present and no greylist has been
+  applied. Choose Never to set ``bSubControl = FALSE`` and keep unsubtracted
+  control counts, or Always to force subtraction when controls are supplied,
+  even if a greylist has been applied.
 * **Full library size** (default) adjusts for sequencing depth. **Background
   bins** estimate normalization from 15 kb bins on chromosomes with consensus
   peaks; use this when the binned background should be comparable across
