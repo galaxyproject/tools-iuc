@@ -1,27 +1,26 @@
 use strict;
 use warnings;
+use File::Basename qw(basename);
 use File::Copy;
 
 my $cmd_string = join (" ",@ARGV);
 my $results = `$cmd_string`;
 my @files = split("\n",$results);
 my $fileNameOut = $ARGV[6];
-my ($drive, $outputDir, $file) = File::Spec->splitpath( $fileNameOut );
-my $destination = $fileNameOut;
 
 foreach my $thisLine (@files)
 {
-	if ($thisLine =~ /Created /)
-	{
-		$thisLine =~ /[\w|\.]+$/;
-		$thisLine =$&;
-		#print "outfile: $thisLine\n";
-		#there is only one file to move, so we can quit after finding it
-		move($drive.$outputDir.$thisLine,$fileNameOut);
-		exit(1);
-	}
-	else
-	{
-		print $thisLine,"\n";
-	}
+    if ($thisLine =~ /Created\s+(.+?)\s*$/)
+    {
+        my $created = $1;
+        $created =~ s/^["']//;
+        $created =~ s/["']$//;
+        my $source = (-e $created) ? $created : basename($created);
+        move($source,$fileNameOut);
+        exit(0);
+    }
+    else
+    {
+        print $thisLine,"\n";
+    }
 }
