@@ -1,5 +1,10 @@
 # Scanpy Galaxy Suite Changelog
 
+## 1.13.0+galaxy1
+- `scanpy_inspect`: Added `transformer` to `pp.neighbors`, and `rankby_abs` and `mask_var` to `tl.rank_genes_groups`.
+- `scanpy_cluster_reduce_dimension`: Added `key_added` (`out=A.obsm[...]`) to `pp.pca`, `tl.tsne`, and `tl.umap`.
+- `scanpy_plot`: Added `groupby` to `pl.rank_genes_groups_*` (`heatmap`, `dotplot`, `stacked_violin`, `matrixplot`, `tracksplot`), `key` to `pl.rank_genes_groups` and `pl.rank_genes_groups_violin`, and `ylabel` and `order` to `pl.violin`.
+
 ## 1.13.0+galaxy0
 - **Core versions:** Updated `scanpy` to `1.13.0`, `anndata` to `0.14.0`, `scikit-learn` to `1.10.0` (`scanpy_inspect`), and added `illico` `0.7.1`.
 - **AnnData 0.14 write compatibility:** Added `compat` (`0.13` default, `0.14` optional) in `macros.xml` for all `write_h5ad` outputs; kept `@VITESSCE_ACTIVATE@` pinned to `compat='0.13'`.
