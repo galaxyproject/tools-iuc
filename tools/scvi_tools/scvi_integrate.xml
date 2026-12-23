@@ -1,0 +1,820 @@
+<tool id="scvi_integrate" name="scvi-tools Integrate" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>batch integration, normalization, differential expression, and label transfer with scVI and scANVI</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="requirements"/>
+    <expand macro="version_command"/>
+    <!-- exit_code: script echoes generated code and scvi-tools metrics such as calibration_error -->
+    <command detect_errors="exit_code"><![CDATA[
+@CMD@
+    ]]></command>
+    <configfiles>
+        <inputs name="params_json" data_style="paths"/>
+        <configfile name="script_file"><![CDATA[
+@CMD_IMPORTS@
+from scvi.model import SCVI, SCANVI
+
+adata = ad.read_h5ad(_params['adata'])
+print(f"Input AnnData: {adata.n_obs} cells x {adata.n_vars} genes")
+_histories = {}
+
+#if str($method.categorical_covariate_keys).strip() != '':
+cat_covs = [x.strip() for x in (_method_params.get('categorical_covariate_keys') or '').split(',') if x.strip()]
+#end if
+#if str($method.continuous_covariate_keys).strip() != '':
+cont_covs = [x.strip() for x in (_method_params.get('continuous_covariate_keys') or '').split(',') if x.strip()]
+#end if
+
+#if str($method.method) == 'scvi':
+SCVI.setup_anndata(
+    adata,
+    #if str($method.layer).strip() != '':
+    layer=_method_params['layer'],
+    #end if
+    #if str($method.batch_key).strip() != '':
+    batch_key=_method_params['batch_key'],
+    #end if
+    #if str($method.labels_key).strip() != '':
+    labels_key=_method_params['labels_key'],
+    #end if
+    #if str($method.size_factor_key).strip() != '':
+    size_factor_key=_method_params['size_factor_key'],
+    #end if
+    #if str($method.categorical_covariate_keys).strip() != '':
+    categorical_covariate_keys=cat_covs,
+    #end if
+    #if str($method.continuous_covariate_keys).strip() != '':
+    continuous_covariate_keys=cont_covs,
+    #end if
+)
+
+model = SCVI(
+    adata,
+    n_hidden=$method.model_params.n_hidden,
+    n_latent=$method.model_params.n_latent,
+    n_layers=$method.model_params.n_layers,
+    dropout_rate=$method.model_params.dropout_rate,
+    dispersion='$method.model_params.dispersion',
+    gene_likelihood='$method.model_params.gene_likelihood',
+    latent_distribution='$method.model_params.latent_distribution',
+    use_observed_lib_size=$method.model_params.use_observed_lib_size,
+    encode_covariates=$method.model_params.encode_covariates,
+    deeply_inject_covariates=$method.model_params.deeply_inject_covariates,
+    use_batch_norm='$method.model_params.use_batch_norm',
+    use_layer_norm='$method.model_params.use_layer_norm',
+)
+
+model.train(
+    #if str($method.train_params.max_epochs) != '':
+    max_epochs=$method.train_params.max_epochs,
+    #end if
+    accelerator='cpu',
+    #if str($method.train_params.train_size) != '':
+    train_size=$method.train_params.train_size,
+    #end if
+    batch_size=$method.train_params.batch_size,
+    early_stopping=$method.train_params.early_stopping,
+    early_stopping_patience=$method.train_params.early_stopping_patience,
+    #if str($method.train_params.check_val_every_n_epoch) != '':
+    check_val_every_n_epoch=$method.train_params.check_val_every_n_epoch,
+    #end if
+    datasplitter_kwargs={'drop_last': False},
+    plan_kwargs={'lr': $method.train_params.lr},
+    @CMD_TRAINER_LOG_ARGS@
+)
+_histories['SCVI'] = getattr(model, 'history', {})
+_latent_obsm_key = _method_params['output_params']['latent_obsm_key']
+adata.obsm[_latent_obsm_key] = model.get_latent_representation()
+print(f"Stored scVI latent representation in adata.obsm[{_latent_obsm_key!r}]: {adata.obsm[_latent_obsm_key].shape}")
+active_model = model
+
+#else if str($method.method) == 'scanvi':
+    #if str($method.init_mode.pretrain_scvi) == 'yes':
+SCVI.setup_anndata(
+    adata,
+    #if str($method.layer).strip() != '':
+    layer=_method_params['layer'],
+    #end if
+    #if str($method.batch_key).strip() != '':
+    batch_key=_method_params['batch_key'],
+    #end if
+    labels_key=_method_params['labels_key'],
+    #if str($method.size_factor_key).strip() != '':
+    size_factor_key=_method_params['size_factor_key'],
+    #end if
+    #if str($method.categorical_covariate_keys).strip() != '':
+    categorical_covariate_keys=cat_covs,
+    #end if
+    #if str($method.continuous_covariate_keys).strip() != '':
+    continuous_covariate_keys=cont_covs,
+    #end if
+)
+
+scvi_model = SCVI(
+    adata,
+    n_hidden=$method.model_params.n_hidden,
+    n_latent=$method.model_params.n_latent,
+    n_layers=$method.model_params.n_layers,
+    dropout_rate=$method.model_params.dropout_rate,
+    dispersion='$method.model_params.dispersion',
+    gene_likelihood='$method.model_params.gene_likelihood',
+    use_observed_lib_size=$method.model_params.use_observed_lib_size,
+    encode_covariates=$method.model_params.encode_covariates,
+    deeply_inject_covariates=$method.model_params.deeply_inject_covariates,
+    use_batch_norm='$method.model_params.use_batch_norm',
+    use_layer_norm='$method.model_params.use_layer_norm',
+)
+
+scvi_model.train(
+    #if str($method.init_mode.scvi_max_epochs) != '':
+    max_epochs=$method.init_mode.scvi_max_epochs,
+    #end if
+    accelerator='cpu',
+    batch_size=$method.train_params.batch_size,
+    early_stopping=$method.init_mode.scvi_early_stopping,
+    #if str($method.train_params.check_val_every_n_epoch) != '':
+    check_val_every_n_epoch=$method.train_params.check_val_every_n_epoch,
+    #end if
+    datasplitter_kwargs={'drop_last': False},
+    plan_kwargs={'lr': $method.train_params.lr},
+    @CMD_TRAINER_LOG_ARGS@
+)
+_histories['SCVI'] = getattr(scvi_model, 'history', {})
+        #if $method.init_mode.save_scvi_latent:
+adata.obsm['X_scVI'] = scvi_model.get_latent_representation()
+        #end if
+
+scanvi_model = SCANVI.from_scvi_model(
+    scvi_model,
+    unlabeled_category=_method_params['unlabeled_category'],
+    labels_key=_method_params['labels_key'],
+    linear_classifier=$method.model_params.linear_classifier,
+)
+    #else:
+SCANVI.setup_anndata(
+    adata,
+    labels_key=_method_params['labels_key'],
+    unlabeled_category=_method_params['unlabeled_category'],
+    #if str($method.layer).strip() != '':
+    layer=_method_params['layer'],
+    #end if
+    #if str($method.batch_key).strip() != '':
+    batch_key=_method_params['batch_key'],
+    #end if
+    #if str($method.size_factor_key).strip() != '':
+    size_factor_key=_method_params['size_factor_key'],
+    #end if
+    #if str($method.categorical_covariate_keys).strip() != '':
+    categorical_covariate_keys=cat_covs,
+    #end if
+    #if str($method.continuous_covariate_keys).strip() != '':
+    continuous_covariate_keys=cont_covs,
+    #end if
+)
+
+scanvi_model = SCANVI(
+    adata,
+    n_hidden=$method.model_params.n_hidden,
+    n_latent=$method.model_params.n_latent,
+    n_layers=$method.model_params.n_layers,
+    dropout_rate=$method.model_params.dropout_rate,
+    dispersion='$method.model_params.dispersion',
+    gene_likelihood='$method.model_params.gene_likelihood',
+    use_observed_lib_size=$method.model_params.use_observed_lib_size,
+    linear_classifier=$method.model_params.linear_classifier,
+    encode_covariates=$method.model_params.encode_covariates,
+    deeply_inject_covariates=$method.model_params.deeply_inject_covariates,
+    use_batch_norm='$method.model_params.use_batch_norm',
+    use_layer_norm='$method.model_params.use_layer_norm',
+)
+    #end if
+
+scanvi_model.train(
+    #if str($method.train_params.max_epochs) != '':
+    max_epochs=$method.train_params.max_epochs,
+    #end if
+    #if str($method.train_params.n_samples_per_label) != '':
+    n_samples_per_label=$method.train_params.n_samples_per_label,
+    #end if
+    #if str($method.train_params.check_val_every_n_epoch) != '':
+    check_val_every_n_epoch=$method.train_params.check_val_every_n_epoch,
+    #end if
+    #if str($method.train_params.train_size) != '':
+    train_size=$method.train_params.train_size,
+    #else:
+    train_size=None,
+    #end if
+    batch_size=$method.train_params.batch_size,
+    accelerator='cpu',
+    datasplitter_kwargs={'drop_last': False},
+    plan_kwargs={'lr': $method.train_params.lr},
+    @CMD_TRAINER_LOG_ARGS@
+)
+_histories['SCANVI'] = getattr(scanvi_model, 'history', {})
+
+_latent_obsm_key = _method_params['output_params']['latent_obsm_key']
+_pred_obs_key = _method_params['output_params']['pred_obs_key']
+_prob_obsm_key = _method_params['output_params']['prob_obsm_key']
+adata.obsm[_latent_obsm_key] = scanvi_model.get_latent_representation()
+ref_preds = scanvi_model.predict()
+ref_probs = scanvi_model.predict(soft=True)
+adata.obs[_pred_obs_key] = pd.Categorical(ref_preds)
+adata.obsm[_prob_obsm_key] = ref_probs
+print(f"Reference cells annotated: {adata.n_obs}, classes: {list(ref_probs.columns)}")
+
+pred_tables = []
+ref_pred_df = ref_probs.copy()
+ref_pred_df.insert(0, 'predicted_label', ref_preds)
+ref_pred_df.insert(0, 'dataset', 'reference')
+ref_pred_df.index.name = 'cell_id'
+pred_tables.append(ref_pred_df.reset_index())
+
+    #if str($method.query_transfer.use_query) == 'yes':
+query_adata = ad.read_h5ad(_method_params['query_transfer']['query_adata'])
+print(f"Input Query AnnData: {query_adata.n_obs} cells x {query_adata.n_vars} genes")
+SCANVI.prepare_query_anndata(query_adata, scanvi_model)
+query_model = SCANVI.load_query_data(
+    query_adata,
+    scanvi_model,
+    accelerator='cpu',
+    unfrozen=$method.query_transfer.unfrozen,
+)
+
+if len(query_model._labeled_indices) == 0:
+    from scvi.train import SemiSupervisedTrainingPlan
+    _orig_split = SemiSupervisedTrainingPlan._split_semisupervised_batch
+    SemiSupervisedTrainingPlan._split_semisupervised_batch = staticmethod(
+        lambda batch: (batch[0], batch[1]) if isinstance(batch, (list, tuple)) and len(batch) == 2 else (batch, None)
+    )
+    try:
+        query_model.train(
+            max_epochs=$method.query_transfer.query_max_epochs,
+            train_size=None,
+            accelerator='cpu',
+            batch_size=$method.query_transfer.query_batch_size,
+            datasplitter_kwargs={'drop_last': False},
+            plan_kwargs={'weight_decay': 0.0},
+            enable_progress_bar=False,
+            logger=False,
+        )
+    finally:
+        SemiSupervisedTrainingPlan._split_semisupervised_batch = staticmethod(_orig_split)
+else:
+    query_model.train(
+        max_epochs=$method.query_transfer.query_max_epochs,
+        train_size=None,
+        accelerator='cpu',
+        batch_size=$method.query_transfer.query_batch_size,
+        datasplitter_kwargs={'drop_last': False},
+        plan_kwargs={'weight_decay': 0.0},
+        enable_progress_bar=False,
+        logger=False,
+    )
+
+query_adata.obsm[_latent_obsm_key] = query_model.get_latent_representation()
+q_preds = query_model.predict()
+q_probs = query_model.predict(soft=True)
+query_adata.obs[_pred_obs_key] = pd.Categorical(q_preds)
+query_adata.obsm[_prob_obsm_key] = q_probs
+write_h5ad_safe(query_adata, 'query_anndata.h5ad')
+print(f"Query cells annotated: {query_adata.n_obs}")
+
+q_pred_df = q_probs.copy()
+q_pred_df.insert(0, 'predicted_label', q_preds)
+q_pred_df.insert(0, 'dataset', 'query')
+q_pred_df.index.name = 'cell_id'
+pred_tables.append(q_pred_df.reset_index())
+    #end if
+
+    #if $method.output_params.save_pred_tsv:
+pd.concat(pred_tables, axis=0, ignore_index=True).to_csv('predictions.tsv', sep='\t', index=False)
+    #end if
+
+active_model = scanvi_model
+#end if
+
+@CMD_NORMALIZED_EXPRESSION@
+@CMD_DIFFERENTIAL_EXPRESSION@
+@CMD_EXPORT_HISTORY@
+
+write_h5ad_safe(adata, 'anndata.h5ad')
+print(adata)
+        ]]></configfile>
+    </configfiles>
+    <inputs>
+        <param name="adata" type="data" format="h5ad" label="Input AnnData (raw integer counts)"/>
+        <conditional name="method">
+            <param name="method" type="select" label="Integration or annotation model">
+                <option value="scvi" selected="true">scVI – Unsupervised batch integration, normalization, and differential expression</option>
+                <option value="scanvi">scANVI – Semi-supervised integration, cell-type annotation, and query label transfer</option>
+            </param>
+            <when value="scvi">
+                <expand macro="param_layer"/>
+                <expand macro="param_batch_key"/>
+                <param argument="labels_key" type="text" value="" optional="true" label="Cell-type labels column in adata.obs (optional)" help="Only required when dispersion is set to 'gene-label'.">
+                    <expand macro="sanitize_text"/>
+                </param>
+                <param argument="size_factor_key" type="text" value="" optional="true" label="Size factor column in adata.obs (optional)" help="Pre-computed library size factors column. Leave empty to use observed library sizes.">
+                    <expand macro="sanitize_text"/>
+                </param>
+                <expand macro="params_covariates"/>
+
+                <section name="model_params" title="scVI Model Architecture" expanded="true">
+                    <param argument="n_hidden" type="integer" min="8" value="128" label="Hidden units per layer"/>
+                    <param argument="n_latent" type="integer" min="1" value="10" label="Latent space dimensions"/>
+                    <param argument="n_layers" type="integer" min="1" value="1" label="Number of hidden layers in encoder and decoder"/>
+                    <param argument="dropout_rate" type="float" min="0.0" max="0.99" value="0.1" label="Dropout rate"/>
+                    <param argument="dispersion" type="select" label="Gene dispersion parameterization">
+                        <option value="gene" selected="true">gene (constant per gene across cells)</option>
+                        <option value="gene-batch">gene-batch (per gene and batch)</option>
+                        <option value="gene-label">gene-label (per gene and label)</option>
+                        <option value="gene-cell">gene-cell (per gene and cell)</option>
+                    </param>
+                    <param argument="gene_likelihood" type="select" label="Generative count likelihood">
+                        <option value="zinb" selected="true">zinb (Zero-Inflated Negative Binomial)</option>
+                        <option value="nb">nb (Negative Binomial)</option>
+                        <option value="poisson">poisson (Poisson)</option>
+                        <option value="normal">normal (Gaussian)</option>
+                    </param>
+                    <param argument="latent_distribution" type="select" label="Latent distribution">
+                        <option value="normal" selected="true">normal (Gaussian)</option>
+                        <option value="ln">ln (Logistic-Normal on simplex)</option>
+                    </param>
+                    <expand macro="params_norm_layers"/>
+                    <param argument="encode_covariates" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Encode covariates in encoder?" help="Concatenate batch and covariates to gene expression in encoder input."/>
+                    <param argument="deeply_inject_covariates" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Deeply inject covariates across hidden layers?"/>
+                    <param argument="use_observed_lib_size" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Use observed library size as scaling factor?"/>
+                </section>
+
+                <section name="train_params" title="Training Options" expanded="true">
+                    <param argument="max_epochs" type="integer" min="1" value="" optional="true" label="Maximum training epochs" help="Leave empty to use the scvi-tools cell-count heuristic."/>
+                    <param argument="lr" type="float" min="1e-6" value="0.001" label="Learning rate"/>
+                    <param argument="batch_size" type="integer" min="4" value="128" label="Minibatch size"/>
+                    <param argument="train_size" type="float" min="0.1" max="1.0" value="" optional="true" label="Training set fraction" help="Leave empty for default (0.9)."/>
+                    <param argument="early_stopping" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Enable early stopping on validation ELBO?"/>
+                    <param argument="early_stopping_patience" type="integer" min="1" value="45" label="Early stopping patience (epochs)"/>
+                    <param argument="check_val_every_n_epoch" type="integer" min="1" value="" optional="true" label="Check validation set every N epochs" help="Leave empty for default (1 when early stopping is enabled). Set to 1 to log validation loss at every epoch."/>
+                </section>
+
+                <section name="output_params" title="Outputs and Downstream Analysis" expanded="true">
+                    <param name="latent_obsm_key" type="text" value="X_scVI" label="Key in adata.obsm for latent representation">
+                        <expand macro="sanitize_text_required"/>
+                    </param>
+                    <expand macro="params_normalized_expression" default_layer="scvi_normalized"/>
+                    <expand macro="params_differential_expression"/>
+                </section>
+            </when>
+
+            <when value="scanvi">
+                <param argument="labels_key" type="text" value="cell_type" label="Cell-type labels column in adata.obs" help="Categorical column containing known cell-type labels and the unlabeled category string.">
+                    <expand macro="sanitize_text_required"/>
+                </param>
+                <param argument="unlabeled_category" type="text" value="Unknown" label="Unlabeled category string in labels_key" help="Value in labels_key marking cells without ground-truth annotations (e.g. 'Unknown' or 'unlabeled').">
+                    <expand macro="sanitize_text_required"/>
+                </param>
+                <expand macro="param_layer"/>
+                <expand macro="param_batch_key"/>
+                <param argument="size_factor_key" type="text" value="" optional="true" label="Size factor column in adata.obs (optional)">
+                    <expand macro="sanitize_text"/>
+                </param>
+                <expand macro="params_covariates"/>
+
+                <!-- TODO: Consider optional safetensors (state_dict) + JSON metadata input/output to reuse a pretrained SCVI/SCANVI model across separate Galaxy jobs without unsafe pickle/torch.load. -->
+                <conditional name="init_mode">
+                    <param name="pretrain_scvi" type="select" label="Initialize scANVI from an unsupervised scVI pretraining step?">
+                        <option value="yes" selected="true">Yes – pretrain scVI first, then fine-tune scANVI (recommended)</option>
+                        <option value="no">No – train scANVI directly from scratch</option>
+                    </param>
+                    <when value="yes">
+                        <param name="scvi_max_epochs" type="integer" min="1" value="" optional="true" label="Maximum epochs for scVI pretraining" help="Leave empty to use the scvi-tools heuristic."/>
+                        <param name="scvi_early_stopping" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Enable early stopping during scVI pretraining?"/>
+                        <param name="save_scvi_latent" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Also store pretrained X_scVI embedding in reference adata.obsm?"/>
+                    </when>
+                    <when value="no"/>
+                </conditional>
+
+                <section name="model_params" title="scANVI Model Architecture" expanded="true">
+                    <param argument="n_hidden" type="integer" min="8" value="128" label="Hidden units per layer"/>
+                    <param argument="n_latent" type="integer" min="1" value="10" label="Latent space dimensions"/>
+                    <param argument="n_layers" type="integer" min="1" value="1" label="Number of hidden layers in encoder and decoder"/>
+                    <param argument="dropout_rate" type="float" min="0.0" max="0.99" value="0.1" label="Dropout rate"/>
+                    <param argument="dispersion" type="select" label="Gene dispersion parameterization">
+                        <option value="gene" selected="true">gene (constant per gene across cells)</option>
+                        <option value="gene-batch">gene-batch (per gene and batch)</option>
+                        <option value="gene-label">gene-label (per gene and label)</option>
+                        <option value="gene-cell">gene-cell (per gene and cell)</option>
+                    </param>
+                    <param argument="gene_likelihood" type="select" label="Generative count likelihood">
+                        <option value="zinb" selected="true">zinb (Zero-Inflated Negative Binomial)</option>
+                        <option value="nb">nb (Negative Binomial)</option>
+                        <option value="poisson">poisson (Poisson)</option>
+                    </param>
+                    <param argument="linear_classifier" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Use a single linear layer classifier instead of an MLP?"/>
+                    <expand macro="params_norm_layers"/>
+                    <param argument="encode_covariates" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Encode covariates in encoder?"/>
+                    <param argument="deeply_inject_covariates" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Deeply inject covariates across hidden layers?"/>
+                    <param argument="use_observed_lib_size" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Use observed library size as scaling factor?"/>
+                </section>
+
+                <section name="train_params" title="scANVI Training Options" expanded="true">
+                    <param argument="max_epochs" type="integer" min="1" value="20" optional="true" label="Maximum scANVI training epochs" help="Leave empty to use the scvi-tools heuristic."/>
+                    <param argument="n_samples_per_label" type="integer" min="1" value="" optional="true" label="Subsampled cells per label per epoch (optional)" help="Leave empty to use all labeled cells per epoch."/>
+                    <param argument="lr" type="float" min="1e-6" value="0.001" label="Learning rate"/>
+                    <param argument="batch_size" type="integer" min="4" value="128" label="Minibatch size"/>
+                    <param argument="train_size" type="float" min="0.1" max="1.0" value="" optional="true" label="Training set fraction" help="Leave empty for default (~0.9 with automatic remainder adjustment to avoid size-1 minibatches)."/>
+                    <param argument="check_val_every_n_epoch" type="integer" min="1" value="" optional="true" label="Check validation set every N epochs"/>
+                </section>
+
+                <conditional name="query_transfer">
+                    <param name="use_query" type="select" label="Project and annotate a separate query AnnData via scArches (load_query_data)?">
+                        <option value="no" selected="true">No (annotate reference AnnData only)</option>
+                        <option value="yes">Yes (transfer embeddings and cell-type labels to a query AnnData)</option>
+                    </param>
+                    <when value="no"/>
+                    <when value="yes">
+                        <param name="query_adata" type="data" format="h5ad" label="Query AnnData (raw integer counts)"/>
+                        <param name="query_max_epochs" type="integer" min="1" value="20" label="Maximum query surgery training epochs"/>
+                        <param name="query_batch_size" type="integer" min="4" value="128" label="Query minibatch size"/>
+                        <param argument="unfrozen" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Unfreeze all model weights during query adaptation?"/>
+                    </when>
+                </conditional>
+
+                <section name="output_params" title="Outputs and Downstream Analysis" expanded="true">
+                    <param name="latent_obsm_key" type="text" value="X_scANVI" label="Key in adata.obsm for scANVI latent representation">
+                        <expand macro="sanitize_text_required"/>
+                    </param>
+                    <param name="pred_obs_key" type="text" value="scANVI_pred" label="Column in adata.obs for predicted cell-type labels">
+                        <expand macro="sanitize_text_required"/>
+                    </param>
+                    <param name="prob_obsm_key" type="text" value="scANVI_probabilities" label="Key in adata.obsm for per-class prediction probabilities">
+                        <expand macro="sanitize_text_required"/>
+                    </param>
+                    <param name="save_pred_tsv" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Output predicted cell-type labels and probabilities as TSV?"/>
+                    <expand macro="params_normalized_expression" default_layer="scanvi_normalized"/>
+                    <expand macro="params_differential_expression"/>
+                </section>
+            </when>
+        </conditional>
+
+        <expand macro="params_training_history"/>
+        <expand macro="inputs_common_advanced"/>
+    </inputs>
+    <outputs>
+        <data name="anndata_out" format="h5ad" from_work_dir="anndata.h5ad" label="${tool.name} (${method.method}) on ${on_string}: Integrated AnnData"/>
+        <data name="query_anndata_out" format="h5ad" from_work_dir="query_anndata.h5ad" label="${tool.name} (${method.method}) on ${on_string}: Annotated query AnnData">
+            <filter>method['method'] == 'scanvi' and method['query_transfer']['use_query'] == 'yes'</filter>
+        </data>
+        <data name="predictions_tsv" format="tabular" from_work_dir="predictions.tsv" label="${tool.name} (${method.method}) on ${on_string}: Cell-type predictions">
+            <filter>method['method'] == 'scanvi' and method['output_params']['save_pred_tsv']</filter>
+        </data>
+        <data name="de_tsv" format="tabular" from_work_dir="differential_expression.tsv" label="${tool.name} (${method.method}) on ${on_string}: Differential expression">
+            <filter>method['output_params']['de_options']['run_de'] == 'yes'</filter>
+        </data>
+        <expand macro="outputs_training_history"/>
+        <expand macro="output_script_log"/>
+    </outputs>
+    <tests>
+        <!-- Test 1: SCVI ELIXIR-SCO pattern (layer norm, batch+cat+cont covariates, early stopping, normalized layer, DE TSV, loss TSV + PNG) -->
+        <test expect_num_outputs="4">
+            <param name="adata" value="scvi_reference.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="scvi"/>
+                <param name="layer" value="counts"/>
+                <param name="batch_key" value="batch"/>
+                <param name="categorical_covariate_keys" value="donor"/>
+                <param name="continuous_covariate_keys" value="pct_counts_mt"/>
+                <section name="model_params">
+                    <param name="n_hidden" value="32"/>
+                    <param name="n_latent" value="5"/>
+                    <param name="n_layers" value="2"/>
+                    <param name="gene_likelihood" value="nb"/>
+                    <param name="use_batch_norm" value="none"/>
+                    <param name="use_layer_norm" value="both"/>
+                    <param name="encode_covariates" value="true"/>
+                </section>
+                <section name="train_params">
+                    <param name="max_epochs" value="3"/>
+                    <param name="batch_size" value="32"/>
+                    <param name="early_stopping" value="true"/>
+                    <param name="check_val_every_n_epoch" value="1"/>
+                </section>
+                <section name="output_params">
+                    <param name="latent_obsm_key" value="X_scVI"/>
+                    <conditional name="norm_expr">
+                        <param name="compute_norm" value="yes"/>
+                        <param name="norm_layer_key" value="scvi_normalized"/>
+                        <param name="library_size" value="10000.0"/>
+                    </conditional>
+                    <conditional name="de_options">
+                        <param name="run_de" value="yes"/>
+                        <param name="groupby" value="cell_type_full"/>
+                        <param name="group1" value="T CD4+"/>
+                        <param name="group2" value="B Plasma"/>
+                        <param name="mode" value="change"/>
+                    </conditional>
+                </section>
+            </conditional>
+            <section name="history_options">
+                <param name="save_loss_tsv" value="true"/>
+                <conditional name="loss_plot">
+                    <param name="plot_loss" value="yes"/>
+                    <param name="plot_format" value="png"/>
+                </conditional>
+            </section>
+            <assert_stdout>
+                <has_text text="SCVI.setup_anndata"/>
+                <has_text text="use_layer_norm='both'"/>
+                <has_text text="accelerator='cpu'"/>
+                <has_text text="Stored scVI latent representation in adata.obsm['X_scVI']: (72, 5)"/>
+                <has_text text="Differential expression table written: 55 rows"/>
+            </assert_stdout>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obs/batch,obsm/X_scVI,layers/counts,layers/scvi_normalized"/>
+                </assert_contents>
+            </output>
+            <output name="de_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="56"/>
+                    <has_text text="gene&#009;proba_de&#009;proba_not_de&#009;bayes_factor"/>
+                    <has_text text="Gene_00"/>
+                </assert_contents>
+            </output>
+            <output name="loss_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="4"/>
+                    <has_text text="model&#009;epoch"/>
+                    <has_text text="elbo_train"/>
+                    <has_text text="elbo_validation"/>
+                    <has_text text="SCVI&#009;0"/>
+                </assert_contents>
+            </output>
+            <output name="loss_plot_png" ftype="png">
+                <assert_contents>
+                    <has_image_channels channels="4"/>
+                    <has_image_width width="1050"/>
+                    <has_image_height height="600"/>
+                </assert_contents>
+            </output>
+        </test>
+
+        <!-- Test 2: SCANVI initialized from SCVI + scArches query projection (load_query_data) + predictions TSV + PDF loss plot -->
+        <test expect_num_outputs="4">
+            <param name="adata" value="scvi_reference.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="scanvi"/>
+                <param name="labels_key" value="cell_type"/>
+                <param name="unlabeled_category" value="Unknown"/>
+                <param name="layer" value="counts"/>
+                <param name="batch_key" value="batch"/>
+                <param name="categorical_covariate_keys" value="donor"/>
+                <param name="continuous_covariate_keys" value="pct_counts_mt"/>
+                <conditional name="init_mode">
+                    <param name="pretrain_scvi" value="yes"/>
+                    <param name="scvi_max_epochs" value="2"/>
+                    <param name="save_scvi_latent" value="true"/>
+                </conditional>
+                <section name="model_params">
+                    <param name="n_hidden" value="32"/>
+                    <param name="n_latent" value="5"/>
+                    <param name="n_layers" value="1"/>
+                    <param name="use_batch_norm" value="none"/>
+                </section>
+                <section name="train_params">
+                    <param name="max_epochs" value="2"/>
+                    <param name="batch_size" value="32"/>
+                </section>
+                <conditional name="query_transfer">
+                    <param name="use_query" value="yes"/>
+                    <param name="query_adata" value="scvi_query.h5ad"/>
+                    <param name="query_max_epochs" value="2"/>
+                    <param name="query_batch_size" value="12"/>
+                </conditional>
+                <section name="output_params">
+                    <param name="save_pred_tsv" value="true"/>
+                </section>
+            </conditional>
+            <section name="history_options">
+                <conditional name="loss_plot">
+                    <param name="plot_loss" value="yes"/>
+                    <param name="plot_format" value="pdf"/>
+                </conditional>
+            </section>
+            <assert_stdout>
+                <has_text text="SCANVI.from_scvi_model"/>
+                <has_text text="SCANVI.load_query_data"/>
+                <has_text text="Reference cells annotated: 72"/>
+                <has_text text="Query cells annotated: 24"/>
+            </assert_stdout>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obs/scANVI_pred,obsm/X_scVI,obsm/X_scANVI,obsm/scANVI_probabilities"/>
+                </assert_contents>
+            </output>
+            <output name="query_anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obs/scANVI_pred,obsm/X_scANVI,obsm/scANVI_probabilities"/>
+                </assert_contents>
+            </output>
+            <output name="predictions_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="97"/>
+                    <has_text text="cell_id&#009;dataset&#009;predicted_label&#009;B Plasma&#009;T CD4+"/>
+                    <has_text text="ref_cell_000&#009;reference"/>
+                    <has_text text="query_cell_000&#009;query"/>
+                </assert_contents>
+            </output>
+            <output name="loss_plot_pdf" ftype="pdf">
+                <assert_contents>
+                    <has_text text="%PDF-"/>
+                    <has_size min="1000"/>
+                </assert_contents>
+            </output>
+        </test>
+
+        <!-- Test 4: Missing/hostile column name fails safely with KeyError without executing shell metacharacters or Python expressions -->
+        <test expect_failure="true">
+            <param name="adata" value="scvi_reference.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="scvi"/>
+                <param name="batch_key" value="nonexistent_col_{7*7}_{__import__(&quot;os&quot;).system(&quot;printf PWNED%s MARKER&quot;)}; echo injected"/>
+            </conditional>
+            <assert_stdout>
+                <not_has_text text="PWNEDMARKER"/>
+            </assert_stdout>
+            <assert_stderr>
+                <has_text text="KeyError"/>
+                <not_has_text text="PWNEDMARKER"/>
+                <not_has_text text="49"/>
+            </assert_stderr>
+        </test>
+
+        <!-- Test 5: Hostile output key with braces and Python expression is treated strictly as data -->
+        <test expect_num_outputs="1">
+            <param name="adata" value="scvi_reference.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="scvi"/>
+                <param name="layer" value="counts"/>
+                <section name="model_params">
+                    <param name="n_hidden" value="16"/>
+                    <param name="n_latent" value="5"/>
+                    <param name="n_layers" value="1"/>
+                </section>
+                <section name="train_params">
+                    <param name="max_epochs" value="2"/>
+                    <param name="batch_size" value="32"/>
+                </section>
+                <section name="output_params">
+                    <param name="latent_obsm_key" value="X_scVI_{7*7}_{__import__(&quot;os&quot;).system(&quot;printf PWNED%s MARKER&quot;)}"/>
+                </section>
+            </conditional>
+            <assert_stdout>
+                <has_text text="Stored scVI latent representation in adata.obsm['X_scVI_{7*7}_{__import__(&quot;os&quot;).system(&quot;printf PWNED%s MARKER&quot;)}']: (72, 5)"/>
+                <not_has_text text="PWNEDMARKER"/>
+                <not_has_text text="X_scVI_49"/>
+            </assert_stdout>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obsm/X_scVI_{7*7}_{__import__(&quot;os&quot;).system(&quot;printf PWNED%s MARKER&quot;)}"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 6: Dataset smaller than batch_size must train with drop_last=False -->
+        <test expect_num_outputs="1">
+            <param name="adata" value="scvi_reference.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="scvi"/>
+                <param name="layer" value="counts"/>
+                <section name="model_params">
+                    <param name="n_hidden" value="16"/>
+                    <param name="n_latent" value="5"/>
+                    <param name="n_layers" value="1"/>
+                    <param name="use_batch_norm" value="none"/>
+                </section>
+                <section name="train_params">
+                    <param name="max_epochs" value="2"/>
+                    <param name="batch_size" value="128"/>
+                </section>
+            </conditional>
+            <assert_stdout>
+                <has_text text="Stored scVI latent representation in adata.obsm['X_scVI']: (72, 5)"/>
+            </assert_stdout>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obsm/X_scVI"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 7: Non-divisible training set must preserve the incomplete batch -->
+        <test expect_num_outputs="1">
+            <param name="adata" value="scvi_reference.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="scvi"/>
+                <param name="layer" value="counts"/>
+                <section name="model_params">
+                    <param name="n_hidden" value="16"/>
+                    <param name="n_latent" value="5"/>
+                    <param name="n_layers" value="1"/>
+                    <param name="use_batch_norm" value="none"/>
+                </section>
+                <section name="train_params">
+                    <param name="max_epochs" value="2"/>
+                    <param name="batch_size" value="20"/>
+                    <param name="train_size" value="0.9"/>
+                </section>
+            </conditional>
+            <assert_stdout>
+                <has_text text="Stored scVI latent representation in adata.obsm['X_scVI']: (72, 5)"/>
+            </assert_stdout>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obsm/X_scVI"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 8: scANVI with small labeled subset and query smaller than batch_size -->
+        <test expect_num_outputs="2">
+            <param name="adata" value="scvi_reference.h5ad"/>
+            <conditional name="method">
+                <param name="method" value="scanvi"/>
+                <param name="labels_key" value="cell_type"/>
+                <param name="unlabeled_category" value="Unknown"/>
+                <param name="layer" value="counts"/>
+                <conditional name="init_mode">
+                    <param name="pretrain_scvi" value="no"/>
+                </conditional>
+                <section name="model_params">
+                    <param name="n_hidden" value="16"/>
+                    <param name="n_latent" value="5"/>
+                    <param name="n_layers" value="1"/>
+                    <param name="use_batch_norm" value="none"/>
+                </section>
+                <section name="train_params">
+                    <param name="max_epochs" value="2"/>
+                    <param name="n_samples_per_label" value="5"/>
+                    <param name="batch_size" value="32"/>
+                </section>
+                <conditional name="query_transfer">
+                    <param name="use_query" value="yes"/>
+                    <param name="query_adata" value="scvi_query.h5ad"/>
+                    <param name="query_max_epochs" value="2"/>
+                    <param name="query_batch_size" value="32"/>
+                </conditional>
+            </conditional>
+            <assert_stdout>
+                <has_text text="Reference cells annotated: 72"/>
+                <has_text text="Query cells annotated: 24"/>
+            </assert_stdout>
+            <output name="anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obs/scANVI_pred,obsm/X_scANVI"/>
+                </assert_contents>
+            </output>
+            <output name="query_anndata_out" ftype="h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obs/scANVI_pred,obsm/X_scANVI"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+    <help format="markdown"><![CDATA[
+## What it does
+
+Trains deep generative single-cell models from **scvi-tools** on raw count `AnnData` (`.h5ad`) matrices and exports embeddings, denoised expression layers, Bayesian differential expression tables, and cell-type label predictions in a single job:
+
+- **scVI (`scvi.model.SCVI`):** Unsupervised variational autoencoder for multi-batch single-cell RNA-seq integration, library-size normalization (`get_normalized_expression`), and Bayesian differential expression (`differential_expression`).
+- **scANVI (`scvi.model.SCANVI`):** Semi-supervised extension of scVI for joint batch integration and cell-type annotation. Supports pretraining an unsupervised `SCVI` model in the same run (`SCANVI.from_scvi_model`) and projecting an external query `.h5ad` via **scArches** (`SCANVI.load_query_data`).
+
+## Inputs
+
+- **Input AnnData (`h5ad`):** Unnormalized raw integer UMI/read counts in `adata.X` or a specified `adata.layers` key (for example `counts`), plus optional batch and covariate annotations in `adata.obs`.
+- **Optional Query AnnData (`h5ad`, scANVI):** Unlabeled or partially labeled query count matrix sharing genes with the reference dataset.
+
+## Outputs
+
+- **Integrated AnnData (`h5ad`):** Input dataset augmented with latent coordinates (`obsm['X_scVI']` or `obsm['X_scANVI']`), optional normalized expression (`layers['scvi_normalized']`), and (for scANVI) predicted cell types (`obs['scANVI_pred']`) and class probabilities (`obsm['scANVI_probabilities']`).
+- **Annotated query AnnData (`h5ad`, optional):** Query dataset with transferred `X_scANVI` embedding, predicted labels, and class probabilities.
+- **Cell-type predictions (`tabular`, optional):** Per-cell predicted labels and soft class probabilities for reference (and query) cells.
+- **Differential expression (`tabular`, optional):** Bayesian differential expression statistics (`proba_de`, `bayes_factor`, `lfc_mean`, `lfc_median`, FDR calls).
+- **Training loss history (`tabular` and `png`/`pdf`/`svg`, optional):** Per-epoch training/validation ELBO curves.
+- **Python script (`txt`, optional):** Rendered Python script executed by the job when **Output Python script?** is enabled under *Advanced Options*.
+
+## Workflow connections
+
+- **Upstream preprocessing:** Import count matrices with `anndata_import` or `spatialdata_io`, and perform QC/HVG selection in `scanpy` (`scanpy_filter`, `scanpy_inspect`), retaining raw integer UMI counts in `adata.X` or `adata.layers['counts']`.
+- **Downstream analysis:** Pass the exported `obsm['X_scVI']` / `obsm['X_scANVI']` embedding to `scanpy_inspect` (`pp.neighbors` with `use_rep='X_scVI'`), `scanpy_cluster_reduce_dimension` (`tl.leiden`, `tl.umap`), and `scanpy_plot`.
+- **Spatial omics:** Annotated single-cell references can be combined with spatial `.h5ad` datasets in `scvi_spatial` (DestVI) for spot deconvolution.
+
+## Notes and limitations
+
+- Training and inference execute within a single job; model checkpoints (`.pt`/`.pkl`) are intentionally not exported and cannot be reused across jobs.
+- Output `.h5ad` files are gzip-compressed. Cell-type labels or `obs` keys containing characters such as `/` or `:` may require a recent `anndata` version.
+    ]]></help>
+    <expand macro="citations">
+        <citation type="doi">10.1038/s41592-018-0229-2</citation>
+        <citation type="doi">10.15252/msb.20209620</citation>
+        <citation type="doi">10.1038/s41587-021-01001-7</citation>
+    </expand>
+    <expand macro="creators"/>
+</tool>
