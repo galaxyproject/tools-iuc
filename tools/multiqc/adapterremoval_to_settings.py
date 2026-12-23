@@ -76,6 +76,12 @@ def convert_v3_report(report):
     paired = blocks["read2"] is not None
     collapsed = paired and blocks["merged"] is not None
 
+    # v3 ``input_reads`` counts input reads (a failed collapsed pair counts
+    # twice), while ``lengths`` is the distribution of output reads (a failed
+    # collapsed pair counts once). AdapterRemoval v2 has the same split: it
+    # increments both discarded-mate counters for a failed collapsed pair but
+    # adds only one entry to the Discarded length column. Keep ``input_reads``
+    # for the summary count so it matches v2/MultiQC semantics.
     discarded_reads = block_input_reads(blocks["discarded"])
     singleton_reads = block_input_reads(blocks["singleton"])
     merged_input_reads = block_input_reads(blocks["merged"])
