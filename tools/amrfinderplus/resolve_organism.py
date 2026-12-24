@@ -53,7 +53,7 @@ def resolve_organism(name, groups):
 
 def main():
     database, organism_file = sys.argv[1:]
-    names = [name.strip() for name in Path(organism_file).read_text(encoding="utf-8-sig", errors="replace").splitlines() if name.strip()]
+    names = Path(organism_file).read_text(encoding="utf-8-sig").strip().splitlines()
     if len(names) != 1:
         return
 
