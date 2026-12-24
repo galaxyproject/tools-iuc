@@ -31,10 +31,8 @@ def resolve_organism(name, groups):
     if not words:
         return ""
 
-    aliases = {group.casefold().replace("_", " "): group for group in groups}
-    for alias, group in ALIASES.items():
-        if group in groups:
-            aliases.setdefault(alias, group)
+    aliases = {alias: group for alias, group in ALIASES.items() if group in groups}
+    aliases.update({group.casefold().replace("_", " "): group for group in groups})
 
     species = " ".join(words[:2])
     if species in aliases:
@@ -44,7 +42,7 @@ def resolve_organism(name, groups):
     if len(genus) == 1 and len(words) >= 2:
         matches = {
             group for alias, group in aliases.items()
-            if alias.split()[0].startswith(genus) and alias.split()[1:] == [words[1]]
+            if alias.startswith(genus) and alias.split()[1:] == [words[1]]
         }
         return matches.pop() if len(matches) == 1 else ""
 
