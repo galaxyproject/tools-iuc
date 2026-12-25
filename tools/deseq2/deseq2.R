@@ -707,7 +707,7 @@ generate_generic_plots <- function(dds, factors, pca_file, pca_variance_file, sa
     )
     write.table(pca_table, file = pca_file, sep = "\t", quote = FALSE, row.names = FALSE)
     write.table(
-        data.frame(component = colnames(pca$x)[components], percent_variance = round(percent_var[components], 2)),
+        data.frame(component = colnames(pca$x)[components], percent_variance = percent_var[components]),
         file = pca_variance_file, sep = "\t", quote = FALSE, row.names = FALSE
     )
     dat <- assay(transformed)
