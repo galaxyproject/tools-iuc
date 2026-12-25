@@ -57,6 +57,8 @@ spec <- matrix(c(
     "factors", "f", 1, "character",
     "files_to_labels", "l", 1, "character",
     "plots", "p", 1, "character",
+    "pca_table", "N", 1, "character",
+    "sample_dists_table", "I", 1, "character",
     "tximport", "i", 0, "logical",
     "txtype", "y", 1, "character",
     "tx2gene", "x", 1, "character", # a space-sep tx-to-gene map or GTF/GFF3 file
@@ -652,12 +654,13 @@ if (!is.null(opt$custom_design_formula)) {
 # Select the transformation used by plots which are made once for each analysis.
 # DESeq2 recommends VST over rlog for medium-to-large datasets because rlog
 # becomes slow as the number of samples increases.
+# Returns the transformed data and the name of the transformation.
 transform_for_plotting <- function(dds) {
     sample_count <- ncol(dds)
 
     if (sample_count <= 30L) {
         if (verbose) cat(sprintf("using rlog transformation for plots (%d samples)\n", sample_count))
-        return(rlog(dds, blind = TRUE))
+        return(list(data = rlog(dds, blind = TRUE), name = "rlog"))
     }
 
     # The fast vst() helper requires at least 1,000 genes whose mean normalized
@@ -665,7 +668,7 @@ transform_for_plotting <- function(dds) {
     eligible_gene_count <- sum(rowMeans(counts(dds, normalized = TRUE)) > 5)
     if (eligible_gene_count >= 1000L) {
         if (verbose) cat(sprintf("using fast VST for plots (%d samples)\n", sample_count))
-        return(vst(dds, blind = TRUE))
+        return(list(data = vst(dds, blind = TRUE), name = "VST"))
     }
 
     if (verbose) {
@@ -675,21 +678,51 @@ transform_for_plotting <- function(dds) {
             eligible_gene_count
         ))
     }
-    varianceStabilizingTransformation(dds, blind = TRUE)
+    list(data = varianceStabilizingTransformation(dds, blind = TRUE), name = "VST")
+}
+
+# write a table with a comment line that describes it
+write_described_table <- function(df, description, file) {
+    writeLines(paste("#", description), file)
+    suppressWarnings(write.table(df, file = file, sep = "\t", quote = FALSE, row.names = FALSE, append = TRUE))
 }
 
 # these are plots which are made once for each analysis
-generate_generic_plots <- function(dds, factors) {
+# and the tables with the numbers behind the PCA plot and the sample-to-sample distances
+generate_generic_plots <- function(dds, factors, pca_file, sample_dists_file) {
     library("ggplot2")
     library("ggrepel")
     library("pheatmap")
 
-    transformed <- transform_for_plotting(dds)
+    transformation <- transform_for_plotting(dds)
+    transformed <- transformation$data
     p <- plotPCA(transformed, intgroup = rev(factors))
     print(p + geom_text_repel(aes_string(x = "PC1", y = "PC2", label = factor(colnames(dds))), size = 3) + geom_point())
+    # plotPCA uses the 500 genes with the highest variance
+    pca <- plotPCA(transformed, intgroup = rev(factors), returnData = TRUE)
+    percent_var <- round(100 * attr(pca, "percentVar"), 2)
+    write_described_table(
+        data.frame(
+            sample = colnames(transformed),
+            PC1 = pca$PC1,
+            PC2 = pca$PC2,
+            as.data.frame(colData(transformed)[, rev(factors), drop = FALSE]),
+            check.names = FALSE
+        ),
+        sprintf(
+            "PC1: %s%% variance, PC2: %s%% variance; %s-transformed counts of the %d genes with the highest variance",
+            percent_var[1], percent_var[2], transformation$name, min(500L, nrow(transformed))
+        ),
+        pca_file
+    )
     dat <- assay(transformed)
     sample_dists <- dist(t(dat))
     mat <- as.matrix(sample_dists)
+    write_described_table(
+        data.frame(sample = rownames(mat), mat, check.names = FALSE),
+        sprintf("Euclidean distances between samples, %s-transformed counts of all %d genes", transformation$name, nrow(transformed)),
+        sample_dists_file
+    )
     colors <- colorRampPalette(rev(brewer.pal(9, "Blues")))(255)
     pheatmap(
         mat,
@@ -1061,7 +1094,7 @@ if (verbose && !is.null(opt$custom_design_formula)) {
 if (!is.null(opt$plots)) {
     if (verbose) cat("creating plots\n")
     pdf(opt$plots)
-    generate_generic_plots(dds, factors)
+    generate_generic_plots(dds, factors, opt$pca_table, opt$sample_dists_table)
 }
 
 n <- nlevels(colData(dds)[[primary_factor]])
