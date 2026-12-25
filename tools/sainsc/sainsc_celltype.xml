@@ -1,0 +1,358 @@
+<tool id="sainsc_celltype" name="Sainsc Cell Typing" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>compute cell-type signatures, assign cell types, detect local maxima, and export AnnData</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="creators"/>
+    <expand macro="requirements"/>
+    <expand macro="version_command"/>
+    <command detect_errors="exit_code"><![CDATA[
+#if str($method.method) == 'celltype_signatures':
+ln -s '$method.adata' 'input.h5ad' &&
+#else:
+ln -s '$method.sainsc_h5' 'input.h5' &&
+#end if
+@CMD_RUN_SCRIPT@
+    ]]></command>
+    <configfiles>
+        <configfile name="script_file"><![CDATA[
+import os
+import pandas as pd
+
+#if str($method.method) == 'celltype_signatures':
+@CMD_ANNDATA_SETTINGS@
+from sainsc.utils import celltype_signatures
+
+adata = anndata.read_h5ad('input.h5ad')
+
+    #if str($method.var_filter_col).strip():
+var_col = '$method.var_filter_col'
+if var_col not in adata.var.columns:
+    raise KeyError(f"Column '{var_col}' not found in adata.var")
+adata = adata[:, adata.var[var_col].astype(bool)].copy()
+    #end if
+
+    #if str($method.gene_subset.mode) == 'list':
+genes_keep = [g.strip() for g in '$method.gene_subset.genes'.split(',') if g.strip()]
+adata = adata[:, adata.var_names.isin(genes_keep)].copy()
+    #elif str($method.gene_subset.mode) == 'file':
+with open('$method.gene_subset.gene_file') as fh:
+    genes_keep = {line.strip().split('\t')[0] for line in fh if line.strip()}
+adata = adata[:, adata.var_names.isin(genes_keep)].copy()
+    #end if
+
+layer = '$method.layer'.strip() or None
+celltype_col = '$method.celltype_col'
+
+signatures = celltype_signatures(adata, celltype_col=celltype_col, layer=layer)
+signatures.index.name = 'gene'
+signatures.to_csv('signatures.tsv', sep='\t')
+print(f"Computed cell-type signatures: {signatures.shape[0]} genes x {signatures.shape[1]} cell types")
+
+    #if str($method.export_colors) == 'True':
+colors_key = f"{celltype_col}_colors"
+if colors_key in adata.uns and hasattr(adata.obs[celltype_col], 'cat'):
+    cats = list(adata.obs[celltype_col].cat.categories)
+    cols = list(adata.uns[colors_key])
+    pd.DataFrame({'celltype': cats, 'color': cols}).to_csv('colors.tsv', sep='\t', index=False)
+    print(f"Exported {len(cats)} cell-type colors from adata.uns['{colors_key}']")
+else:
+    raise KeyError(f"Colors key '{colors_key}' not found in adata.uns or '{celltype_col}' is not categorical")
+    #end if
+
+#elif str($method.method) == 'assign_celltype':
+@CMD_SAINSC_H5_IO@
+
+lk = load_lazykde_h5('input.h5', n_threads=N_THREADS)
+sep = '\t' if '$method.sep' == 'tab' else ','
+signatures = pd.read_csv('$method.signatures', sep=sep, index_col=0)
+
+    #if str($method.intersect_genes) == 'True':
+available = set(lk.genes)
+common = [g for g in signatures.index if g in available]
+if not common:
+    raise ValueError("No overlapping genes between signatures and LazyKDE dataset.")
+if len(common) < len(signatures):
+    print(f"Filtered signatures from {len(signatures)} to {len(common)} overlapping genes")
+signatures = signatures.loc[common]
+    #end if
+
+min_transcripts = int($method.min_transcripts) if str($method.min_transcripts).strip() else None
+lk.assign_celltype(
+    signatures,
+    log=$method.log,
+    min_transcripts=min_transcripts,
+    chunk=($method.chunk_x, $method.chunk_y),
+)
+print(lk)
+save_lazykde_h5(lk, 'sainsc_data.h5')
+
+#elif str($method.method) == 'find_local_maxima':
+@CMD_SAINSC_H5_IO@
+
+lk = load_lazykde_h5('input.h5', n_threads=N_THREADS)
+lk.find_local_maxima($method.min_dist, min_area=$method.min_area)
+print(lk)
+save_lazykde_h5(lk, 'sainsc_data.h5')
+
+    #if str($method.export_coords) == 'True':
+pd.DataFrame({'x': lk.local_maxima[0], 'y': lk.local_maxima[1]}).to_csv('local_maxima.tsv', sep='\t', index=False)
+print(f"Exported {len(lk.local_maxima[0])} local maxima coordinates")
+    #end if
+
+#elif str($method.method) == 'load_local_maxima':
+@CMD_ANNDATA_SETTINGS@
+@CMD_SAINSC_H5_IO@
+
+lk = load_lazykde_h5('input.h5', n_threads=N_THREADS)
+
+    #if str($method.gene_select.mode) == 'all':
+genes = None
+    #elif str($method.gene_select.mode) == 'count_range':
+counts_per_gene = lk.counts.gene_counts()
+min_c = int($method.gene_select.min_count) if str($method.gene_select.min_count).strip() else 0
+max_c = int($method.gene_select.max_count) if str($method.gene_select.max_count).strip() else 4_294_967_295
+genes = [g for g, c in counts_per_gene.items() if min_c <= c <= max_c]
+if not genes:
+    raise ValueError("No genes matched the specified count range.")
+print(f"Selected {len(genes)} genes in count range [{min_c}, {max_c}]")
+    #elif str($method.gene_select.mode) == 'list':
+genes = [g.strip() for g in '$method.gene_select.genes'.split(',') if g.strip()]
+    #elif str($method.gene_select.mode) == 'file':
+with open('$method.gene_select.gene_file') as fh:
+    genes = [line.strip().split('\t')[0] for line in fh if line.strip()]
+    #end if
+
+adata = lk.load_local_maxima(genes, spatialdata=False)
+print(adata)
+adata.write_h5ad('anndata.h5ad', compression='gzip', compat='$method.compat')
+#end if
+        ]]></configfile>
+    </configfiles>
+    <inputs>
+        <conditional name="method">
+            <param name="method" type="select" label="Analysis operation">
+                <option value="celltype_signatures">Compute cell-type signatures from AnnData (celltype_signatures)</option>
+                <option value="assign_celltype" selected="true">Assign cell types from signatures (assign_celltype)</option>
+                <option value="find_local_maxima">Detect cell-proxy local maxima (find_local_maxima)</option>
+                <option value="load_local_maxima">Export local maxima expression to AnnData (load_local_maxima)</option>
+            </param>
+            <when value="celltype_signatures">
+                <expand macro="input_anndata"/>
+                <param argument="celltype_col" type="text" value="leiden" label="Cell-type / cluster column in adata.obs">
+                    <expand macro="sanitize_query"/>
+                    <validator type="empty_field"/>
+                </param>
+                <param argument="layer" type="text" value="" optional="true" label="Expression layer in adata.layers" help="Leave empty to use adata.X">
+                    <expand macro="sanitize_query"/>
+                </param>
+                <param name="var_filter_col" type="text" value="" optional="true" label="Boolean gene filter column in adata.var" help="e.g. highly_variable to restrict signatures to HVGs">
+                    <expand macro="sanitize_query"/>
+                </param>
+                <conditional name="gene_subset">
+                    <param name="mode" type="select" label="Additional gene subsetting">
+                        <option value="none" selected="true">None (use all remaining genes)</option>
+                        <option value="list">Comma-separated gene list</option>
+                        <option value="file">Gene list file (first column)</option>
+                    </param>
+                    <when value="none"/>
+                    <when value="list">
+                        <param name="genes" type="text" value="" label="Comma-separated gene names">
+                            <expand macro="sanitize_query"/>
+                            <validator type="empty_field"/>
+                        </param>
+                    </when>
+                    <when value="file">
+                        <param name="gene_file" type="data" format="tabular" label="File with gene names in first column"/>
+                    </when>
+                </conditional>
+                <param name="export_colors" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Export cell-type color palette from adata.uns?" help="Exports adata.uns['&lt;celltype_col&gt;_colors'] as a two-column TSV for Sainsc Plot"/>
+            </when>
+            <when value="assign_celltype">
+                <expand macro="input_lazykde"/>
+                <param argument="signatures" type="data" format="tabular,csv" label="Cell-type signatures table" help="Genes in first column (index), cell types as column headers"/>
+                <param name="sep" type="select" label="Signatures file delimiter">
+                    <option value="tab" selected="true">Tab (\t)</option>
+                    <option value="comma">Comma (,)</option>
+                </param>
+                <param name="intersect_genes" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Automatically drop signature genes absent from LazyKDE?"/>
+                <param argument="log" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Log-transform KDE before cosine similarity?" help="Enable when signatures were computed from log-transformed expression"/>
+                <param argument="min_transcripts" type="integer" value="" optional="true" min="1" label="Minimum transcripts per chunk" help="Skip low-transcript chunks to accelerate processing on sparse regions"/>
+                <param name="chunk_x" type="integer" value="500" min="10" label="Processing chunk size X (pixels)" help="Must be larger than the kernel width"/>
+                <param name="chunk_y" type="integer" value="500" min="10" label="Processing chunk size Y (pixels)" help="Must be larger than the kernel height"/>
+            </when>
+            <when value="find_local_maxima">
+                <expand macro="input_lazykde"/>
+                <param argument="min_dist" type="integer" value="4" min="1" label="Minimum distance between maxima (pixels)"/>
+                <param argument="min_area" type="integer" value="0" min="0" label="Minimum connected foreground area (pixels)" help="Ignores maxima in small noisy foreground blobs (0 disables blob filtering)"/>
+                <param name="export_coords" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Export local maxima coordinates as TSV?"/>
+            </when>
+            <when value="load_local_maxima">
+                <expand macro="input_lazykde"/>
+                <conditional name="gene_select">
+                    <param name="mode" type="select" label="Genes to load at local maxima">
+                        <option value="all" selected="true">All genes</option>
+                        <option value="count_range">Filter genes by total count range</option>
+                        <option value="list">Comma-separated gene list</option>
+                        <option value="file">Gene list file (first column)</option>
+                    </param>
+                    <when value="all"/>
+                    <when value="count_range">
+                        <param name="min_count" type="integer" value="100" optional="true" min="0" label="Minimum total gene count"/>
+                        <param name="max_count" type="integer" value="100000" optional="true" min="1" label="Maximum total gene count"/>
+                    </when>
+                    <when value="list">
+                        <param argument="genes" type="text" value="" label="Comma-separated gene names">
+                            <expand macro="sanitize_query"/>
+                            <validator type="empty_field"/>
+                        </param>
+                    </when>
+                    <when value="file">
+                        <param name="gene_file" type="data" format="tabular" label="File with gene names in first column"/>
+                    </when>
+                </conditional>
+                <expand macro="param_write_compat"/>
+            </when>
+        </conditional>
+    </inputs>
+    <outputs>
+        <data name="output_h5" format="h5" from_work_dir="sainsc_data.h5" label="${tool.name} (${method.method}) on ${on_string}: LazyKDE">
+            <filter>method['method'] in ('assign_celltype', 'find_local_maxima')</filter>
+        </data>
+        <data name="output_signatures" format="tabular" from_work_dir="signatures.tsv" label="${tool.name} on ${on_string}: signatures">
+            <filter>method['method'] == 'celltype_signatures'</filter>
+        </data>
+        <data name="output_colors" format="tabular" from_work_dir="colors.tsv" label="${tool.name} on ${on_string}: cell-type colors">
+            <filter>method['method'] == 'celltype_signatures' and method['export_colors']</filter>
+        </data>
+        <data name="output_coords" format="tabular" from_work_dir="local_maxima.tsv" label="${tool.name} on ${on_string}: local maxima coordinates">
+            <filter>method['method'] == 'find_local_maxima' and method['export_coords']</filter>
+        </data>
+        <data name="output_h5ad" format="h5ad" from_work_dir="anndata.h5ad" label="${tool.name} on ${on_string}: local maxima AnnData">
+            <filter>method['method'] == 'load_local_maxima'</filter>
+        </data>
+    </outputs>
+    <tests>
+        <!-- Test 1: Compute cell-type signatures from AnnData -->
+        <test expect_num_outputs="1">
+            <conditional name="method">
+                <param name="method" value="celltype_signatures"/>
+                <param name="adata" value="ref_adata.h5ad"/>
+                <param name="celltype_col" value="celltype"/>
+            </conditional>
+            <assert_stdout>
+                <has_text text="Computed cell-type signatures: 6 genes x 2 cell types"/>
+            </assert_stdout>
+            <output name="output_signatures">
+                <assert_contents>
+                    <has_n_lines n="7"/>
+                    <has_text text="TypeA"/>
+                    <has_text text="TypeB"/>
+                    <has_text text="Gene1"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 2: Assign cell types -->
+        <test expect_num_outputs="1">
+            <conditional name="method">
+                <param name="method" value="assign_celltype"/>
+                <param name="sainsc_h5" value="lazykde_kde.h5"/>
+                <param name="signatures" value="signatures_mini.tsv"/>
+                <param name="log" value="false"/>
+                <param name="chunk_x" value="50"/>
+                <param name="chunk_y" value="50"/>
+            </conditional>
+            <assert_stdout>
+                <has_text text="celltypes: 2"/>
+            </assert_stdout>
+            <output name="output_h5">
+                <assert_contents>
+                    <has_h5_keys keys="celltype_map,cosine_similarity,assignment_score,celltypes"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 3: Find local maxima + export coordinates -->
+        <test expect_num_outputs="2">
+            <conditional name="method">
+                <param name="method" value="find_local_maxima"/>
+                <param name="sainsc_h5" value="lazykde_assigned.h5"/>
+                <param name="min_dist" value="3"/>
+                <param name="min_area" value="1"/>
+                <param name="export_coords" value="true"/>
+            </conditional>
+            <assert_stdout>
+                <has_text text="local maxima:"/>
+                <has_text text="Exported"/>
+            </assert_stdout>
+            <output name="output_h5">
+                <assert_contents>
+                    <has_h5_keys keys="local_maxima_x,local_maxima_y"/>
+                </assert_contents>
+            </output>
+            <output name="output_coords">
+                <assert_contents>
+                    <has_text text="x&#9;y"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 4: Load local maxima to AnnData (compat 0.13) -->
+        <test expect_num_outputs="1">
+            <conditional name="method">
+                <param name="method" value="load_local_maxima"/>
+                <param name="sainsc_h5" value="lazykde_maxima.h5"/>
+                <conditional name="gene_select">
+                    <param name="mode" value="all"/>
+                </conditional>
+                <param name="compat" value="0.13"/>
+            </conditional>
+            <assert_stdout>
+                <has_text text="AnnData object with n_obs"/>
+                <has_text text="total_mRNA_KDE"/>
+            </assert_stdout>
+            <output name="output_h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obsm/spatial,obs/total_mRNA_KDE,obs/celltype"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 5: Load local maxima to AnnData (compat 0.14) -->
+        <test expect_num_outputs="1">
+            <conditional name="method">
+                <param name="method" value="load_local_maxima"/>
+                <param name="sainsc_h5" value="lazykde_maxima.h5"/>
+                <conditional name="gene_select">
+                    <param name="mode" value="list"/>
+                    <param name="genes" value="Gene1,Gene2,Gene3"/>
+                </conditional>
+                <param name="compat" value="0.14"/>
+            </conditional>
+            <assert_stdout>
+                <has_text text="compat='0.14'"/>
+                <has_text text="n_vars = 4 × 3"/>
+            </assert_stdout>
+            <output name="output_h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obsm/item_0"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+    <help><![CDATA[
+**What it does**
+
+Performs cell-type signature generation, pixel-level cell-type assignment, cell-proxy local maxima detection, and ``AnnData`` export on Sainsc datasets.
+
+**Methods**
+
+- ``celltype_signatures``: Aggregates mean gene expression per cluster/cell type from an ``AnnData`` (``.h5ad``) reference (e.g. scRNA-seq, binned spatial data, or clustered local maxima) into a signatures TSV table.
+- ``assign_celltype``: Computes cosine similarity between pixel-level gene KDEs and reference signatures, assigning the best-matching cell type, cosine similarity, and assignment score to each pixel.
+- ``find_local_maxima``: Identifies local peaks in ``total_mRNA_KDE`` as cell proxies for *de novo* clustering or downstream analysis.
+- ``load_local_maxima``: Evaluates gene KDE values at detected local maxima and exports an ``AnnData`` (``.h5ad``) object for downstream Scanpy/Squidpy analysis.
+
+**Inputs & Outputs**
+
+- **Inputs**: Sainsc ``LazyKDE`` HDF5 file, ``AnnData`` ``.h5ad`` (for ``celltype_signatures``), and signatures TSV (for ``assign_celltype``).
+- **Outputs**: Updated ``LazyKDE`` HDF5 file, signatures TSV, optional cell-type color map or local maxima coordinates TSV, or exported ``AnnData`` ``.h5ad``.
+    ]]></help>
+    <expand macro="citations"/>
+</tool>

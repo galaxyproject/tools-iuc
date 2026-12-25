@@ -1,0 +1,132 @@
+<tool id="circulargenerator" name="CircularGenerator" version="@WRAPPER_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>Elongate circular sequences in a reference for circularmapping</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="requirements"/>
+    <command detect_errors="exit_code"><![CDATA[
+#if $reference.is_of_type('fasta.gz'):
+    gzip -cd '$reference' > reference.fa &&
+#else:
+    ln -s '$reference' reference.fa &&
+#end if
+circulargenerator -Xmx"\${GALAXY_MEMORY_MB:-1024}m"
+    -e $elongation
+    -i reference.fa
+    ## upstream parses -s with getOptionValues('s'): one name per -s occurrence,
+    ## no comma splitting (and an empty name would match every header by
+    ## substring containment), so emit one -s per non-empty name
+    #for $seq_name in [n.strip() for n in str($sequence_names).split(',') if n.strip()]:
+        -s '${seq_name}'
+    #end for
+## a typo'd name elongates nothing but still exits 0: fail loudly on an
+## empty ids file instead of silently returning the unelongated reference
+&& if [ ! -s "reference.fa_${elongation}_elongated" ]; then >&2 echo "None of the given sequence names matched the reference headers"; exit 1; fi &&
+cp "reference_${elongation}.fa" elongated_out.fa &&
+cp "reference.fa_${elongation}_elongated" elongated_out.ids
+    ]]></command>
+    <inputs>
+        <param name="reference" type="data" format="fasta,fasta.gz" label="Reference FASTA" help="The reference genome; the sequences named below are elongated so that reads crossing the artificial linearization boundary of circular genomes (e.g. mitochondrial or bacterial genomes) can be mapped across it."/>
+        <param name="sequence_names" type="text" value="MT" label="Sequence names to elongate" help="Comma-separated names (up to the first space) of the circular sequences in the reference to elongate, e.g. 'MT' for the human mitochondrial genome (hs37d5/GRCh37) or 'chrM' (hg38)."/>
+        <param name="elongation" type="integer" min="1" value="500" label="Elongation factor" help="Number of bases by which the circular sequences are extended (the first bases of the sequence are appended to its end)."/>
+    </inputs>
+    <outputs>
+        <data name="elongated_fasta" format="fasta" from_work_dir="elongated_out.fa" label="${tool.name} on ${on_string}: Elongated reference"/>
+        <data name="elongated_ids" format="tabular" from_work_dir="elongated_out.ids" label="${tool.name} on ${on_string}: Elongated sequence identifiers"/>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="2">
+            <param name="reference" value="circulargenerator-ref.fa" ftype="fasta"/>
+            <param name="sequence_names" value="MT"/>
+            <param name="elongation" value="5"/>
+            <output name="elongated_fasta" file="circulargenerator-elongated.fa" ftype="fasta">
+                <assert_contents>
+                    <has_text text=">MT"/>
+                    <has_text text=">chr1"/>
+                    <!-- the appended 5 bases form the last line of the elongated
+                         MT; never a whole line in the unelongated reference -->
+                    <has_line_matching expression="^AAGCC$"/>
+                </assert_contents>
+            </output>
+            <output name="elongated_ids" file="circulargenerator-elongated.ids" ftype="tabular">
+                <assert_contents>
+                    <has_line line="MT"/>
+                    <has_n_lines n="1"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <param name="reference" value="circulargenerator-ref.fa" ftype="fasta"/>
+            <param name="sequence_names" value="MT, chr1"/>
+            <param name="elongation" value="5"/>
+            <output name="elongated_fasta" ftype="fasta">
+                <assert_contents>
+                    <!-- both sequences elongated: MT and chr1 grow by 5 bases
+                         (verified with circulargenerator 1.93.5); comma-joined
+                         input must reach the binary as repeated -s flags -->
+                    <has_line_matching expression="^AAGCC$"/>
+                    <has_line_matching expression="^AGGAC$"/>
+                </assert_contents>
+            </output>
+            <output name="elongated_ids" ftype="tabular">
+                <assert_contents>
+                    <has_line line="MT"/>
+                    <has_line line="chr1"/>
+                    <has_n_lines n="2"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="2">
+            <param name="reference" value="circulargenerator-ref.fa.gz" ftype="fasta.gz"/>
+            <param name="sequence_names" value="MT"/>
+            <param name="elongation" value="5"/>
+            <output name="elongated_fasta" file="circulargenerator-elongated.fa" ftype="fasta">
+                <assert_contents>
+                    <has_text text="&gt;MT"/>
+                    <has_text text="&gt;chr1"/>
+                    <!-- the appended 5 bases form the last line of the elongated
+                         MT; never a whole line in the unelongated reference -->
+                    <has_line_matching expression="^AAGCC$"/>
+                </assert_contents>
+            </output>
+            <output name="elongated_ids" file="circulargenerator-elongated.ids" ftype="tabular">
+                <assert_contents>
+                    <has_line line="MT"/>
+                    <has_n_lines n="1"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+    <help format="restructuredtext"><![CDATA[
+**What it does**
+
+CircularGenerator elongates circular sequences in a reference genome. Circular molecules (mitochondrial
+genomes, plasmids, bacterial chromosomes) are conventionally broken at an arbitrary position to make a linear
+reference; reads spanning that artificial break cannot map. CircularGenerator appends the first *n* bases of
+each named sequence to its end, so such reads can map across the boundary.
+
+The elongated reference is used for mapping (e.g. with **CircularMapper** or BWA aln), and the alignments are
+projected back onto the original reference with the realignment step of the CircularMapper suite.
+
+**Outputs**
+
+* **Elongated reference** - FASTA with the named sequences elongated by the given number of bases.
+* **Elongated sequence identifiers** - list of the elongated sequence names (consumed by the realignment step
+  of CircularMapper to identify the circular sequences).
+
+**Inputs**
+
+The reference FASTA, the names of the circular sequences to elongate (comma-separated, matching the FASTA
+headers up to the first space), and the elongation factor.
+
+    ]]></help>
+    <citations>
+        <!-- Peltzer et al. 2016, EAGER (describes the CircularMapper workflow this
+             tool is part of); the previously cited 10.1186/s13059-018-1571-2 does
+             not exist -->
+        <citation type="doi">10.1186/s13059-016-0918-z</citation>
+    </citations>
+    <creator>
+        <person givenName="Björn" familyName="Grüning" url="https://github.com/bgruening"/>
+    </creator>
+</tool>

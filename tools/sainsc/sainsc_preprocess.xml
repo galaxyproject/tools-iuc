@@ -1,0 +1,410 @@
+<tool id="sainsc_preprocess" name="Sainsc Preprocess" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>ROI selection, gene filtering, kernel density estimation (KDE), and background filtering</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="creators"/>
+    <expand macro="requirements"/>
+    <expand macro="version_command"/>
+    <command detect_errors="exit_code"><![CDATA[
+ln -s '$sainsc_h5' 'input.h5' &&
+@CMD_RUN_SCRIPT@
+    ]]></command>
+    <configfiles>
+        <configfile name="script_file"><![CDATA[
+@CMD_SAINSC_H5_IO@
+
+lk = load_lazykde_h5('input.h5', n_threads=N_THREADS)
+
+#if str($method.method) == 'roi_and_filter':
+    #if str($method.crop_cond.do_crop) == 'yes':
+x_min = int($method.crop_cond.x_min) if str($method.crop_cond.x_min).strip() else None
+x_max = int($method.crop_cond.x_max) if str($method.crop_cond.x_max).strip() else None
+y_min = int($method.crop_cond.y_min) if str($method.crop_cond.y_min).strip() else None
+y_max = int($method.crop_cond.y_max) if str($method.crop_cond.y_max).strip() else None
+lk.counts.crop((x_min, x_max), (y_min, y_max))
+    #end if
+
+    #if $method.mask_image:
+from PIL import Image
+Image.MAX_IMAGE_PIXELS = None
+mask = np.array(Image.open('$method.mask_image'), dtype=bool)
+if mask.ndim > 2:
+    mask = mask[..., 0]
+lk.counts.filter_mask(mask, crop=$method.mask_crop)
+    #end if
+
+    #if str($method.min_gene_count).strip() or str($method.max_gene_count).strip():
+min_c = int($method.min_gene_count) if str($method.min_gene_count).strip() else 1
+max_c = int($method.max_gene_count) if str($method.max_gene_count).strip() else 4_294_967_295
+lk.counts.filter_genes_by_count(min=min_c, max=max_c)
+    #end if
+
+    #if str($method.select_genes_cond.mode) == 'list':
+genes_keep = {g.strip() for g in '$method.select_genes_cond.genes'.split(',') if g.strip()}
+lk.counts.select_genes(genes_keep)
+    #elif str($method.select_genes_cond.mode) == 'file':
+with open('$method.select_genes_cond.gene_file') as fh:
+    genes_keep = {line.strip().split('\t')[0] for line in fh if line.strip()}
+lk.counts.select_genes(genes_keep)
+    #end if
+
+    #if str($method.crop_cond.do_crop) == 'yes' or $method.mask_image or str($method.min_gene_count).strip() or str($method.max_gene_count).strip() or str($method.select_genes_cond.mode) != 'none':
+kernel = lk.kernel
+lk = LazyKDE(lk.counts, n_threads=N_THREADS)
+if kernel is not None:
+    lk.kernel = kernel
+    #end if
+
+    #if str($method.calculate_total_mRNA) == 'True':
+lk.calculate_total_mRNA()
+    #end if
+
+    #if str($method.export_total_mrna_png) == 'True':
+from PIL import Image
+if lk.total_mRNA is None:
+    lk.calculate_total_mRNA()
+u8 = np.uint8
+Image.fromarray(
+    np.clip(lk.total_mRNA, np.iinfo(u8).min, np.iinfo(u8).max).astype(u8)
+).save('total_mrna.png')
+    #end if
+
+print(lk)
+save_lazykde_h5(lk, 'sainsc_data.h5')
+
+#elif str($method.method) == 'kde':
+    #if str($method.kernel_cond.kernel_type) == 'gaussian':
+lk.gaussian_kernel(
+    $method.kernel_cond.bw,
+    unit='$method.kernel_cond.unit',
+    truncate=$method.kernel_cond.truncate,
+    circular=$method.kernel_cond.circular,
+)
+    #else:
+from sainsc.utils import epanechnikov_kernel
+bw = float($method.kernel_cond.bw)
+if '$method.kernel_cond.unit' == 'um':
+    if lk.resolution is None:
+        raise ValueError("Using unit='um' requires resolution to be set.")
+    bw /= lk.resolution / 1_000
+lk.kernel = epanechnikov_kernel(bw, dtype=np.float32)
+    #end if
+
+lk._background = None
+lk._local_maxima = None
+lk._celltype_map = None
+lk._cosine_similarity = None
+lk._assignment_score = None
+lk._celltypes = None
+
+lk.calculate_total_mRNA_KDE()
+
+    #if str($method.min_norm).strip():
+lk.filter_background(float($method.min_norm))
+    #end if
+
+print(lk)
+save_lazykde_h5(lk, 'sainsc_data.h5')
+
+#elif str($method.method) == 'filter_background':
+    #if str($method.bg_mode.mode) == 'global':
+min_norm = float($method.bg_mode.min_norm)
+min_cosine = float($method.bg_mode.min_cosine) if str($method.bg_mode.min_cosine).strip() else None
+min_assignment = float($method.bg_mode.min_assignment) if str($method.bg_mode.min_assignment).strip() else None
+lk.filter_background(min_norm, min_cosine=min_cosine, min_assignment=min_assignment)
+
+    #elif str($method.bg_mode.mode) == 'celltype_median':
+import pandas as pd
+if lk.celltypes is None or lk.celltype_map is None:
+    raise ValueError("Cell types must be assigned before using cell-type-specific background filtering.")
+kde_df = pd.DataFrame({
+    'kde': lk.total_mRNA_KDE.flatten(),
+    'celltype': pd.Categorical.from_codes(lk.celltype_map.ravel(), categories=lk.celltypes),
+}).dropna()
+medians = (kde_df.groupby('celltype', observed=True)['kde'].median() * float($method.bg_mode.median_factor)).to_dict()
+min_t = float($method.bg_mode.min_threshold)
+ct_thresholds = {ct: max(min_t, float(medians.get(ct, min_t))) for ct in lk.celltypes}
+print('Cell-type thresholds:', ct_thresholds)
+min_cosine = float($method.bg_mode.min_cosine) if str($method.bg_mode.min_cosine).strip() else None
+min_assignment = float($method.bg_mode.min_assignment) if str($method.bg_mode.min_assignment).strip() else None
+lk.filter_background(ct_thresholds, min_cosine=min_cosine, min_assignment=min_assignment)
+
+    #elif str($method.bg_mode.mode) == 'celltype_table':
+import pandas as pd
+thr_df = pd.read_csv('$method.bg_mode.threshold_table', sep='\t')
+ct_thresholds = dict(zip(thr_df.iloc[:, 0].astype(str), thr_df.iloc[:, 1].astype(float)))
+print('Cell-type thresholds:', ct_thresholds)
+min_cosine = float($method.bg_mode.min_cosine) if str($method.bg_mode.min_cosine).strip() else None
+min_assignment = float($method.bg_mode.min_assignment) if str($method.bg_mode.min_assignment).strip() else None
+lk.filter_background(ct_thresholds, min_cosine=min_cosine, min_assignment=min_assignment)
+    #end if
+
+print(lk)
+save_lazykde_h5(lk, 'sainsc_data.h5')
+
+#elif str($method.method) == 'gene_counts':
+import pandas as pd
+counts = lk.counts.gene_counts()
+df = pd.DataFrame(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])), columns=['gene', 'count'])
+df.to_csv('gene_counts.tsv', sep='\t', index=False)
+print(f'Exported counts for {len(df)} genes')
+#end if
+        ]]></configfile>
+    </configfiles>
+    <inputs>
+        <expand macro="input_lazykde"/>
+        <conditional name="method">
+            <param name="method" type="select" label="Preprocessing operation">
+                <option value="roi_and_filter">ROI cropping, masking, gene filtering, and total mRNA</option>
+                <option value="kde" selected="true">Set kernel and calculate total mRNA KDE</option>
+                <option value="filter_background">Filter background pixels (filter_background)</option>
+                <option value="gene_counts">Export per-gene count summary table (gene_counts)</option>
+            </param>
+            <when value="roi_and_filter">
+                <expand macro="param_crop_optional"/>
+                <param name="mask_image" type="data" format="png,tiff" optional="true" label="Binary ROI mask image)" help="Pixels with non-zero mask values are kept via counts.filter_mask"/>
+                <param argument="crop" name="mask_crop" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Crop bounding box after applying mask?"/>
+                <param argument="min" name="min_gene_count" type="integer" value="" optional="true" min="0" label="Minimum total counts per gene)"/>
+                <param argument="max" name="max_gene_count" type="integer" value="" optional="true" min="1" label="Maximum total counts per gene)"/>
+                <conditional name="select_genes_cond">
+                    <param name="mode" type="select" label="Subset to specific genes?">
+                        <option value="none" selected="true">Keep all genes</option>
+                        <option value="list">Comma-separated gene list</option>
+                        <option value="file">Gene list file (first column)</option>
+                    </param>
+                    <when value="none"/>
+                    <when value="list">
+                        <param argument="genes" type="text" value="" label="Comma-separated gene names to keep">
+                            <expand macro="sanitize_query"/>
+                            <validator type="empty_field"/>
+                        </param>
+                    </when>
+                    <when value="file">
+                        <param name="gene_file" type="data" format="tabular,txt" label="File with gene names in first column"/>
+                    </when>
+                </conditional>
+                <param name="calculate_total_mRNA" type="boolean" truevalue="True" falsevalue="False" checked="true" label="Calculate total mRNA grid (calculate_total_mRNA)?"/>
+                <param name="export_total_mrna_png" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Export total mRNA image as PNG?" help="Useful for drawing a custom binary ROI mask externally"/>
+            </when>
+            <when value="kde">
+                <conditional name="kernel_cond">
+                    <param name="kernel_type" type="select" label="Kernel function">
+                        <option value="gaussian" selected="true">Gaussian kernel (gaussian_kernel)</option>
+                        <option value="epanechnikov">Epanechnikov kernel (epanechnikov_kernel)</option>
+                    </param>
+                    <when value="gaussian">
+                        <param argument="bw" type="float" value="4.0" min="0.01" label="Kernel bandwidth"/>
+                        <param argument="unit" type="select" label="Bandwidth unit">
+                            <option value="um" selected="true">Micrometers (um)</option>
+                            <option value="px">Pixels (px)</option>
+                        </param>
+                        <param argument="truncate" type="float" value="2.0" min="0.1" label="Truncation factor" help="Kernel radius is round(bw * truncate)"/>
+                        <param argument="circular" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Use circular kernel?"/>
+                    </when>
+                    <when value="epanechnikov">
+                        <param argument="bw" type="float" value="4.0" min="0.01" label="Kernel bandwidth"/>
+                        <param name="unit" type="select" label="Bandwidth unit">
+                            <option value="um" selected="true">Micrometers (um)</option>
+                            <option value="px">Pixels (px)</option>
+                        </param>
+                    </when>
+                </conditional>
+                <param argument="min_norm" type="float" value="" optional="true" min="0.0" label="Optional background KDE threshold" help="If set, immediately filters pixels with total_mRNA_KDE below this value as background"/>
+            </when>
+            <when value="filter_background">
+                <conditional name="bg_mode">
+                    <param name="mode" type="select" label="Thresholding mode">
+                        <option value="global" selected="true">Global threshold</option>
+                        <option value="celltype_median">Cell-type-specific (fraction of per-cell-type median KDE)</option>
+                        <option value="celltype_table">Cell-type-specific (custom threshold table)</option>
+                    </param>
+                    <when value="global">
+                        <param argument="min_norm" type="float" value="0.7" min="0.0" label="Minimum total mRNA KDE threshold"/>
+                        <param argument="min_cosine" type="float" value="" optional="true" min="0.0" max="1.0" label="Minimum cosine similarity)" help="Requires prior cell-type assignment"/>
+                        <param argument="min_assignment" type="float" value="" optional="true" min="0.0" label="Minimum assignment score)" help="Requires prior cell-type assignment"/>
+                    </when>
+                    <when value="celltype_median">
+                        <param name="median_factor" type="float" value="0.5" min="0.0" label="Median KDE multiplier" help="Each cell type threshold is max(min_threshold, median_KDE * multiplier)"/>
+                        <param name="min_threshold" type="float" value="0.9" min="0.0" label="Minimum floor threshold"/>
+                        <param argument="min_cosine" type="float" value="" optional="true" min="0.0" max="1.0" label="Minimum cosine similarity)"/>
+                        <param argument="min_assignment" type="float" value="" optional="true" min="0.0" label="Minimum assignment score)"/>
+                    </when>
+                    <when value="celltype_table">
+                        <param name="threshold_table" type="data" format="tabular" label="Cell-type threshold table" help="Headered 2-column TSV: celltype and min_norm threshold for every assigned cell type"/>
+                        <param argument="min_cosine" type="float" value="" optional="true" min="0.0" max="1.0" label="Minimum cosine similarity)"/>
+                        <param argument="min_assignment" type="float" value="" optional="true" min="0.0" label="Minimum assignment score)"/>
+                    </when>
+                </conditional>
+            </when>
+            <when value="gene_counts"/>
+        </conditional>
+    </inputs>
+    <outputs>
+        <data name="output_h5" format="h5" from_work_dir="sainsc_data.h5" label="${tool.name} (${method.method}) on ${on_string}: LazyKDE">
+            <filter>method['method'] != 'gene_counts'</filter>
+        </data>
+        <data name="output_mrna_png" format="png" from_work_dir="total_mrna.png" label="${tool.name} on ${on_string}: total mRNA PNG">
+            <filter>method['method'] == 'roi_and_filter' and method['export_total_mrna_png']</filter>
+        </data>
+        <data name="output_tsv" format="tabular" from_work_dir="gene_counts.tsv" label="${tool.name} on ${on_string}: gene counts">
+            <filter>method['method'] == 'gene_counts'</filter>
+        </data>
+    </outputs>
+    <tests>
+        <!-- Test 1: Gaussian kernel + total mRNA KDE + background filter -->
+        <test expect_num_outputs="1">
+            <param name="sainsc_h5" value="lazykde_raw.h5"/>
+            <conditional name="method">
+                <param name="method" value="kde"/>
+                <conditional name="kernel_cond">
+                    <param name="kernel_type" value="gaussian"/>
+                    <param name="bw" value="2.0"/>
+                    <param name="unit" value="px"/>
+                    <param name="truncate" value="2.0"/>
+                    <param name="circular" value="false"/>
+                </conditional>
+                <param name="min_norm" value="0.05"/>
+            </conditional>
+            <assert_stdout>
+                <has_text text="kernel: (9, 9)"/>
+                <has_text text="background: set"/>
+            </assert_stdout>
+            <output name="output_h5">
+                <assert_contents>
+                    <has_h5_keys keys="kernel,total_mRNA,total_mRNA_KDE,background"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 2: Epanechnikov kernel -->
+        <test expect_num_outputs="1">
+            <param name="sainsc_h5" value="lazykde_raw.h5"/>
+            <conditional name="method">
+                <param name="method" value="kde"/>
+                <conditional name="kernel_cond">
+                    <param name="kernel_type" value="epanechnikov"/>
+                    <param name="bw" value="2.0"/>
+                    <param name="unit" value="px"/>
+                </conditional>
+            </conditional>
+            <assert_stdout>
+                <has_text text="kernel: (3, 3)"/>
+            </assert_stdout>
+            <output name="output_h5">
+                <assert_contents>
+                    <has_h5_keys keys="kernel,total_mRNA_KDE"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 3: ROI crop + gene filtering + total mRNA PNG export -->
+        <test expect_num_outputs="2">
+            <param name="sainsc_h5" value="lazykde_raw.h5"/>
+            <conditional name="method">
+                <param name="method" value="roi_and_filter"/>
+                <conditional name="crop_cond">
+                    <param name="do_crop" value="yes"/>
+                    <param name="x_min" value="0"/>
+                    <param name="x_max" value="20"/>
+                    <param name="y_min" value="0"/>
+                    <param name="y_max" value="20"/>
+                </conditional>
+                <param name="min_gene_count" value="1"/>
+                <param name="calculate_total_mRNA" value="true"/>
+                <param name="export_total_mrna_png" value="true"/>
+            </conditional>
+            <assert_stdout>
+                <has_text text="shape: (20, 20)"/>
+            </assert_stdout>
+            <output name="output_h5">
+                <assert_contents>
+                    <has_h5_keys keys="counts/genes,total_mRNA"/>
+                </assert_contents>
+            </output>
+            <output name="output_mrna_png" ftype="png">
+                <assert_contents>
+                    <has_image_center_of_mass center_of_mass="9.9,8.6" eps="5"/>
+                    <has_image_channels channels="1"/>
+                    <has_image_height height="20"/>
+                    <has_image_width width="20"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 4: Filter background (global) -->
+        <test expect_num_outputs="1">
+            <param name="sainsc_h5" value="lazykde_kde.h5"/>
+            <conditional name="method">
+                <param name="method" value="filter_background"/>
+                <conditional name="bg_mode">
+                    <param name="mode" value="global"/>
+                    <param name="min_norm" value="0.1"/>
+                </conditional>
+            </conditional>
+            <assert_stdout>
+                <has_text text="background: set"/>
+            </assert_stdout>
+            <output name="output_h5">
+                <assert_contents>
+                    <has_h5_keys keys="background"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 5: Filter background (cell-type-specific median with floor) -->
+        <test expect_num_outputs="1">
+            <param name="sainsc_h5" value="lazykde_assigned.h5"/>
+            <conditional name="method">
+                <param name="method" value="filter_background"/>
+                <conditional name="bg_mode">
+                    <param name="mode" value="celltype_median"/>
+                    <param name="median_factor" value="0.5"/>
+                    <param name="min_threshold" value="0.22"/>
+                </conditional>
+            </conditional>
+            <assert_stdout>
+                <has_text text="Cell-type thresholds:"/>
+                <has_text text="'TypeA': 0.22"/>
+                <has_text text="'TypeB': 0.228"/>
+                <has_text text="background: set"/>
+            </assert_stdout>
+            <output name="output_h5">
+                <assert_contents>
+                    <has_h5_keys keys="background"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 6: Export per-gene counts table -->
+        <test expect_num_outputs="1">
+            <param name="sainsc_h5" value="lazykde_raw.h5"/>
+            <conditional name="method">
+                <param name="method" value="gene_counts"/>
+            </conditional>
+            <assert_stdout>
+                <has_text text="Exported counts for 6 genes"/>
+            </assert_stdout>
+            <output name="output_tsv">
+                <assert_contents>
+                    <has_n_lines n="7"/>
+                    <has_text text="gene&#9;count"/>
+                    <has_text text="Gene1"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+    <help><![CDATA[
+**What it does**
+
+Preprocesses a Sainsc ``LazyKDE`` HDF5 dataset: ROI selection, gene filtering, kernel density estimation (KDE), and background pixel filtering.
+
+**Methods**
+
+- ``kde``: Configures a Gaussian or Epanechnikov kernel, computes ``total_mRNA_KDE``, and optionally filters background pixels.
+- ``roi_and_filter``: Crops coordinates, applies an optional binary mask image, filters genes by count or name, computes ``total_mRNA``, and optionally exports ``total_mRNA`` as PNG.
+- ``filter_background``: Defines background pixels using global or cell-type-specific KDE thresholds (with optional cosine similarity and assignment score thresholds).
+- ``gene_counts``: Exports a two-column tabular summary (``gene``, ``count``) of total counts per gene.
+
+**Inputs & Outputs**
+
+- **Input**: Sainsc ``LazyKDE`` HDF5 file (and optional PNG/TIFF binary mask or tabular threshold/gene file).
+- **Output**: Updated ``LazyKDE`` HDF5 file, optional ``total_mRNA`` PNG, or gene counts TSV.
+    ]]></help>
+    <expand macro="citations"/>
+</tool>

@@ -1,0 +1,348 @@
+<tool id="dominosignal_build" name="dominoSignal build" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>cell communication networks from single-cell RNA-seq</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="requirements"/>
+    <required_files>
+        <include path="build_domino.R"/>
+    </required_files>
+    <expand macro="version_command"/>
+    <command detect_errors="exit_code"><![CDATA[
+Rscript '$__tool_directory__/build_domino.R' '$params_json'
+    ]]></command>
+    <configfiles>
+        <inputs name="params_json" data_style="paths"/>
+    </configfiles>
+    <inputs>
+        <conditional name="expression">
+            <param name="input_type" type="select" label="Expression data format">
+                <option value="sce" selected="true">SingleCellExperiment (RDS)</option>
+                <option value="seurat">Seurat (RDS)</option>
+                <option value="tabular">Tabular matrices</option>
+            </param>
+            <when value="sce">
+                <param name="sce_input" type="data" format="rdata.sce,rds" label="SingleCellExperiment object"/>
+                <param name="counts_assay" type="text" value="counts" label="Assay with raw counts">
+                    <validator type="empty_field"/>
+                </param>
+                <param name="norm_assay" type="text" value="logcounts" label="Assay with normalized expression" help="Used to compute gene z-scores.">
+                    <validator type="empty_field"/>
+                </param>
+                <param name="cluster_column" type="text" value="" label="colData column with cluster labels">
+                    <validator type="empty_field"/>
+                </param>
+            </when>
+            <when value="seurat">
+                <param name="seurat_input" type="data" format="rds" label="Seurat object"/>
+                <param name="assay" type="text" value="" optional="true" label="Assay" help="Leave empty to use the default assay. Raw counts are read from the 'counts' layer and normalized expression from the 'data' layer."/>
+                <param name="cluster_column" type="text" value="seurat_clusters" label="Metadata column with cluster labels">
+                    <validator type="empty_field"/>
+                </param>
+            </when>
+            <when value="tabular">
+                <param name="counts_input" type="data" format="tabular" label="Raw counts matrix" help="Genes as rows, cells as columns. The first column holds gene symbols and the first row cell barcodes."/>
+                <param name="norm_input" type="data" format="tabular" label="Normalized expression matrix" help="Same layout as the counts matrix."/>
+                <param name="norm_type" type="select" label="Values in the normalized matrix">
+                    <option value="normalized" selected="true">Normalized (e.g. log-normalized); z-scores are computed per gene</option>
+                    <option value="zscore">Already scaled to per-gene z-scores</option>
+                </param>
+                <param name="clusters_input" type="data" format="tabular" label="Cluster assignments" help="Table with a header line: cell barcode in the first column, cluster label in the second."/>
+            </when>
+        </conditional>
+        <section name="tf" title="Transcription factor activity" expanded="true">
+            <conditional name="tf_source">
+                <param name="tf_source_type" type="select" label="Source of TF activity">
+                    <option value="pyscenic" selected="true">pySCENIC (aucell and ctx outputs)</option>
+                    <option value="generic">Activity matrix and regulon network (e.g. decoupler with CollecTRI)</option>
+                </param>
+                <when value="pyscenic">
+                    <param name="auc" type="data" format="csv,tabular" label="Regulon AUC matrix" help="pySCENIC 'aucell' output. Cells as rows and regulons as columns, or the transpose. A trailing '(+)' in regulon names is removed."/>
+                    <param name="regulons" type="data" format="csv,tabular" label="Regulon table" help="pySCENIC 'ctx' output (motif enrichment table with TF and TargetGenes columns). The three-line pandas header is detected automatically."/>
+                </when>
+                <when value="generic">
+                    <param name="activity" type="data" format="csv,tabular" label="TF activity matrix" help="One score per TF and cell, e.g. decoupler ULM scores. Cells as rows and TFs as columns, or the transpose; the first column holds the row names. Scores may be negative."/>
+                    <param name="network" type="data" format="csv,tabular" label="Regulon network" help="One row per TF-target pair with a header line, e.g. the CollecTRI or DoRothEA network used for the activity scores. Extra columns such as weight are ignored."/>
+                    <param name="source_column" type="text" value="source" label="Column with TF names">
+                        <validator type="empty_field"/>
+                    </param>
+                    <param name="target_column" type="text" value="target" label="Column with target genes">
+                        <validator type="empty_field"/>
+                    </param>
+                </when>
+            </conditional>
+        </section>
+        <section name="database" title="CellPhoneDB ligand-receptor database" expanded="true">
+            <param name="genes" type="data" format="csv,tabular" label="Gene table (gene_input.csv)"/>
+            <param name="proteins" type="data" format="csv,tabular" label="Protein table (protein_input.csv)"/>
+            <param name="interactions" type="data" format="csv,tabular" label="Interaction table (interaction_input.csv)"/>
+            <param name="complexes" type="data" format="csv,tabular" optional="true" label="Complex table (complex_input.csv)" help="Needed for receptor and ligand complexes."/>
+            <param name="database_name" type="text" value="CellPhoneDB" label="Database name" help="Stored in the domino object to record which database version was used, e.g. CellPhoneDB_v4.0.">
+                <validator type="empty_field"/>
+            </param>
+        </section>
+        <section name="create" title="Receptor and transcription factor selection">
+            <param argument="use_complexes" type="boolean" truevalue="true" falsevalue="false" checked="true" label="Include receptor and ligand complexes"/>
+            <param argument="rec_min_thresh" type="float" value="0.025" min="0" max="1" label="Minimum fraction of cells in a cluster expressing a receptor" help="Receptors below this threshold in a cluster are not tested there."/>
+            <param argument="remove_rec_dropout" type="boolean" truevalue="true" falsevalue="false" checked="true" label="Ignore cells without receptor expression when correlating receptors with TF activity"/>
+        </section>
+        <section name="build" title="Network building">
+            <param argument="min_tf_pval" type="float" value="0.01" min="0" max="1" label="Maximum p-value for a TF to be active in a cluster"/>
+            <param argument="max_tf_per_clust" type="integer" value="5" min="0" label="Maximum number of TFs per cluster" help="0 means no limit."/>
+            <param argument="rec_tf_cor_threshold" type="float" value="0.15" min="-1" max="1" label="Minimum Spearman correlation between a receptor and a TF"/>
+            <param argument="max_rec_per_tf" type="integer" value="5" min="0" label="Maximum number of receptors per TF" help="0 means no limit."/>
+            <param argument="min_rec_percentage" type="float" value="0.1" min="0" max="1" label="Minimum fraction of cells in a cluster expressing a receptor for it to be active"/>
+        </section>
+        <section name="advanced" title="Advanced options">
+            <param name="restrict_genes" type="boolean" truevalue="true" falsevalue="false" checked="true" label="Keep only database genes in the expression matrices" help="dominoSignal only uses receptor and ligand genes from the expression data. Dropping other genes before computing z-scores gives the same results and uses far less memory."/>
+        </section>
+    </inputs>
+    <outputs>
+        <data name="domino" format="rds" from_work_dir="domino.rds" label="${tool.name} on ${on_string}: domino object"/>
+        <data name="linkages" format="tabular" from_work_dir="linkages.tsv" label="${tool.name} on ${on_string}: linkages"/>
+        <data name="signaling" format="tabular" from_work_dir="signaling.tsv" label="${tool.name} on ${on_string}: cluster signaling"/>
+    </outputs>
+    <tests>
+        <!-- SingleCellExperiment input, relaxed thresholds for the tiny data set -->
+        <test expect_num_outputs="3">
+            <conditional name="expression">
+                <param name="input_type" value="sce"/>
+                <param name="sce_input" value="pbmc_tiny_sce.rds" ftype="rdata.sce"/>
+                <param name="cluster_column" value="cell_type"/>
+            </conditional>
+            <section name="tf">
+                <conditional name="tf_source">
+                    <param name="tf_source_type" value="pyscenic"/>
+                    <param name="auc" value="scenic_auc_tiny.csv" ftype="csv"/>
+                    <param name="regulons" value="scenic_regulons_tiny.csv" ftype="csv"/>
+                </conditional>
+            </section>
+            <section name="database">
+                <param name="genes" value="cpdb_gene_input.csv" ftype="csv"/>
+                <param name="proteins" value="cpdb_protein_input.csv" ftype="csv"/>
+                <param name="interactions" value="cpdb_interaction_input.csv" ftype="csv"/>
+                <param name="complexes" value="cpdb_complex_input.csv" ftype="csv"/>
+                <param name="database_name" value="CellPhoneDB_v4.0"/>
+            </section>
+            <section name="build">
+                <param name="min_tf_pval" value="0.05"/>
+                <param name="max_tf_per_clust" value="0"/>
+                <param name="rec_tf_cor_threshold" value="0.1"/>
+                <param name="max_rec_per_tf" value="0"/>
+                <param name="min_rec_percentage" value="0.01"/>
+            </section>
+            <output name="domino" ftype="rds">
+                <assert_contents>
+                    <has_size min="5k"/>
+                </assert_contents>
+            </output>
+            <output name="linkages" file="linkages_relaxed.tsv" ftype="tabular"/>
+            <output name="signaling" file="signaling_relaxed.tsv" ftype="tabular"/>
+        </test>
+        <!-- Generic activity matrix (TFs as rows) and long-format network give the same result as pySCENIC files -->
+        <test expect_num_outputs="3">
+            <conditional name="expression">
+                <param name="input_type" value="sce"/>
+                <param name="sce_input" value="pbmc_tiny_sce.rds" ftype="rdata.sce"/>
+                <param name="cluster_column" value="cell_type"/>
+            </conditional>
+            <section name="tf">
+                <conditional name="tf_source">
+                    <param name="tf_source_type" value="generic"/>
+                    <param name="activity" value="tf_activity_tiny.tsv" ftype="tabular"/>
+                    <param name="network" value="tf_network_tiny.tsv" ftype="tabular"/>
+                </conditional>
+            </section>
+            <section name="database">
+                <param name="genes" value="cpdb_gene_input.csv" ftype="csv"/>
+                <param name="proteins" value="cpdb_protein_input.csv" ftype="csv"/>
+                <param name="interactions" value="cpdb_interaction_input.csv" ftype="csv"/>
+                <param name="complexes" value="cpdb_complex_input.csv" ftype="csv"/>
+                <param name="database_name" value="CellPhoneDB_v4.0"/>
+            </section>
+            <section name="build">
+                <param name="min_tf_pval" value="0.05"/>
+                <param name="max_tf_per_clust" value="0"/>
+                <param name="rec_tf_cor_threshold" value="0.1"/>
+                <param name="max_rec_per_tf" value="0"/>
+                <param name="min_rec_percentage" value="0.01"/>
+            </section>
+            <output name="linkages" file="linkages_relaxed.tsv" ftype="tabular"/>
+            <output name="signaling" file="signaling_relaxed.tsv" ftype="tabular"/>
+        </test>
+        <!-- Seurat input gives the same result as the SingleCellExperiment input -->
+        <test expect_num_outputs="3">
+            <conditional name="expression">
+                <param name="input_type" value="seurat"/>
+                <param name="seurat_input" value="pbmc_tiny_seurat.rds" ftype="rds"/>
+                <param name="cluster_column" value="cell_type"/>
+            </conditional>
+            <section name="tf">
+                <conditional name="tf_source">
+                    <param name="tf_source_type" value="pyscenic"/>
+                    <param name="auc" value="scenic_auc_tiny.csv" ftype="csv"/>
+                    <param name="regulons" value="scenic_regulons_tiny.csv" ftype="csv"/>
+                </conditional>
+            </section>
+            <section name="database">
+                <param name="genes" value="cpdb_gene_input.csv" ftype="csv"/>
+                <param name="proteins" value="cpdb_protein_input.csv" ftype="csv"/>
+                <param name="interactions" value="cpdb_interaction_input.csv" ftype="csv"/>
+                <param name="complexes" value="cpdb_complex_input.csv" ftype="csv"/>
+                <param name="database_name" value="CellPhoneDB_v4.0"/>
+            </section>
+            <section name="build">
+                <param name="min_tf_pval" value="0.05"/>
+                <param name="max_tf_per_clust" value="0"/>
+                <param name="rec_tf_cor_threshold" value="0.1"/>
+                <param name="max_rec_per_tf" value="0"/>
+                <param name="min_rec_percentage" value="0.01"/>
+            </section>
+            <output name="linkages" file="linkages_relaxed.tsv" ftype="tabular"/>
+            <output name="signaling" file="signaling_relaxed.tsv" ftype="tabular"/>
+        </test>
+        <!-- Tabular input without complexes: complex receptors and ligands are dropped -->
+        <test expect_num_outputs="3">
+            <conditional name="expression">
+                <param name="input_type" value="tabular"/>
+                <param name="counts_input" value="pbmc_tiny_counts.tsv" ftype="tabular"/>
+                <param name="norm_input" value="pbmc_tiny_lognorm.tsv" ftype="tabular"/>
+                <param name="norm_type" value="normalized"/>
+                <param name="clusters_input" value="pbmc_tiny_clusters.tsv" ftype="tabular"/>
+            </conditional>
+            <section name="tf">
+                <conditional name="tf_source">
+                    <param name="tf_source_type" value="pyscenic"/>
+                    <param name="auc" value="scenic_auc_tiny.csv" ftype="csv"/>
+                    <param name="regulons" value="scenic_regulons_tiny.csv" ftype="csv"/>
+                </conditional>
+            </section>
+            <section name="database">
+                <param name="genes" value="cpdb_gene_input.csv" ftype="csv"/>
+                <param name="proteins" value="cpdb_protein_input.csv" ftype="csv"/>
+                <param name="interactions" value="cpdb_interaction_input.csv" ftype="csv"/>
+            </section>
+            <section name="create">
+                <param name="use_complexes" value="false"/>
+            </section>
+            <section name="build">
+                <param name="min_tf_pval" value="0.05"/>
+                <param name="max_tf_per_clust" value="0"/>
+                <param name="rec_tf_cor_threshold" value="0.1"/>
+                <param name="max_rec_per_tf" value="0"/>
+                <param name="min_rec_percentage" value="0.01"/>
+            </section>
+            <output name="linkages" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="3"/>
+                    <has_line line="CD8_T_cell&#009;ZNF431&#009;5.88758e-08&#009;CCR6&#009;CCL20"/>
+                    <has_line line="CD8_T_cell&#009;FLI1&#009;0.00674732&#009;TGFBR3&#009;TGFB3"/>
+                    <not_has_text text="IL7_receptor"/>
+                    <not_has_text text="integrin_a6b4_complex"/>
+                </assert_contents>
+            </output>
+            <output name="signaling" ftype="tabular">
+                <assert_contents>
+                    <has_line line="receiving_cluster&#009;B_cell&#009;CD14_monocyte&#009;CD8_T_cell"/>
+                    <has_n_lines n="4"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Default thresholds pass nothing on the tiny data: tables stay well-formed -->
+        <test expect_num_outputs="3">
+            <conditional name="expression">
+                <param name="input_type" value="tabular"/>
+                <param name="counts_input" value="pbmc_tiny_counts.tsv" ftype="tabular"/>
+                <param name="norm_input" value="pbmc_tiny_lognorm.tsv" ftype="tabular"/>
+                <param name="norm_type" value="normalized"/>
+                <param name="clusters_input" value="pbmc_tiny_clusters.tsv" ftype="tabular"/>
+            </conditional>
+            <section name="tf">
+                <conditional name="tf_source">
+                    <param name="tf_source_type" value="pyscenic"/>
+                    <param name="auc" value="scenic_auc_tiny.csv" ftype="csv"/>
+                    <param name="regulons" value="scenic_regulons_tiny.csv" ftype="csv"/>
+                </conditional>
+            </section>
+            <section name="database">
+                <param name="genes" value="cpdb_gene_input.csv" ftype="csv"/>
+                <param name="proteins" value="cpdb_protein_input.csv" ftype="csv"/>
+                <param name="interactions" value="cpdb_interaction_input.csv" ftype="csv"/>
+            </section>
+            <section name="create">
+                <param name="use_complexes" value="false"/>
+            </section>
+            <output name="linkages" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="1"/>
+                    <has_line line="cluster&#009;tf&#009;tf_pvalue&#009;receptor&#009;ligand"/>
+                </assert_contents>
+            </output>
+            <output name="signaling" ftype="tabular">
+                <assert_contents>
+                    <has_line line="receiving_cluster&#009;B_cell&#009;CD14_monocyte&#009;CD8_T_cell"/>
+                    <has_line line="CD8_T_cell&#009;0&#009;0&#009;0"/>
+                    <has_n_lines n="4"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+    <help><![CDATA[
+@HELP_INTRO@
+
+**What it does**
+
+This tool runs ``create_domino`` and ``build_domino``:
+
+1. The CellPhoneDB tables become a receptor–ligand map.
+2. For each cluster, TFs with enriched activity are found (Wilcoxon
+   rank-sum test, one cluster against all others). dominoSignal can also select
+   TFs without clusters, but that discards the cluster structure this tool and
+   the plot tool rely on, so that mode is not offered.
+3. For each active TF, receptors whose expression correlates with TF activity
+   (Spearman) are linked to it. Receptors that are targets of the TF's own
+   regulon are excluded.
+4. For each receiving cluster, the expression of the matching ligands in every
+   sending cluster is summarised as a signaling score.
+
+**Inputs**
+
+- *Expression data*: raw counts, normalized expression and cluster labels,
+  from a SingleCellExperiment, a Seurat object or plain tables. Per-gene
+  z-scores are computed from the normalized values. Only cells present in every
+  input are used.
+- *TF activity*, either
+
+  - pySCENIC results: the regulon AUC matrix (``pyscenic aucell``) and the
+    regulon/motif table (``pyscenic ctx``), or
+  - any TF activity matrix with the regulon network it was computed from, for
+    example decoupler scores with the CollecTRI or DoRothEA network (columns
+    ``source`` and ``target``).
+
+  TF and gene names must match the expression data. dominoSignal uses the
+  regulon targets only to stop a TF from being linked to receptors that are its
+  own targets.
+- *CellPhoneDB*: ``gene_input.csv``, ``protein_input.csv``,
+  ``interaction_input.csv`` and ``complex_input.csv`` from the
+  `cellphonedb-data <https://github.com/ventolab/cellphonedb-data>`_
+  repository (v4 layout). CellPhoneDB uses human gene symbols: convert mouse
+  data to human orthologs before running this tool.
+
+**Outputs**
+
+- *domino object* (RDS): the full result, for the **dominoSignal plot** tool
+  or for further work in R.
+- *linkages*: one row per receiving cluster, active TF, linked receptor and
+  ligand that reaches it, with the TF enrichment p-value. A receptor with no
+  expressed ligand has an empty ligand column.
+- *cluster signaling*: summed signaling between clusters. Rows are receiving
+  clusters and columns sending clusters.
+
+**Tips**
+
+The defaults follow the package. With small data sets or few cells per
+cluster, no linkages may pass. Raise the TF p-value threshold or lower the
+correlation threshold if the linkage table is empty.
+    ]]></help>
+    <expand macro="citations"/>
+</tool>

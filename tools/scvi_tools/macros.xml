@@ -1,0 +1,351 @@
+<macros>
+    <token name="@TOOL_VERSION@">1.5.3</token>
+    <token name="@VERSION_SUFFIX@">0</token>
+    <token name="@PROFILE@">25.0</token>
+
+    <!-- TODO: Future releases: add multimodal & epigenomics wrappers (TOTALVI, MULTIVI, PEAKVI, SCVIVA / scviva-tools migration in scvi-tools >= 1.6), pickle-free model export/import across Galaxy jobs via safetensors (module state_dict) + JSON metadata (init_params_, var_names, setup_args) instead of torch.load(..., weights_only=False), and optional GPU execution (accelerator="auto"). -->
+
+    <xml name="requirements">
+        <requirements>
+            <requirement type="package" version="@TOOL_VERSION@">scvi-tools</requirement>
+            <requirement type="package" version="0.13.5">anndata</requirement>
+            <requirement type="package" version="1.13.0">scanpy</requirement>
+            <yield/>
+        </requirements>
+    </xml>
+
+    <xml name="version_command">
+        <version_command><![CDATA[python -c "import scvi; print(f'scvi-tools version: {scvi.__version__}')"]]></version_command>
+    </xml>
+
+    <xml name="citations">
+        <citations>
+            <citation type="doi">10.1038/s41587-021-01206-w</citation>
+            <yield/>
+        </citations>
+    </xml>
+
+    <xml name="creators">
+        <creator>
+            <person givenName="Amirhossein" familyName="Naghsh Nilchi" email="nilchia@informatik.uni-freiburg.de"/>
+            <organization name="European Galaxy Team" url="https://galaxyproject.org/eu/"/>
+        </creator>
+    </xml>
+
+    <!-- Sanitizers & validators allowing biological labels (+, /, spaces, parentheses, colons) while blocking quotes/backslashes -->
+    <xml name="sanitize_text">
+        <sanitizer>
+            <valid initial="string.printable">
+                <remove value="&apos;"/>
+                <remove value="\"/>
+            </valid>
+        </sanitizer>
+        <validator type="regex" message="Single quotes and backslashes are not allowed">^[^'\\\r\n]*$</validator>
+    </xml>
+
+    <xml name="sanitize_text_required">
+        <sanitizer>
+            <valid initial="string.printable">
+                <remove value="&apos;"/>
+                <remove value="\"/>
+            </valid>
+        </sanitizer>
+        <validator type="regex" message="Provide a non-empty value without single quotes or backslashes">^[^'\\\r\n]+$</validator>
+    </xml>
+
+    <token name="@CMD@"><![CDATA[
+export OMP_NUM_THREADS="\${GALAXY_SLOTS:-1}" &&
+export MKL_NUM_THREADS="\${GALAXY_SLOTS:-1}" &&
+export OPENBLAS_NUM_THREADS="\${GALAXY_SLOTS:-1}" &&
+export NUMBA_NUM_THREADS="\${GALAXY_SLOTS:-1}" &&
+#if $advanced_common.show_log:
+cp '$script_file' '$hidden_output' &&
+#end if
+cat '$script_file' &&
+python '$script_file' '$params_json'
+    ]]></token>
+
+    <!-- TODO: Add optional GPU support (accelerator="auto") once GPU job destinations are configured; forced to accelerator="cpu" for initial release -->
+    <token name="@CMD_IMPORTS@"><![CDATA[
+import json
+import os
+import sys
+import anndata as ad
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import scvi
+
+with open(sys.argv[1], "r", encoding="utf-8") as _params_fh:
+    _params = json.load(_params_fh)
+_method_params = _params["method"]
+
+if hasattr(ad, "settings") and hasattr(ad.settings, "allow_write_nullable_strings"):
+    ad.settings.allow_write_nullable_strings = True
+
+slots = int(os.environ.get("GALAXY_SLOTS", 1))
+scvi.settings.num_threads = slots
+torch.set_num_threads(slots)
+scvi.settings.dl_num_workers = 0
+scvi.settings.seed = $advanced_common.seed
+
+
+def write_h5ad_safe(adata_obj, out_path):
+    try:
+        adata_obj.write_h5ad(out_path, compression="gzip")
+    except ValueError as err:
+        if "/" in str(err):
+            raise ValueError(
+                f"{err} (Tip: Use latest anndata version. Your data has keys or cell-type labels containing '/'.)"
+            ) from err
+        raise
+
+
+def export_training_history(histories, tsv_path=None, plot_path=None):
+    frames = []
+    panel_dfs = []
+    for model_label, hist in histories.items():
+        if not hist:
+            continue
+        cols = []
+        for metric_name, metric_df in hist.items():
+            s = metric_df[metric_name].copy()
+            s.name = metric_name
+            cols.append(s)
+        if not cols:
+            continue
+        merged = pd.concat(cols, axis=1)
+        merged.index.name = "epoch"
+        panel_dfs.append((model_label, merged))
+        out_df = merged.reset_index()
+        out_df.insert(0, "model", model_label)
+        frames.append(out_df)
+
+    if tsv_path and frames:
+        pd.concat(frames, axis=0, ignore_index=True).to_csv(tsv_path, sep="\t", index=False)
+
+    if plot_path and panel_dfs:
+        plt.rcParams["svg.fonttype"] = "none"
+        n_panels = len(panel_dfs)
+        fig, axes = plt.subplots(1, n_panels, figsize=(7 * n_panels, 4), dpi=150, squeeze=False)
+        for idx, (model_label, df) in enumerate(panel_dfs):
+            ax = axes[0, idx]
+            plotted = False
+            for train_col, val_col in [("elbo_train", "elbo_validation"), ("train_loss", "validation_loss")]:
+                if train_col in df.columns:
+                    ax.plot(df.index, df[train_col].astype(float), label=train_col, linewidth=1.8)
+                    if val_col in df.columns:
+                        ax.plot(df.index, df[val_col].astype(float), label=val_col, linewidth=1.8, linestyle="--")
+                    plotted = True
+                    break
+            if not plotted:
+                first_col = df.columns[0]
+                ax.plot(df.index, df[first_col].astype(float), label=first_col, linewidth=1.8)
+            ax.set_title(f"{model_label} Training Loss")
+            ax.set_xlabel("Epoch")
+            ax.set_ylabel("Loss / ELBO")
+            ax.legend(loc="best")
+            ax.grid(True, alpha=0.3)
+        fig.tight_layout()
+        fig.savefig(plot_path)
+        plt.close(fig)
+    ]]></token>
+
+    <token name="@CMD_TRAINER_LOG_ARGS@"><![CDATA[
+    enable_progress_bar=False,
+    #if $history_options.save_loss_tsv or str($history_options.loss_plot.plot_loss) == 'yes':
+    logger=None,
+    #else:
+    logger=False,
+    #end if
+    ]]></token>
+
+    <token name="@CMD_NORMALIZED_EXPRESSION@"><![CDATA[
+#if str($method.output_params.norm_expr.compute_norm) == 'yes':
+_norm_expr_params = _method_params['output_params']['norm_expr']
+adata.layers[_norm_expr_params['norm_layer_key']] = active_model.get_normalized_expression(
+    adata=adata,
+    library_size=$method.output_params.norm_expr.library_size,
+    n_samples=$method.output_params.norm_expr.n_samples,
+    #if str($method.output_params.norm_expr.transform_batch).strip() != '':
+    transform_batch=[_norm_expr_params['transform_batch']],
+    #end if
+    return_numpy=True,
+    silent=True,
+)
+#end if
+    ]]></token>
+
+    <token name="@CMD_DIFFERENTIAL_EXPRESSION@"><![CDATA[
+#if str($method.output_params.de_options.run_de) == 'yes':
+_de_params = _method_params['output_params']['de_options']
+de_df = active_model.differential_expression(
+    adata=adata,
+    groupby=_de_params['groupby'],
+    #if str($method.output_params.de_options.group1).strip() != '':
+    group1=_de_params['group1'],
+    #end if
+    #if str($method.output_params.de_options.group1).strip() != '' and str($method.output_params.de_options.group2).strip() != '':
+    group2=_de_params['group2'],
+    #end if
+    mode='$method.output_params.de_options.mode',
+    delta=$method.output_params.de_options.delta,
+    batch_correction=$method.output_params.de_options.batch_correction,
+    fdr_target=$method.output_params.de_options.fdr_target,
+    silent=True,
+)
+de_df.to_csv('differential_expression.tsv', sep='\t', index=True, index_label='gene')
+print(f"Differential expression table written: {de_df.shape[0]} rows")
+#end if
+    ]]></token>
+
+    <token name="@CMD_EXPORT_HISTORY@"><![CDATA[
+#if $history_options.save_loss_tsv or str($history_options.loss_plot.plot_loss) == 'yes':
+export_training_history(
+    histories=_histories,
+    #if $history_options.save_loss_tsv:
+    tsv_path='training_history.tsv',
+    #end if
+    #if str($history_options.loss_plot.plot_loss) == 'yes':
+    plot_path='training_loss.$history_options.loss_plot.plot_format',
+    #end if
+)
+#end if
+    ]]></token>
+
+    <xml name="inputs_common_advanced">
+        <section name="advanced_common" title="Advanced Options" expanded="false">
+            <param name="show_log" type="boolean" checked="false" label="Output Python script?" help="Save the generated Python script as a text dataset."/>
+            <param argument="seed" type="integer" value="0" label="Random seed" help="Random seed passed to scvi.settings.seed for reproducibility."/>
+            <yield/>
+        </section>
+    </xml>
+
+    <xml name="output_script_log">
+        <data name="hidden_output" format="txt" label="${tool.name} (${method.method}) on ${on_string}: Python script">
+            <filter>advanced_common['show_log']</filter>
+        </data>
+    </xml>
+
+    <xml name="param_layer" token_arg="layer" token_label="Raw counts layer in adata.layers">
+        <param argument="@ARG@" type="text" value="" optional="true" label="@LABEL@" help="Layer storing unnormalized raw integer counts. Leave empty to use adata.X.">
+            <expand macro="sanitize_text"/>
+        </param>
+    </xml>
+
+    <xml name="param_batch_key" token_arg="batch_key" token_label="Batch column in adata.obs">
+        <param argument="@ARG@" type="text" value="" optional="true" label="@LABEL@" help="Categorical column in adata.obs identifying batches, donors, or slices. Leave empty if there is a single batch.">
+            <expand macro="sanitize_text"/>
+        </param>
+    </xml>
+
+    <xml name="params_covariates">
+        <param argument="categorical_covariate_keys" type="text" value="" optional="true" label="Additional categorical covariate columns in adata.obs" help="Comma-separated categorical column names in adata.obs to regress out during integration. Leave empty if none.">
+            <expand macro="sanitize_text"/>
+        </param>
+        <param argument="continuous_covariate_keys" type="text" value="" optional="true" label="Continuous covariate columns in adata.obs" help="Comma-separated numeric column names in adata.obs (e.g. pct_counts_mt) to condition on. Leave empty if none.">
+            <expand macro="sanitize_text"/>
+        </param>
+    </xml>
+
+    <xml name="params_norm_layers">
+        <param argument="use_batch_norm" type="select" label="Where to apply Batch Normalization" help="ELIXIR single-cell integration workflows often set use_batch_norm='none' with use_layer_norm='both'.">
+            <option value="both" selected="true">both (encoder and decoder)</option>
+            <option value="encoder">encoder only</option>
+            <option value="decoder">decoder only</option>
+            <option value="none">none</option>
+        </param>
+        <param argument="use_layer_norm" type="select" label="Where to apply Layer Normalization">
+            <option value="none" selected="true">none</option>
+            <option value="encoder">encoder only</option>
+            <option value="decoder">decoder only</option>
+            <option value="both">both (encoder and decoder)</option>
+        </param>
+    </xml>
+
+    <xml name="params_normalized_expression" token_default_layer="scvi_normalized">
+        <conditional name="norm_expr">
+            <param name="compute_norm" type="select" label="Store denoised/normalized expression layer in output AnnData?">
+                <option value="no" selected="true">No</option>
+                <option value="yes">Yes (call get_normalized_expression)</option>
+            </param>
+            <when value="no"/>
+            <when value="yes">
+                <param name="norm_layer_key" type="text" value="@DEFAULT_LAYER@" label="Output layer name in adata.layers">
+                    <expand macro="sanitize_text_required"/>
+                </param>
+                <param argument="library_size" type="float" min="1.0" value="10000.0" label="Target library size scaling factor" help="Scale decoded expression frequencies to this common library size (e.g. 10000 for CP10K, or 1 for raw proportions)."/>
+                <param argument="n_samples" type="integer" min="1" value="1" label="Number of posterior samples to average"/>
+                <param argument="transform_batch" type="text" value="" optional="true" label="Counterfactual batch to decode into (optional)" help="Batch label from batch_key to project expression onto. Leave empty to use each cell's observed batch.">
+                    <expand macro="sanitize_text"/>
+                </param>
+            </when>
+        </conditional>
+    </xml>
+
+    <xml name="params_differential_expression">
+        <conditional name="de_options">
+            <param name="run_de" type="select" label="Run Bayesian differential expression testing?">
+                <option value="no" selected="true">No</option>
+                <option value="yes">Yes (output differential_expression TSV)</option>
+            </param>
+            <when value="no"/>
+            <when value="yes">
+                <param argument="groupby" type="text" value="cell_type" label="Grouping column in adata.obs">
+                    <expand macro="sanitize_text_required"/>
+                </param>
+                <param argument="group1" type="text" value="" optional="true" label="First group label (optional)" help="Leave empty to run one-vs-rest comparisons across all groups in groupby.">
+                    <expand macro="sanitize_text"/>
+                </param>
+                <param argument="group2" type="text" value="" optional="true" label="Second group label (optional)" help="Only used when group1 is specified. Leave empty to compare group1 against all other cells.">
+                    <expand macro="sanitize_text"/>
+                </param>
+                <param argument="mode" type="select" label="Differential expression hypothesis mode">
+                    <option value="change" selected="true">change (composite log fold-change hypothesis, Boyeau et al.)</option>
+                    <option value="vanilla">vanilla (point-null hypothesis, Lopez et al.)</option>
+                </param>
+                <param argument="delta" type="float" min="0.0" value="0.25" label="Log fold-change threshold for change mode"/>
+                <param argument="batch_correction" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Perform batch correction during differential expression?"/>
+                <param argument="fdr_target" type="float" min="0.0" max="1.0" value="0.05" label="Target false discovery rate"/>
+            </when>
+        </conditional>
+    </xml>
+
+    <xml name="params_training_history">
+        <section name="history_options" title="Training Loss Diagnostics" expanded="false">
+            <param name="save_loss_tsv" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Output per-epoch training loss history as TSV?"/>
+            <conditional name="loss_plot">
+                <param name="plot_loss" type="select" label="Plot training loss curve?">
+                    <option value="no" selected="true">No</option>
+                    <option value="yes">Yes</option>
+                </param>
+                <when value="no"/>
+                <when value="yes">
+                    <param name="plot_format" type="select" label="Format for training loss figure">
+                        <option value="png" selected="true">png</option>
+                        <option value="pdf">pdf</option>
+                        <option value="svg">svg</option>
+                    </param>
+                </when>
+            </conditional>
+        </section>
+    </xml>
+
+    <xml name="outputs_training_history">
+        <data name="loss_tsv" format="tabular" from_work_dir="training_history.tsv" label="${tool.name} (${method.method}) on ${on_string}: Training loss history">
+            <filter>history_options['save_loss_tsv']</filter>
+        </data>
+        <data name="loss_plot_png" format="png" from_work_dir="training_loss.png" label="${tool.name} (${method.method}) on ${on_string}: Training loss plot (PNG)">
+            <filter>history_options['loss_plot']['plot_loss'] == 'yes' and history_options['loss_plot']['plot_format'] == 'png'</filter>
+        </data>
+        <data name="loss_plot_pdf" format="pdf" from_work_dir="training_loss.pdf" label="${tool.name} (${method.method}) on ${on_string}: Training loss plot (PDF)">
+            <filter>history_options['loss_plot']['plot_loss'] == 'yes' and history_options['loss_plot']['plot_format'] == 'pdf'</filter>
+        </data>
+        <data name="loss_plot_svg" format="svg" from_work_dir="training_loss.svg" label="${tool.name} (${method.method}) on ${on_string}: Training loss plot (SVG)">
+            <filter>history_options['loss_plot']['plot_loss'] == 'yes' and history_options['loss_plot']['plot_format'] == 'svg'</filter>
+        </data>
+    </xml>
+</macros>

@@ -1,0 +1,469 @@
+<tool id="sainsc_io" name="Sainsc IO" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>read spatial transcriptomics data into LazyKDE HDF5 or binned AnnData</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="creators"/>
+    <expand macro="requirements"/>
+    <expand macro="version_command"/>
+    <command detect_errors="exit_code"><![CDATA[
+#if str($method.method) in ('read_StereoSeq', 'read_StereoSeq_bins'):
+    #if $method.input.ext.endswith('.gz'):
+ln -s '$method.input' 'input.tsv.gz' &&
+    #else:
+ln -s '$method.input' 'input.tsv' &&
+    #end if
+#elif str($method.method) == 'read_Xenium':
+    #if $method.input.is_of_type('parquet'):
+ln -s '$method.input' 'input.parquet' &&
+    #elif $method.input.ext.endswith('.gz'):
+ln -s '$method.input' 'input.csv.gz' &&
+    #else:
+ln -s '$method.input' 'input.csv' &&
+    #end if
+#elif str($method.method) == 'read_Atera':
+ln -s '$method.input' 'input.parquet' &&
+#elif str($method.method) == 'read_MERSCOPE':
+    #if $method.input.is_of_type('parquet'):
+ln -s '$method.input' 'input.parquet' &&
+    #else:
+ln -s '$method.input' 'input.csv' &&
+    #end if
+#elif str($method.method) == 'read_VisiumHD':
+mkdir -p visium_hd/spatial &&
+    #if str($method.raw) == 'True':
+ln -s '$method.matrix_h5' 'visium_hd/raw_feature_bc_matrix.h5' &&
+    #else:
+ln -s '$method.matrix_h5' 'visium_hd/filtered_feature_bc_matrix.h5' &&
+    #end if
+ln -s '$method.tissue_positions' 'visium_hd/spatial/tissue_positions.parquet' &&
+#elif str($method.method) == 'from_dataframe':
+    #if $method.input.is_of_type('parquet'):
+ln -s '$method.input' 'input.parquet' &&
+    #elif $method.input.ext.endswith('.gz'):
+ln -s '$method.input' 'input.txt.gz' &&
+    #else:
+ln -s '$method.input' 'input.txt' &&
+    #end if
+#end if
+@CMD_RUN_SCRIPT@
+    ]]></command>
+    <configfiles>
+        <configfile name="patterns_file"><![CDATA[
+#if str($method.method) in ('read_Xenium', 'read_Atera') and str($method.remove_features_cond.mode) == 'custom':
+$method.remove_features_cond.patterns
+#elif str($method.method) == 'read_MERSCOPE' and str($method.remove_genes_cond.mode) == 'custom':
+$method.remove_genes_cond.patterns
+#end if]]></configfile>
+        <configfile name="script_file"><![CDATA[
+@CMD_SAINSC_H5_IO@
+import sainsc.io as sio
+
+#if str($method.method) == 'read_StereoSeq':
+filepath = 'input.tsv.gz' if os.path.exists('input.tsv.gz') else 'input.tsv'
+resolution = float('$method.resolution') if str('$method.resolution').strip() else None
+sep = '\t' if '$method.sep' == 'tab' else ','
+lk = sio.read_StereoSeq(
+    filepath,
+    resolution=resolution,
+    gene_name=$method.gene_name,
+    exon_count=$method.exon_count,
+    sep=sep,
+    n_threads=N_THREADS,
+)
+print(lk)
+save_lazykde_h5(lk, 'sainsc_data.h5')
+
+#elif str($method.method) == 'read_StereoSeq_bins':
+@CMD_ANNDATA_SETTINGS@
+filepath = 'input.tsv.gz' if os.path.exists('input.tsv.gz') else 'input.tsv'
+resolution = float('$method.resolution') if str('$method.resolution').strip() else None
+sep = '\t' if '$method.sep' == 'tab' else ','
+adata = sio.read_StereoSeq_bins(
+    filepath,
+    bin_size=$method.bin_size,
+    spatialdata=False,
+    resolution=resolution,
+    gene_name=$method.gene_name,
+    exon_count=$method.exon_count,
+    sep=sep,
+    n_threads=N_THREADS,
+)
+print(adata)
+adata.write_h5ad('anndata.h5ad', compression='gzip', compat='$method.compat')
+
+#elif str($method.method) == 'read_Xenium':
+if os.path.exists('input.parquet'):
+    filepath = 'input.parquet'
+elif os.path.exists('input.csv.gz'):
+    filepath = 'input.csv.gz'
+else:
+    filepath = 'input.csv'
+
+    #if str($method.remove_features_cond.mode) == 'default':
+remove_features = sio.XENIUM_CTRLS
+    #elif str($method.remove_features_cond.mode) == 'custom':
+with open('$patterns_file') as fh:
+    remove_features = [p.strip() for p in fh.read().split(',') if p.strip()]
+    #else:
+remove_features = []
+    #end if
+
+lk = sio.read_Xenium(
+    filepath,
+    binsize=$method.binsize,
+    remove_features=remove_features,
+    n_threads=N_THREADS,
+)
+print(lk)
+save_lazykde_h5(lk, 'sainsc_data.h5')
+
+#elif str($method.method) == 'read_Atera':
+    #if str($method.remove_features_cond.mode) == 'default':
+remove_features = sio.ATERA_CTRLS
+    #elif str($method.remove_features_cond.mode) == 'custom':
+with open('$patterns_file') as fh:
+    remove_features = [p.strip() for p in fh.read().split(',') if p.strip()]
+    #else:
+remove_features = []
+    #end if
+
+lk = sio.read_Atera(
+    'input.parquet',
+    binsize=$method.binsize,
+    remove_features=remove_features,
+    n_threads=N_THREADS,
+)
+print(lk)
+save_lazykde_h5(lk, 'sainsc_data.h5')
+
+#elif str($method.method) == 'read_MERSCOPE':
+filepath = 'input.parquet' if os.path.exists('input.parquet') else 'input.csv'
+
+    #if str($method.remove_genes_cond.mode) == 'default':
+remove_genes = sio.MERSCOPE_CTRLS
+    #elif str($method.remove_genes_cond.mode) == 'custom':
+with open('$patterns_file') as fh:
+    remove_genes = [p.strip() for p in fh.read().split(',') if p.strip()]
+    #else:
+remove_genes = []
+    #end if
+
+lk = sio.read_MERSCOPE(
+    filepath,
+    binsize=$method.binsize,
+    remove_genes=remove_genes,
+    n_threads=N_THREADS,
+)
+print(lk)
+save_lazykde_h5(lk, 'sainsc_data.h5')
+
+#elif str($method.method) == 'read_VisiumHD':
+lk = sio.read_VisiumHD(
+    'visium_hd',
+    gene_name=$method.gene_name,
+    raw=$method.raw,
+    n_threads=N_THREADS,
+)
+print(lk)
+save_lazykde_h5(lk, 'sainsc_data.h5')
+
+#elif str($method.method) == 'from_dataframe':
+import polars as pl
+
+gene_col = '$method.gene_col'
+x_col = '$method.x_col'
+y_col = '$method.y_col'
+count_col = '$method.count_col'.strip()
+
+cols = [gene_col, x_col, y_col] + ([count_col] if count_col else [])
+rename_map = {gene_col: 'gene', x_col: 'x', y_col: 'y'}
+if count_col:
+    rename_map[count_col] = 'count'
+
+if os.path.exists('input.parquet'):
+    df = pl.scan_parquet('input.parquet').select(cols).collect()
+else:
+    filepath = 'input.txt.gz' if os.path.exists('input.txt.gz') else 'input.txt'
+    sep = '\t' if '$method.sep' == 'tab' else ','
+    df = pl.read_csv(filepath, separator=sep, columns=cols, n_threads=N_THREADS)
+
+df = df.rename(rename_map).with_columns(pl.col('gene').cast(pl.String).cast(pl.Categorical))
+
+resolution = float('$method.resolution') if str('$method.resolution').strip() else None
+binsize = float('$method.binsize') if str('$method.binsize').strip() else None
+
+lk = LazyKDE.from_dataframe(
+    df,
+    resolution=resolution,
+    binsize=binsize,
+    n_threads=N_THREADS,
+)
+print(lk)
+save_lazykde_h5(lk, 'sainsc_data.h5')
+#end if
+        ]]></configfile>
+    </configfiles>
+    <inputs>
+        <conditional name="method">
+            <param name="method" type="select" label="Input technology / reader">
+                <option value="read_StereoSeq" selected="true">Stereo-seq GEM to LazyKDE (read_StereoSeq)</option>
+                <option value="read_StereoSeq_bins">Stereo-seq GEM to binned AnnData (read_StereoSeq_bins)</option>
+                <option value="read_Xenium">10x Genomics Xenium (read_Xenium)</option>
+                <option value="read_Atera">10x Genomics Atera (read_Atera)</option>
+                <option value="read_MERSCOPE">Vizgen MERSCOPE (read_MERSCOPE)</option>
+                <option value="read_VisiumHD">10x Genomics VisiumHD 2 µm (read_VisiumHD)</option>
+                <option value="from_dataframe">Generic transcripts table (LazyKDE.from_dataframe)</option>
+            </param>
+            <when value="read_StereoSeq">
+                <param name="input" type="data" format="tabular,tabular.gz" label="Stereo-seq GEM file"/>
+                <param argument="resolution" type="float" value="" optional="true" min="0.001" label="Resolution (nm / pixel)" help="Center-to-center bead distance in nm; leave empty to detect from GEM header"/>
+                <param argument="gene_name" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Use geneName column instead of geneID?"/>
+                <param argument="exon_count" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Use ExonCount column instead of MIDCount?"/>
+                <param argument="sep" type="select" label="Field delimiter">
+                    <option value="tab" selected="true">Tab (\t)</option>
+                    <option value="comma">Comma (,)</option>
+                </param>
+            </when>
+            <when value="read_StereoSeq_bins">
+                <param name="input" type="data" format="tabular,tabular.gz" label="Stereo-seq GEM file"/>
+                <param argument="bin_size" type="integer" value="50" min="1" label="Bin size (pixels)" help="Square bin edge length (e.g. 50 produces 50x50 bins)"/>
+                <param argument="resolution" type="float" value="" optional="true" min="0.001" label="Resolution (nm / pixel)" help="Leave empty to detect from GEM header"/>
+                <param argument="gene_name" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Use geneName column instead of geneID?"/>
+                <param argument="exon_count" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Use ExonCount column instead of MIDCount?"/>
+                <param argument="sep" type="select" label="Field delimiter">
+                    <option value="tab" selected="true">Tab (\t)</option>
+                    <option value="comma">Comma (,)</option>
+                </param>
+                <expand macro="param_write_compat"/>
+            </when>
+            <when value="read_Xenium">
+                <param name="input" type="data" format="parquet,csv,tabular.gz" label="Xenium transcripts file (.parquet, .csv, or .csv.gz)"/>
+                <param argument="binsize" type="float" value="0.5" min="0.001" label="Bin size (µm)" help="Grid bin size in µm"/>
+                <conditional name="remove_features_cond">
+                    <param name="mode" type="select" label="Control feature filtering (remove_features)">
+                        <option value="default" selected="true">Default Xenium controls (XENIUM_CTRLS)</option>
+                        <option value="custom">Custom regex patterns</option>
+                        <option value="none">Do not filter features</option>
+                    </param>
+                    <when value="default"/>
+                    <when value="custom">
+                        <param argument="remove_features" name="patterns" type="text" value="^BLANK,^NegControl" label="Comma-separated regex patterns to exclude">
+                            <expand macro="sanitize_query"/>
+                        </param>
+                    </when>
+                    <when value="none"/>
+                </conditional>
+            </when>
+            <when value="read_Atera">
+                <param name="input" type="data" format="parquet" label="Atera transcripts file"/>
+                <param argument="binsize" type="float" value="0.5" min="0.001" label="Bin size (µm)"/>
+                <conditional name="remove_features_cond">
+                    <param name="mode" type="select" label="Control feature filtering (remove_features)">
+                        <option value="default" selected="true">Default Atera controls (ATERA_CTRLS)</option>
+                        <option value="custom">Custom regex patterns</option>
+                        <option value="none">Do not filter features</option>
+                    </param>
+                    <when value="default"/>
+                    <when value="custom">
+                        <param argument="remove_features" name="patterns" type="text" value="^Intergenic,^NegControl" label="Comma-separated regex patterns to exclude">
+                            <expand macro="sanitize_query"/>
+                        </param>
+                    </when>
+                    <when value="none"/>
+                </conditional>
+            </when>
+            <when value="read_MERSCOPE">
+                <param name="input" type="data" format="csv,parquet" label="MERSCOPE detected_transcripts file (.csv or .parquet)"/>
+                <param argument="binsize" type="float" value="0.5" min="0.001" label="Bin size (µm)"/>
+                <conditional name="remove_genes_cond">
+                    <param name="mode" type="select" label="Control gene filtering (remove_genes)">
+                        <option value="default" selected="true">Default MERSCOPE controls (MERSCOPE_CTRLS)</option>
+                        <option value="custom">Custom regex patterns</option>
+                        <option value="none">Do not filter genes</option>
+                    </param>
+                    <when value="default"/>
+                    <when value="custom">
+                        <param argument="remove_genes" name="patterns" type="text" value="^Blank" label="Comma-separated regex patterns to exclude">
+                            <expand macro="sanitize_query"/>
+                        </param>
+                    </when>
+                    <when value="none"/>
+                </conditional>
+            </when>
+            <when value="read_VisiumHD">
+                <param name="matrix_h5" type="data" format="h5" label="VisiumHD 2 µm feature-barcode matrix (.h5)" help="filtered_feature_bc_matrix.h5 or raw_feature_bc_matrix.h5 from square_002um"/>
+                <param name="tissue_positions" type="data" format="parquet" label="VisiumHD spatial/tissue_positions.parquet"/>
+                <param argument="gene_name" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Use gene name instead of gene ID?"/>
+                <param argument="raw" type="boolean" truevalue="True" falsevalue="False" checked="false" label="Input is raw_feature_bc_matrix.h5?"/>
+            </when>
+            <when value="from_dataframe">
+                <param name="input" type="data" format="tabular,csv,parquet,tabular.gz" label="Transcripts table"/>
+                <param name="sep" type="select" label="Field delimiter (for TSV/CSV)">
+                    <option value="tab" selected="true">Tab (\t)</option>
+                    <option value="comma">Comma (,)</option>
+                </param>
+                <param name="gene_col" type="text" value="gene" label="Gene column name">
+                    <expand macro="sanitize_query"/>
+                    <validator type="empty_field"/>
+                </param>
+                <param name="x_col" type="text" value="x" label="X-coordinate column name">
+                    <expand macro="sanitize_query"/>
+                    <validator type="empty_field"/>
+                </param>
+                <param name="y_col" type="text" value="y" label="Y-coordinate column name">
+                    <expand macro="sanitize_query"/>
+                    <validator type="empty_field"/>
+                </param>
+                <param name="count_col" type="text" value="" optional="true" label="Count column name" help="Leave empty if each row represents a single molecule (count = 1)">
+                    <expand macro="sanitize_query"/>
+                </param>
+                <param argument="resolution" type="float" value="1000.0" optional="true" min="0.001" label="Resolution (nm / coordinate unit)" help="1000 corresponds to coordinates in µm"/>
+                <param argument="binsize" type="float" value="" optional="true" min="0.001" label="Bin size" help="Discretize float coordinates into bins; leave empty if coordinates are already integers"/>
+            </when>
+        </conditional>
+    </inputs>
+    <outputs>
+        <data name="output_h5" format="h5" from_work_dir="sainsc_data.h5" label="${tool.name} (${method.method}) on ${on_string}: LazyKDE">
+            <filter>method['method'] != 'read_StereoSeq_bins'</filter>
+        </data>
+        <data name="output_h5ad" format="h5ad" from_work_dir="anndata.h5ad" label="${tool.name} (${method.method}) on ${on_string}: AnnData">
+            <filter>method['method'] == 'read_StereoSeq_bins'</filter>
+        </data>
+    </outputs>
+    <tests>
+        <!-- Test 1: Stereo-seq GEM to LazyKDE HDF5 -->
+        <test expect_num_outputs="1">
+            <conditional name="method">
+                <param name="method" value="read_StereoSeq"/>
+                <param name="input" value="stereoseq_mini.tsv"/>
+                <param name="resolution" value="500"/>
+            </conditional>
+            <assert_stdout>
+                <has_text text="LazyKDE"/>
+                <has_text text="genes: 6"/>
+                <has_text text="resolution: 500.0 nm / px"/>
+            </assert_stdout>
+            <output name="output_h5">
+                <assert_contents>
+                    <has_h5_keys keys="counts/genes,counts/nnz,counts/row,counts/col,counts/data"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 2: Stereo-seq GEM to binned AnnData (compat 0.13) -->
+        <test expect_num_outputs="1">
+            <conditional name="method">
+                <param name="method" value="read_StereoSeq_bins"/>
+                <param name="input" value="stereoseq_mini.tsv"/>
+                <param name="bin_size" value="5"/>
+                <param name="resolution" value="500"/>
+                <param name="compat" value="0.13"/>
+            </conditional>
+            <assert_stdout>
+                <has_text text="AnnData object with n_obs"/>
+                <has_text text="spatial"/>
+            </assert_stdout>
+            <output name="output_h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obsm/spatial,uns/bin_size,uns/resolution"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 3: Stereo-seq GEM to binned AnnData (compat 0.14) -->
+        <test expect_num_outputs="1">
+            <conditional name="method">
+                <param name="method" value="read_StereoSeq_bins"/>
+                <param name="input" value="stereoseq_mini.tsv"/>
+                <param name="bin_size" value="5"/>
+                <param name="resolution" value="500"/>
+                <param name="compat" value="0.14"/>
+            </conditional>
+            <assert_stdout>
+                <has_text text="compat='0.14'"/>
+                <has_text text="AnnData object with n_obs"/>
+            </assert_stdout>
+            <output name="output_h5ad">
+                <assert_contents>
+                    <has_h5_keys keys="X,obsm/item_0,obsm/keys,uns/keys"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 4: Xenium CSV to LazyKDE HDF5 -->
+        <test expect_num_outputs="1">
+            <conditional name="method">
+                <param name="method" value="read_Xenium"/>
+                <param name="input" value="xenium_mini.csv"/>
+                <param name="binsize" value="1.0"/>
+            </conditional>
+            <assert_stdout>
+                <has_text text="LazyKDE"/>
+                <has_text text="genes: 6"/>
+            </assert_stdout>
+            <output name="output_h5">
+                <assert_contents>
+                    <has_h5_keys keys="counts/genes,counts/data"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 5: MERSCOPE CSV to LazyKDE HDF5 -->
+        <test expect_num_outputs="1">
+            <conditional name="method">
+                <param name="method" value="read_MERSCOPE"/>
+                <param name="input" value="merscope_mini.csv"/>
+                <param name="binsize" value="1.0"/>
+            </conditional>
+            <assert_stdout>
+                <has_text text="LazyKDE"/>
+                <has_text text="genes: 6"/>
+            </assert_stdout>
+            <output name="output_h5">
+                <assert_contents>
+                    <has_h5_keys keys="counts/genes,counts/data"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Test 6: Generic DataFrame to LazyKDE HDF5 -->
+        <test expect_num_outputs="1">
+            <conditional name="method">
+                <param name="method" value="from_dataframe"/>
+                <param name="input" value="transcripts_generic.tsv"/>
+                <param name="sep" value="tab"/>
+                <param name="gene_col" value="gene"/>
+                <param name="x_col" value="x"/>
+                <param name="y_col" value="y"/>
+                <param name="count_col" value="count"/>
+                <param name="resolution" value="500"/>
+            </conditional>
+            <assert_stdout>
+                <has_text text="LazyKDE"/>
+                <has_text text="genes: 6"/>
+            </assert_stdout>
+            <output name="output_h5">
+                <assert_contents>
+                    <has_h5_keys keys="counts/genes,counts/data"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+    <help><![CDATA[
+**What it does**
+
+Reads subcellular spatial transcriptomics datasets into a Sainsc ``LazyKDE`` HDF5 file (or binned ``AnnData`` ``.h5ad`` for Stereo-seq).
+
+**Methods**
+
+- ``read_StereoSeq``: Reads Stereo-seq GEM files (``.tsv`` / ``.tsv.gz``) into a ``LazyKDE`` HDF5 file.
+- ``read_StereoSeq_bins``: Aggregates Stereo-seq GEM counts into square bins and exports an ``AnnData`` (``.h5ad``) file.
+- ``read_Xenium``: Reads 10x Genomics Xenium transcripts (``.parquet``, ``.csv``, ``.csv.gz``) and filters control probes.
+- ``read_Atera``: Reads 10x Genomics Atera transcripts (``.parquet``) and filters control probes.
+- ``read_MERSCOPE``: Reads Vizgen MERSCOPE transcripts (``.csv`` or ``.parquet``) and filters blank genes.
+- ``read_VisiumHD``: Reads 10x Genomics VisiumHD 2 µm binned output (matrix ``.h5`` + ``tissue_positions.parquet``).
+- ``from_dataframe``: Loads any custom transcript table (TSV, CSV, or Parquet) with gene and X/Y coordinate columns.
+
+**Outputs**
+
+- **LazyKDE (HDF5)**: Safe HDF5 container storing sparse gene count grids and resolution for downstream Sainsc tools.
+- **AnnData (.h5ad)**: Binned expression matrix (only for ``read_StereoSeq_bins``).
+    ]]></help>
+    <expand macro="citations"/>
+</tool>
