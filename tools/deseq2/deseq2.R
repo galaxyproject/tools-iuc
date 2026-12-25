@@ -654,13 +654,12 @@ if (!is.null(opt$custom_design_formula)) {
 # Select the transformation used by plots which are made once for each analysis.
 # DESeq2 recommends VST over rlog for medium-to-large datasets because rlog
 # becomes slow as the number of samples increases.
-# Returns the transformed data and the name of the transformation.
 transform_for_plotting <- function(dds) {
     sample_count <- ncol(dds)
 
     if (sample_count <= 30L) {
         if (verbose) cat(sprintf("using rlog transformation for plots (%d samples)\n", sample_count))
-        return(list(data = rlog(dds, blind = TRUE), name = "rlog"))
+        return(rlog(dds, blind = TRUE))
     }
 
     # The fast vst() helper requires at least 1,000 genes whose mean normalized
@@ -668,7 +667,7 @@ transform_for_plotting <- function(dds) {
     eligible_gene_count <- sum(rowMeans(counts(dds, normalized = TRUE)) > 5)
     if (eligible_gene_count >= 1000L) {
         if (verbose) cat(sprintf("using fast VST for plots (%d samples)\n", sample_count))
-        return(list(data = vst(dds, blind = TRUE), name = "VST"))
+        return(vst(dds, blind = TRUE))
     }
 
     if (verbose) {
@@ -678,13 +677,7 @@ transform_for_plotting <- function(dds) {
             eligible_gene_count
         ))
     }
-    list(data = varianceStabilizingTransformation(dds, blind = TRUE), name = "VST")
-}
-
-# write a table with a comment line that describes it
-write_described_table <- function(df, description, file) {
-    writeLines(paste("#", description), file)
-    suppressWarnings(write.table(df, file = file, sep = "\t", quote = FALSE, row.names = FALSE, append = TRUE))
+    varianceStabilizingTransformation(dds, blind = TRUE)
 }
 
 # these are plots which are made once for each analysis
@@ -694,34 +687,28 @@ generate_generic_plots <- function(dds, factors, pca_file, sample_dists_file) {
     library("ggrepel")
     library("pheatmap")
 
-    transformation <- transform_for_plotting(dds)
-    transformed <- transformation$data
+    transformed <- transform_for_plotting(dds)
     p <- plotPCA(transformed, intgroup = rev(factors))
     print(p + geom_text_repel(aes_string(x = "PC1", y = "PC2", label = factor(colnames(dds))), size = 3) + geom_point())
-    # plotPCA uses the 500 genes with the highest variance
+    # the numbers behind the PCA plot; the percent variance is repeated on each row
     pca <- plotPCA(transformed, intgroup = rev(factors), returnData = TRUE)
     percent_var <- round(100 * attr(pca, "percentVar"), 2)
-    write_described_table(
-        data.frame(
-            sample = colnames(transformed),
-            PC1 = pca$PC1,
-            PC2 = pca$PC2,
-            as.data.frame(colData(transformed)[, rev(factors), drop = FALSE]),
-            check.names = FALSE
-        ),
-        sprintf(
-            "PC1: %s%% variance, PC2: %s%% variance; %s-transformed counts of the %d genes with the highest variance",
-            percent_var[1], percent_var[2], transformation$name, min(500L, nrow(transformed))
-        ),
-        pca_file
+    pca_table <- data.frame(
+        sample = colnames(transformed),
+        PC1 = pca$PC1,
+        PC2 = pca$PC2,
+        PC1_percent_variance = percent_var[1],
+        PC2_percent_variance = percent_var[2],
+        as.data.frame(colData(transformed)[, rev(factors), drop = FALSE]),
+        check.names = FALSE
     )
+    write.table(pca_table, file = pca_file, sep = "\t", quote = FALSE, row.names = FALSE)
     dat <- assay(transformed)
     sample_dists <- dist(t(dat))
     mat <- as.matrix(sample_dists)
-    write_described_table(
+    write.table(
         data.frame(sample = rownames(mat), mat, check.names = FALSE),
-        sprintf("Euclidean distances between samples, %s-transformed counts of all %d genes", transformation$name, nrow(transformed)),
-        sample_dists_file
+        file = sample_dists_file, sep = "\t", quote = FALSE, row.names = FALSE
     )
     colors <- colorRampPalette(rev(brewer.pal(9, "Blues")))(255)
     pheatmap(
