@@ -1,0 +1,162 @@
+<tool id="kallisto_quant_tcc" name="Kallisto quant-tcc" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>quantify abundances from transcript compatibility counts</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="xrefs"/>
+    <expand macro="requirements"/>
+    <command detect_errors="exit_code"><![CDATA[
+        rows=\$(awk '!/^%/ { print \$1; exit }' '$tcc_matrix') &&
+        if [ "\$rows" != 1 ]; then
+            >&2 echo "The TCC matrix has \$rows rows; this tool quantifies a matrix with one row (one sample).";
+            exit 1;
+        fi &&
+        @INDEX@
+        kallisto quant-tcc
+            --index '$index_path'
+            --output-dir quant
+            --threads \${GALAXY_SLOTS:-1}
+            --ec-file '$ec_file'
+            #if $fragment_length.source == 'file':
+                --fragment-file '$fragment_length.fragment_file'
+            #else if $fragment_length.source == 'estimate':
+                --fragment-length $fragment_length.fragment_length
+                --sd $fragment_length.sd
+            #end if
+            #if $genemap:
+                --genemap '$genemap'
+            #end if
+            --bootstrap-samples $bootstrap_samples
+            --seed $seed
+            --matrix-to-files
+            '$tcc_matrix'
+    ]]></command>
+    <inputs>
+        <expand macro="reference_input"/>
+        <param name="tcc_matrix" type="data" format="mtx" label="Transcript compatibility counts" help="Matrix Market file with one row and one column per equivalence class, as written by bustools count in TCC mode"/>
+        <param argument="--ec-file" type="data" format="tabular" label="Equivalence classes" help="Equivalence classes of the matrix columns, as written by bustools count next to the matrix"/>
+        <conditional name="fragment_length">
+            <param name="source" type="select" label="Fragment length for effective transcript lengths">
+                <option value="file" selected="true">Fragment length distribution from kallisto bus (paired-end)</option>
+                <option value="estimate">Mean and standard deviation (single-end)</option>
+                <option value="none">Do not normalize by effective length</option>
+            </param>
+            <when value="file">
+                <param argument="--fragment-file" type="data" format="txt" label="Fragment length distribution" help="flens.txt written by kallisto bus for paired-end reads"/>
+            </when>
+            <when value="estimate">
+                <param argument="--fragment-length" type="float" value="200" min="1" label="Average fragment length"/>
+                <param argument="--sd" type="float" value="20" min="0" label="Estimated standard deviation of fragment length"/>
+            </when>
+            <when value="none"/>
+        </conditional>
+        <param argument="--genemap" type="data" format="tabular" optional="true" label="Transcript to gene map" help="Optional. Two or three TAB-separated columns: transcript ID, gene ID and, optionally, gene name. Adds gene-level abundances."/>
+        <param argument="--bootstrap-samples" type="integer" value="0" min="0" label="Number of bootstrap samples" help="Bootstrap estimates are stored in the HDF5 output"/>
+        <param argument="--seed" type="integer" value="42" label="Seed for the bootstrap sampling"/>
+    </inputs>
+    <outputs>
+        <data name="abundance_h5" format="h5" from_work_dir="quant/abundance_1.h5" label="${tool.name} on ${on_string}: Abundances (HDF5)"/>
+        <data name="abundance_tab" format="tabular" from_work_dir="quant/abundance_1.tsv" label="${tool.name} on ${on_string}: Abundances (tabular)"/>
+        <data name="abundance_gene_tab" format="tabular" from_work_dir="quant/abundance.gene_1.tsv" label="${tool.name} on ${on_string}: Gene abundances (tabular)">
+            <filter>genemap</filter>
+        </data>
+    </outputs>
+    <tests>
+        <!-- paired-end: same abundances as kallisto quant on the same reads (kallisto_quant_out5.tab) -->
+        <test expect_num_outputs="2">
+            <conditional name="reference_transcriptome">
+                <param name="reference_transcriptome_source" value="indexed"/>
+                <param name="index" value="hg38_tx"/>
+            </conditional>
+            <param name="tcc_matrix" ftype="mtx" value="bustools_count_out1.mtx"/>
+            <param name="ec_file" ftype="tabular" value="bustools_count_out1.ec.txt"/>
+            <conditional name="fragment_length">
+                <param name="source" value="file"/>
+                <param name="fragment_file" ftype="txt" value="kallisto_bus_out1.flens.txt"/>
+            </conditional>
+            <output name="abundance_tab" file="kallisto_quant_out5.tab" ftype="tabular"/>
+            <output name="abundance_h5" ftype="h5">
+                <assert_contents>
+                    <has_h5_keys keys="est_counts"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- reverse-stranded, index built from history, gene map and bootstraps -->
+        <test expect_num_outputs="3">
+            <conditional name="reference_transcriptome">
+                <param name="reference_transcriptome_source" value="history"/>
+                <param name="reference" ftype="fasta" value="hg38_transcripts.fa"/>
+            </conditional>
+            <param name="tcc_matrix" ftype="mtx" value="bustools_count_out2.mtx"/>
+            <param name="ec_file" ftype="tabular" value="bustools_count_out2.ec.txt"/>
+            <conditional name="fragment_length">
+                <param name="source" value="file"/>
+                <param name="fragment_file" ftype="txt" value="kallisto_bus_out2.flens.txt"/>
+            </conditional>
+            <param name="genemap" ftype="tabular" value="hg38_t2g.tabular"/>
+            <param name="bootstrap_samples" value="2"/>
+            <output name="abundance_tab" file="kallisto_quant_out6.tab" ftype="tabular"/>
+            <output name="abundance_gene_tab" file="kallisto_quant_tcc_out2.gene.tab" ftype="tabular"/>
+            <output name="abundance_h5" ftype="h5">
+                <assert_contents>
+                    <has_h5_keys keys="bootstrap/bs0,bootstrap/bs1"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- single-end with mean/sd: same as kallisto quant with single overhang -->
+        <test expect_num_outputs="2">
+            <conditional name="reference_transcriptome">
+                <param name="reference_transcriptome_source" value="indexed"/>
+                <param name="index" value="hg38_tx"/>
+            </conditional>
+            <param name="tcc_matrix" ftype="mtx" value="bustools_count_out3.mtx"/>
+            <param name="ec_file" ftype="tabular" value="bustools_count_out3.ec.txt"/>
+            <conditional name="fragment_length">
+                <param name="source" value="estimate"/>
+                <param name="fragment_length" value="200"/>
+                <param name="sd" value="20"/>
+            </conditional>
+            <output name="abundance_tab" file="kallisto_quant_out7.tab" ftype="tabular"/>
+        </test>
+        <!-- a matrix with several samples is rejected -->
+        <test expect_failure="true">
+            <conditional name="reference_transcriptome">
+                <param name="reference_transcriptome_source" value="indexed"/>
+                <param name="index" value="hg38_tx"/>
+            </conditional>
+            <param name="tcc_matrix" ftype="mtx" value="bustools_count_two_rows.mtx"/>
+            <param name="ec_file" ftype="tabular" value="bustools_count_out1.ec.txt"/>
+            <conditional name="fragment_length">
+                <param name="source" value="none"/>
+            </conditional>
+            <assert_stderr>
+                <has_text text="has 2 rows"/>
+            </assert_stderr>
+        </test>
+    </tests>
+    <help><![CDATA[
+**What it does**
+
+Estimates transcript abundances with kallisto's EM algorithm from transcript compatibility counts (TCCs):
+how many reads were compatible with each equivalence class (set of transcripts). It runs ``kallisto quant-tcc``.
+
+TCCs come from **Kallisto bus** followed by **bustools count** (TCC mode).
+Because they are counts, TCCs from several batches of reads of the same library can be added up and quantified once,
+so each read is pseudoaligned only once. On the same reads, the result equals that of **Kallisto quant**.
+
+**Inputs**
+
+- **Reference transcriptome**: the same index (or FASTA) used for **Kallisto bus**.
+- **Transcript compatibility counts**: a Matrix Market file with a single row (one sample) and one column per equivalence class.
+- **Equivalence classes**: the transcripts of each matrix column, written by **bustools count** next to the matrix
+  (number, then comma-separated 0-based transcript indices).
+- **Fragment length**: for paired-end reads, the fragment length distribution (``flens.txt``) written by **Kallisto bus**
+  for the same reads; for single-end reads, the mean and standard deviation of the fragment length.
+  Without either, effective lengths are not computed and TPMs are not comparable to those of **Kallisto quant**.
+
+**Outputs**
+
+Transcript abundances in the same format as **Kallisto quant** (tabular and HDF5), and gene abundances when a transcript to gene map is given.
+    ]]></help>
+    <expand macro="bus_citations"/>
+</tool>
