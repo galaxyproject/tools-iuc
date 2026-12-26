@@ -682,15 +682,29 @@ transform_for_plotting <- function(dds) {
 }
 
 # these are plots which are made once for each analysis
-# and the tables with the numbers behind the PCA plot and the sample-to-sample distances
-generate_generic_plots <- function(dds, factors, pca_file, pca_variance_file, sample_dists_file) {
+generate_generic_plots <- function(dds, factors, transformed) {
     library("ggplot2")
     library("ggrepel")
     library("pheatmap")
 
-    transformed <- transform_for_plotting(dds)
     p <- plotPCA(transformed, intgroup = rev(factors))
     print(p + geom_text_repel(aes_string(x = "PC1", y = "PC2", label = factor(colnames(dds))), size = 3) + geom_point())
+    dat <- assay(transformed)
+    sample_dists <- dist(t(dat))
+    mat <- as.matrix(sample_dists)
+    colors <- colorRampPalette(rev(brewer.pal(9, "Blues")))(255)
+    pheatmap(
+        mat,
+        clustering_distance_rows = sample_dists,
+        clustering_distance_cols = sample_dists,
+        col = colors,
+        main = "Sample-to-sample distances"
+    )
+    plotDispEsts(dds, main = "Dispersion estimates")
+}
+
+# the tables with the numbers behind the PCA plot and the sample-to-sample distances
+write_sample_tables <- function(transformed, factors, pca_file, pca_variance_file, sample_dists_file) {
     # the PCA behind the plot, computed as plotPCA does (on the 500 genes with
     # the highest variance), with all components instead of the first two
     rv <- rowVars(assay(transformed))
@@ -710,22 +724,11 @@ generate_generic_plots <- function(dds, factors, pca_file, pca_variance_file, sa
         data.frame(component = colnames(pca$x)[components], percent_variance = percent_var[components]),
         file = pca_variance_file, sep = "\t", quote = FALSE, row.names = FALSE
     )
-    dat <- assay(transformed)
-    sample_dists <- dist(t(dat))
-    mat <- as.matrix(sample_dists)
+    mat <- as.matrix(dist(t(assay(transformed))))
     write.table(
         data.frame(sample = rownames(mat), mat, check.names = FALSE),
         file = sample_dists_file, sep = "\t", quote = FALSE, row.names = FALSE
     )
-    colors <- colorRampPalette(rev(brewer.pal(9, "Blues")))(255)
-    pheatmap(
-        mat,
-        clustering_distance_rows = sample_dists,
-        clustering_distance_cols = sample_dists,
-        col = colors,
-        main = "Sample-to-sample distances"
-    )
-    plotDispEsts(dds, main = "Dispersion estimates")
 }
 
 # these are plots which can be made for each comparison, e.g.
@@ -1084,11 +1087,20 @@ if (verbose && !is.null(opt$custom_design_formula)) {
     cat(paste0("model coefficients (resultsNames): ", paste(resultsNames(dds), collapse = ", "), "\n"))
 }
 
+# the plots and the tables use the same transformed counts
+if (!is.null(opt$plots) || !is.null(opt$pca_table)) {
+    transformed <- transform_for_plotting(dds)
+}
+
 # create the generic plots and leave the device open
 if (!is.null(opt$plots)) {
     if (verbose) cat("creating plots\n")
     pdf(opt$plots)
-    generate_generic_plots(dds, factors, opt$pca_table, opt$pca_variance_table, opt$sample_dists_table)
+    generate_generic_plots(dds, factors, transformed)
+}
+
+if (!is.null(opt$pca_table)) {
+    write_sample_tables(transformed, factors, opt$pca_table, opt$pca_variance_table, opt$sample_dists_table)
 }
 
 n <- nlevels(colData(dds)[[primary_factor]])
