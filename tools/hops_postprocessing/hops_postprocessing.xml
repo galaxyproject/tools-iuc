@@ -1,0 +1,173 @@
+<tool id="hops_postprocessing" name="HOPS postprocessing" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>Authenticate ancient DNA candidates from MaltExtract results (HOPS/AMPS)</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="bio_tools"/>
+    <expand macro="requirements"/>
+    <expand macro="version_command"/>
+    <!-- '-m default' is intentionally not exposed: upstream HOPS 0.35 postprocessing.AMPS.r
+         crashes in default-only mode (hardcoded 16-column indexing on a 9-column table and
+         an undefined 'trg3' variable). Only 'def_anc' (default + ancient) is functional. -->
+    <command detect_errors="exit_code"><![CDATA[
+mkdir -p input_extract &&
+tar xzf '$maltextract_results' -C input_extract &&
+DEFAULT_SUMMARY=\$(find input_extract -type f -path '*/default/RunSummary.txt' | head -n 1) &&
+if [ -z "\$DEFAULT_SUMMARY" ]; then
+    echo "Error: Could not find 'default/RunSummary.txt' in the MaltExtract results archive." >&2;
+    exit 1;
+fi &&
+RESULTS_DIR=\$(dirname "\$(dirname "\$DEFAULT_SUMMARY")") &&
+if [ ! -d "\$RESULTS_DIR/ancient" ]; then
+    echo "Error: MaltExtract archive is missing the 'ancient/' directory. HOPS postprocessing requires MaltExtract output generated with the 'def_anc' (full) filter." >&2;
+    exit 1;
+fi &&
+mv "\$RESULTS_DIR" results &&
+ln -s '$taxon_list' taxon_list.txt &&
+postprocessing.AMPS.r
+    -r results/
+    -m def_anc
+    -t "\${GALAXY_SLOTS:-1}"
+    -n taxon_list.txt
+    $heatmap_json
+&& mkdir -p results/pdf_candidate_profiles
+    ]]></command>
+    <inputs>
+        <param name="maltextract_results" type="data" format="tar.gz" label="MaltExtract results archive" help="Compressed tar.gz archive produced by MaltExtract using the 'full (def_anc)' filter mode (must contain both default/ and ancient/ subdirectories)."/>
+        <param argument="-n" name="taxon_list" type="data" format="txt" label="Taxon list" help="Plain text file with one target taxon name per line, matching the taxon list used for MaltExtract (e.g. 'Yersinia pestis')."/>
+        <param argument="-j" name="heatmap_json" type="boolean" truevalue="-j" falsevalue="" checked="true" label="Export heatmap as JSON?" help="In addition to the PDF and TSV overview heatmaps, export the evidence matrix in JSON format (e.g. for MultiQC)."/>
+        <param name="output_rdata" type="boolean" checked="false" label="Output RData workspace?" help="Save the R workspace (analysis.RData) containing all intermediate postprocessing objects."/>
+    </inputs>
+    <outputs>
+        <data name="heatmap_pdf" format="pdf" from_work_dir="results/heatmap_overview_Wevid.pdf" label="${tool.name} on ${on_string}: Evidence heatmap (PDF)"/>
+        <data name="heatmap_tsv" format="tabular" from_work_dir="results/heatmap_overview_Wevid.tsv" label="${tool.name} on ${on_string}: Evidence heatmap (TSV)"/>
+        <data name="heatmap_json_out" format="json" from_work_dir="results/heatmap_overview_Wevid.json" label="${tool.name} on ${on_string}: Evidence heatmap (JSON)">
+            <filter>heatmap_json</filter>
+        </data>
+        <collection name="candidate_profiles" type="list" label="${tool.name} on ${on_string}: Candidate profile PDFs">
+            <discover_datasets pattern="(?P&lt;name&gt;.+)\.pdf$" directory="results/pdf_candidate_profiles" recurse="true" format="pdf"/>
+        </collection>
+        <data name="analysis_rdata" format="rdata" from_work_dir="results/analysis.RData" label="${tool.name} on ${on_string}: RData workspace">
+            <filter>output_rdata</filter>
+        </data>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="4">
+            <param name="maltextract_results" value="maltextract_def_anc.tar.gz" ftype="tar.gz"/>
+            <param name="taxon_list" value="taxon_list.txt" ftype="txt"/>
+            <param name="heatmap_json" value="true"/>
+            <param name="output_rdata" value="false"/>
+            <assert_command>
+                <has_text text="postprocessing.AMPS.r"/>
+                <has_text text="-m def_anc"/>
+                <has_text_matching expression="(^|\s)-j(\s|$)"/>
+            </assert_command>
+            <output name="heatmap_pdf" ftype="pdf">
+                <assert_contents>
+                    <has_text text="%PDF"/>
+                </assert_contents>
+            </output>
+            <output name="heatmap_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_line line="&quot;node&quot;&#9;&quot;sample1.rma6&quot;&#9;&quot;sample2.rma6&quot;"/>
+                    <has_line line="&quot;Yersinia_pestis&quot;&#9;4&#9;2"/>
+                    <has_line line="&quot;Mycobacterium_tuberculosis&quot;&#9;1&#9;3"/>
+                </assert_contents>
+            </output>
+            <output name="heatmap_json_out" ftype="json">
+                <assert_contents>
+                    <has_text text="&quot;sample1.rma6&quot;"/>
+                    <has_text text="&quot;Yersinia_pestis&quot;: [4]"/>
+                    <has_text text="&quot;Mycobacterium_tuberculosis&quot;: [3]"/>
+                </assert_contents>
+            </output>
+            <output_collection name="candidate_profiles" type="list" count="3">
+                <element name="stp1_sample2.rma6_Yersinia_pestis_summary" ftype="pdf">
+                    <assert_contents>
+                        <has_text text="%PDF"/>
+                    </assert_contents>
+                </element>
+                <element name="stp2_sample2.rma6_Mycobacterium_tuberculosis_summary" ftype="pdf">
+                    <assert_contents>
+                        <has_text text="%PDF"/>
+                    </assert_contents>
+                </element>
+                <element name="stp3_sample1.rma6_Yersinia_pestis_summary" ftype="pdf">
+                    <assert_contents>
+                        <has_text text="%PDF"/>
+                    </assert_contents>
+                </element>
+            </output_collection>
+        </test>
+        <test expect_num_outputs="4">
+            <param name="maltextract_results" value="maltextract_def_anc.tar.gz" ftype="tar.gz"/>
+            <param name="taxon_list" value="taxon_list.txt" ftype="tabular"/>
+            <param name="heatmap_json" value="false"/>
+            <param name="output_rdata" value="true"/>
+            <assert_command>
+                <has_text text="postprocessing.AMPS.r"/>
+                <has_text text="-m def_anc"/>
+                <has_text_matching expression="(^|\s)-j(\s|$)" negate="true"/>
+            </assert_command>
+            <output name="heatmap_pdf" ftype="pdf">
+                <assert_contents>
+                    <has_text text="%PDF"/>
+                </assert_contents>
+            </output>
+            <output name="heatmap_tsv" ftype="tabular">
+                <assert_contents>
+                    <has_line line="&quot;Yersinia_pestis&quot;&#9;4&#9;2"/>
+                </assert_contents>
+            </output>
+            <output name="analysis_rdata" ftype="rdata">
+                <assert_contents>
+                    <has_size min="100"/>
+                </assert_contents>
+            </output>
+            <output_collection name="candidate_profiles" type="list" count="3"/>
+        </test>
+        <test expect_failure="true">
+            <param name="maltextract_results" value="maltextract_default_only.tar.gz" ftype="tar.gz"/>
+            <param name="taxon_list" value="taxon_list.txt" ftype="txt"/>
+            <assert_stderr>
+                <has_text text="missing the 'ancient/' directory"/>
+            </assert_stderr>
+        </test>
+    </tests>
+    <help format="restructuredtext"><![CDATA[
+**What it does**
+
+HOPS postprocessing (``postprocessing.AMPS.r``) evaluates ancient DNA authentication signatures extracted by
+**MaltExtract** across samples and target taxa. For each sample-taxon pair, it assesses three sequential
+evidence criteria:
+
+1. **Edit distance** (score 2 / ``stp1``): declining edit-distance distribution across all reads (``default`` filter).
+2. **+ Damage** (score 3 / ``stp2``): presence of terminal C>T / G>A cytosine-deamination damage.
+3. **+ Damaged edit distance** (score 4 / ``stp3``): declining edit-distance distribution among damaged reads (``ancient`` filter).
+
+Pairs with no supporting evidence receive a score of 1.
+
+**Inputs**
+
+* **MaltExtract results archive**: the ``results.tar.gz`` archive generated by **MaltExtract** with the
+  ``full (def_anc)`` filter mode. Both ``default/`` and ``ancient/`` subdirectories are required by HOPS 0.35
+  postprocessing.
+* **Taxon list**: plain text (or tabular) file with one target taxon name per line, matching the taxon list
+  supplied to MaltExtract.
+
+.. note::
+   ``postprocessing.AMPS.r`` requires at least one sample-taxon pair to pass Step 1 (edit-distance evidence)
+   in order to plot the reduced evidence heatmap; if no candidates pass, the script exits with an error.
+
+**Outputs**
+
+* **Evidence heatmap (PDF)**: overview heatmap showing only samples and taxa with supporting evidence.
+* **Evidence heatmap (TSV)**: tab-separated table of evidence scores (1–4) for samples and taxa with evidence.
+* **Evidence heatmap (JSON)** *(optional)*: JSON representation of the evidence matrix (e.g. for MultiQC).
+* **Candidate profile PDFs**: collection of detailed multi-panel diagnostic PDFs (edit distance, damage profile,
+  alignment and read-length statistics) for every sample-taxon pair passing at least Step 1.
+* **RData workspace** *(optional)*: ``analysis.RData`` containing all intermediate R objects.
+    ]]></help>
+    <expand macro="citations"/>
+    <expand macro="creator"/>
+</tool>
