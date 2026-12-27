@@ -1,4 +1,4 @@
-<tool name="bcftools @EXECUTABLE@" id="bcftools_plugin_@PLUGIN_ID@" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+<tool name="bcftools @EXECUTABLE@" id="bcftools_plugin_@PLUGIN_ID@" version="@TOOL_VERSION@+galaxy1" profile="@PROFILE@">
     <description>plugin Sets genotypes</description>
     <macros>
         <token name="@EXECUTABLE@">setGT</token>
@@ -26,46 +26,126 @@ bcftools plugin @EXECUTABLE@
 ## Primary Input/Outputs
 @INPUT_FILE@
 
-## Plugin section
-#set $section = $sec_plugin
 --
---target-gt '$section.target_gt'
---new-gt '$section.new_gt'
+#set $target_gt_expr = $operate_on.target_gt
+#if str($target_gt_expr) == "b":
+  #set $target_gt_expr = "b:'" + str($operate_on.binom_tag) + str($operate_on.binom_cmp) + str($operate_on.binom_val) + "'"
+#end if
+-t $target_gt_expr
+#if str($operate_on.target_gt) == "q":
+  #set $section = $operate_on
+  @INCLUDE@
+  @EXCLUDE@
+#end if
+#if str($subsampling.enable) == "yes":
+  -t r:$subsampling.fraction
+  #if $subsampling.seed > 0:
+    --seed $subsampling.seed
+  #end if
+#end if
+#set $new_gt_expr = $change_to.new_gt
+#if str($new_gt_expr) == "c":
+  #set $new_gt_expr = "c:'" + str($change_to.custom_pattern) + "'"
+#end if
+-n $new_gt_expr
 
-#set $section = $sec_restrict
-@INCLUDE@
-@EXCLUDE@
 > '$output_file'
 ]]>
     </command>
     <inputs>
         <expand macro="macro_input" />
+        <conditional name="operate_on">
+            <param name="target_gt" type="select" label="Target genotypes to change">
+                <option value="./.">./. - completely missing (. or ./., depending on ploidy)</option>
+                <!-- broken option in 1.25, see: https://github.com/samtools/bcftools/issues/2625
+                bring back in 1.26
+                <option value="./x">./x - partially missing (e.g. ./0 or .|1 but not ./.)</option>
+                -->
+                <option value=".">. - partially or completely missing</option>
+                <option value="a">a - all genotypes</option>
+                <option value="b">b - heterozygous genotypes failing two-tailed binomial test</option>
+                <option value="q">q - select genotypes using inclusion/exclusion criteria below</option>
+            </param>
+            <when value="./." />
+            <!-- bring back in 1.26
+            <when value="./x" />
+            -->
+            <when value="." />
+            <when value="a" />
+            <when value="b">
+                <param name="binom_tag" type="text" label="VCF FORMAT field to use for test" help="Expects a VCF FORMAT field composed of two integer values, on which a two-tailed binomial test against the null hypothesis value1/sum(value1+value2) = 0.5 will be performed.">
+                    <validator type="regex">^[A-Za-z_][0-9A-Za-z_.]*$</validator>
+                </param>
+                <param name="binom_cmp" type="select" label="Test result must be">
+                    <option value="&lt;">&lt;</option>
+                    <option value="&lt;=">&lt;=</option>
+                    <option value="&gt;">&gt;</option>
+                    <option value="&gt;=">&gt;=</option>
+                    <sanitizer>
+                        <valid initial="">
+                            <add value="&lt;" />
+                            <add value="&gt;" />
+                            <add value="=" />
+                        </valid>
+                    </sanitizer>
+                </param>
+                <param name="binom_val" type="text" optional="false" label="this threshold" help="If the outcome of the test passes the threshold condition, the genotype column gets selected as a target column to modify. A typical use is e.g. AD&lt;1e-3, which selects heterozygous genotypes if binom.test(nAlt,nRef+nAlt,0.5)&lt;1e-3.">
+                    <validator type="empty_field" />
+                </param>
+            </when>
+            <when value="q">
+                <expand macro="macro_include" />
+                <expand macro="macro_exclude" />
+            </when>
+        </conditional>
+        <conditional name="subsampling">
+            <param name="enable" type="select" label="Randomly choose a fraction of the records selected above">
+                <option value="no">Operate on all selected records</option>
+                <option value="yes">Operate on a fracttion of the selected records</option>
+            </param>
+            <when value="no" />
+            <when value="yes">
+                <param name="fraction" type="float" min="0" max="1" value="1" label="Fraction of records to use" />
+                <param argument="--seed" type="integer" value="0" label="Fixed random number seed to use for sampling" help="Provide a non-zero number here to make the outcome of record sampling reproducible" />
+            </when>
+        </conditional>
+        <conditional name="change_to">
+            <param argument="--new-gt" type="select" label="Change selected genotypes to">
+                <option value=".">. - missing (. or ./., keeps ploidy)</option>
+                <option value="0">0 - reference allele (e.g. 0/0 or 0, keeps ploidy)</option>
+                <option value="M">M - major allele as determined from INFO/AC or FMT/GT (e.g. 1/1 or 1, keeps ploidy)</option>
+                <option value="m">m - minor (the second most common) allele as determined from INFO/AC or FMT/GT (e.g. 1/1 or 1, keeps ploidy)</option>
+                <option value="X">X - allele with bigger read depth as determined from (required) FMT/AD</option>
+                <option value="i">i - inverted phase (0|1 becomes 1|0)</option>
+                <option value="p">p - phased genotype (e.g. 0/1 becomes 0|1)</option>
+                <option value="u">u - unphased allele-sorted genotype (e.g. 1|0 becomes 0/1)</option>
+                <option value="c">c - custom genotype</option>
+            </param>
+            <when value="." />
+            <when value="0" />
+            <when value="M" />
+            <when value="m" />
+            <when value="X" />
+            <when value="i" />
+            <when value="p" />
+            <when value="u" />
+            <when value="c">
+                <param name="custom_pattern" type="text" value="./." optional="false" label="Custom genotype to set" help="e.g. 0/0, 0, 0/1, m/M, 0/X, ./., .; overrides existing ploidy; see other --new-gt options above for definitions of m, M and X">
+                    <sanitizer>
+                        <valid initial="string.ascii_letters,string.digits">
+                            <add value="." />
+                            <add value="/" />
+                            <add value="|" />
+                        </valid>
+                    </sanitizer>
+                    <validator type="regex" message="Only valid VCF genotype notation, possibly extended with the special symbols M, m or X, is allowed">^[MmX.\/|0-9]+$</validator>
+                </param>
+            </when>
+        </conditional>
         <section name="sec_restrict" title="Restrict to">
             <expand macro="macro_region_restrict" />
             <expand macro="macro_target_restrict" />
-            <expand macro="macro_include" />
-            <expand macro="macro_exclude" />
         </section>
-        <section name="sec_plugin" expanded="true" title="Plugin Options">
-            <param name="target_gt" type="select" label="Target genotypes to change">
-                <option value="./.">./. completely missing (. or ./., depending on ploidy)</option>
-                <option value="./x">./x partially missing (./0 or .|1)</option>
-                <option value=".">. partially or completely missing</option>
-                <option value="a">a all genotypes</option>
-                <option value="b">b heterozygous genotypes failing two-tailed binomial test</option>
-                <option value="q">q select genotypes using -i/-e options</option>
-            </param>
-            <param name="new_gt" type="select" label="New genotypes to set">
-                <option value=".">. missing (. or ./., keeps ploidy)</option>
-                <option value="0">0 reference allele (e.g. 0/0 or 0, keeps ploidy)</option>
-                <option value="c:GT">c:GT custom genotype (e.g. 0/0, 0, 0/1, m/M, overrides ploidy)</option>
-                <option value="c:./.">c:./. missing genotype with arbitrary ploidy</option>
-                <option value="M">M major allele</option>
-                <option value="m">m minor (the second most common) allele (e.g. 1/1 or 1, keeps ploidy)</option>
-                <option value="p">p phased genotype</option>
-                <option value="u">u unphase genotype and sort by allele (1|0 becomes 0/1)</option>
-            </param>
-	</section>
         <expand macro="macro_select_output_type" />
     </inputs>
     <outputs>
@@ -74,47 +154,64 @@ bcftools plugin @EXECUTABLE@
     <tests>
         <test>
             <param name="input_file" ftype="vcf" value="plugin1.vcf" />
-            <section name="sec_plugin">
+            <conditional name="operate_on">
                 <param name="target_gt" value="." />
+            </conditional>
+            <conditional name="change_to">
                 <param name="new_gt" value="0" />
-            </section>
+            </conditional>
             <param name="output_type" value="v" />
             <output name="output_file">
                 <assert_contents>
                     <has_text text="0/0:245" />
                 </assert_contents>
             </output>
+            <assert_stderr>
+                <has_line line="Filled 44 alleles" />
+            </assert_stderr>
         </test>
         <test>
+            <!-- set missing genotypes with DP>0 and GQ>20 to ref genotypes ("0/0")
+            slightly modified example from the plugin help -->
             <param name="input_file" ftype="vcf" value="plugin1.vcf" />
-            <section name="sec_restrict">
-                <param name="exclude" value="FMT/GQ>20"/>
-            </section>
-            <section name="sec_plugin">
+            <conditional name="operate_on">
                 <param name="target_gt" value="q" />
-                <param name="new_gt" value="." />
-            </section>
+                <param name="include" value="GT=&quot;./.&quot; &amp;&amp; FMT/DP&gt;0 &amp;&amp; GQ&gt;20" />
+            </conditional>
+            <conditional name="change_to">
+                <param name="new_gt" value="0" />
+            </conditional>
             <param name="output_type" value="v" />
             <output name="output_file">
                 <assert_contents>
-                    <has_text text="DP4=1,2,3,4;INDEL;STR=test" />
-                    <has_n_lines n="38"/>
+                    <has_text text="./.:245" />
+                    <has_text text="0/0:32:245"/>
                 </assert_contents>
             </output>
+            <assert_stderr>
+                <has_line line="Filled 36 alleles" />
+            </assert_stderr>
         </test>
         <test>
             <param name="input_file" ftype="vcf" value="plugin1.vcf" />
-            <section name="sec_plugin">
+            <conditional name="operate_on">
                 <param name="target_gt" value="." />
-                <param name="new_gt" value="c:./." />
-            </section>
+            </conditional>
+            <conditional name="change_to">
+                <param name="new_gt" value="c" />
+                <param name="custom_pattern" value="0/0" />
+            </conditional>
             <param name="output_type" value="v" />
             <output name="output_file">
                 <assert_contents>
-                    <has_text text="GT" />
-                    <has_text text="DP4=1,2,3,4;INDEL;STR=test" />
+                    <has_text text="0/0:245" />
+                    <has_text text="0/0:32:245"/>
                 </assert_contents>
             </output>
+            <assert_stderr>
+                <!-- The tool seems to miscount alleles with custom patterns -->
+                <has_line line="Filled 22 alleles" />
+            </assert_stderr>
         </test>
     </tests>
     <help><![CDATA[
