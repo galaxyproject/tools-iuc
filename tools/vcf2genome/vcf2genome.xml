@@ -1,0 +1,119 @@
+<tool id="vcf2genome" name="VCF2Genome" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>Generate consensus draft FASTA genomes from GATK VCF calls</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="requirements"/>
+    <expand macro="stdio"/>
+    <expand macro="version_command"/>
+    <command detect_errors="exit_code"><![CDATA[
+#if $input_vcf.is_of_type('vcf_bgzip'):
+    gzip -cd '$input_vcf' > input.vcf &&
+#else:
+    ln -s '$input_vcf' input.vcf &&
+#end if
+#if $reference.is_of_type('fasta.gz'):
+    gzip -cd '$reference' > reference.fa &&
+#else:
+    ln -s '$reference' reference.fa &&
+#end if
+vcf2genome -Xmx"\${GALAXY_MEMORY_MB:-2048}m"
+    -in input.vcf
+    -ref reference.fa
+    -draft draft.fa
+    #if $draft_name:
+        -draftname '$draft_name'
+    #else:
+        -draftname '${str($input_vcf.element_identifier).replace("'", "")}'
+    #end if
+    -refMod refmod.fa
+    -uncertain uncertain.fa
+    -minc $thresholds.minc
+    -minfreq $thresholds.minfreq
+    -minq $thresholds.minq
+    > '$output_stats' &&
+test -s draft.fa || { echo "Error: VCF2Genome produced no output (input VCF must contain a ##GATKCommandLine header)." >&2; exit 1; }
+    ]]></command>
+    <inputs>
+        <param name="input_vcf" argument="-in" type="data" format="vcf,vcf_bgzip" label="Input VCF file" help="GATK VCF file (UnifiedGenotyper or HaplotypeCaller all-sites VCF with a ##GATKCommandLine header)."/>
+        <param name="reference" argument="-ref" type="data" format="fasta,fasta.gz" label="Reference genome (FASTA)" help="Reference genome sequence in FASTA format."/>
+        <param name="draft_name" argument="-draftname" type="text" value="" optional="true" label="Draft sequence header name" help="FASTA header prefix for generated consensus sequences. Defaults to the input dataset name.">
+            <validator type="regex" message="Draft sequence header name may only contain letters, digits, dots, underscores, and hyphens.">^[A-Za-z0-9._-]*$</validator>
+        </param>
+        <section name="thresholds" title="Filtering Thresholds" expanded="true">
+            <param argument="-minc" type="integer" min="1" value="5" label="Minimum coverage for SNP call" help="Minimum number of reads confirming a call."/>
+            <param argument="-minfreq" type="float" min="0" max="1" value="0.8" label="Minimum SNP allele frequency" help="Minimum fraction of reads supporting the called nucleotide."/>
+            <param argument="-minq" type="integer" min="0" value="30" label="Minimum quality score" help="Minimum Phred-scaled quality score (UnifiedGenotyper) or genotype quality score (HaplotypeCaller)."/>
+        </section>
+    </inputs>
+    <outputs>
+        <data name="output_draft" format="fasta" from_work_dir="draft.fa" label="${tool.name} on ${on_string}: Draft consensus (FASTA)"/>
+        <data name="output_refmod" format="fasta" from_work_dir="refmod.fa" label="${tool.name} on ${on_string}: RefMod consensus (FASTA)"/>
+        <data name="output_uncertain" format="fasta" from_work_dir="uncertain.fa" label="${tool.name} on ${on_string}: Uncertainty-encoded consensus (FASTA)"/>
+        <data name="output_stats" format="txt" label="${tool.name} on ${on_string}: SNP call statistics"/>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="4">
+            <param name="input_vcf" value="input.vcf" ftype="vcf"/>
+            <param name="reference" value="ref.fa" ftype="fasta"/>
+            <param name="draft_name" value="Sample1"/>
+            <section name="thresholds">
+                <param name="minc" value="5"/>
+                <param name="minfreq" value="0.8"/>
+                <param name="minq" value="30"/>
+            </section>
+            <assert_command>
+                <has_text text="vcf2genome"/>
+                <has_text text="-draftname 'Sample1'"/>
+                <has_text text="-minc 5"/>
+                <has_text text="-minfreq 0.8"/>
+                <has_text text="-minq 30"/>
+            </assert_command>
+            <output name="output_draft" ftype="fasta">
+                <assert_contents>
+                    <has_line line="&gt;Sample1_draftN"/>
+                    <has_line line="ATGNACNTAC"/>
+                </assert_contents>
+            </output>
+            <output name="output_refmod" ftype="fasta">
+                <assert_contents>
+                    <has_line line="&gt;Sample1_draftRefMod"/>
+                    <has_line line="ATGTACGTAC"/>
+                </assert_contents>
+            </output>
+            <output name="output_uncertain" ftype="fasta">
+                <assert_contents>
+                    <has_line line="&gt;Sample1_draftUncertain"/>
+                    <has_line line="ATGaACNTAC"/>
+                </assert_contents>
+            </output>
+            <output name="output_stats" ftype="txt">
+                <assert_contents>
+                    <has_text text="SNP statistics"/>
+                    <has_text text="Coverage Threshold: 5"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+    <help format="restructuredtext"><![CDATA[
+**What it does**
+
+VCF2Genome generates consensus FASTA sequences from GATK VCF files (typically GATK UnifiedGenotyper or
+HaplotypeCaller all-sites VCFs), applying minimum read coverage, allele frequency, and quality score
+thresholds.
+
+**Inputs**
+
+* **Input VCF file**: GATK VCF file (plain ``vcf`` or ``vcf_bgzip``) containing a ``##GATKCommandLine`` header.
+* **Reference genome (FASTA)**: matching reference sequence in ``fasta`` or ``fasta.gz`` format.
+
+**Outputs**
+
+* **Draft consensus (FASTA)**: contains ``N`` at uncovered, low-coverage, or ambiguous positions.
+* **RefMod consensus (FASTA)**: retains reference bases at positions where no confident variant call can be made.
+* **Uncertainty-encoded consensus (FASTA)**: encodes low-coverage variant calls in lowercase and uncertain/uncovered sites explicitly.
+* **SNP call statistics**: summary report of called SNPs, reference calls, coverage, and discarded sites.
+    ]]></help>
+    <expand macro="citations"/>
+    <expand macro="creator"/>
+</tool>
