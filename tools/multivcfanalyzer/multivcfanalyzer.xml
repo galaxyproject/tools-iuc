@@ -1,0 +1,167 @@
+<tool id="multivcfanalyzer" name="MultiVCFAnalyzer" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>Jointly evaluate, filter, and align SNP calls across multiple ancient DNA VCF files</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="requirements"/>
+    <expand macro="stdio"/>
+    <expand macro="version_command"/>
+    <!-- MultiVCFAnalyzer 0.89.0 always opens input VCFs via GZIPInputStream, so plain VCFs must be gzipped -->
+    <command detect_errors="exit_code"><![CDATA[
+mkdir -p vcf_inputs out &&
+#if $reference.is_of_type('fasta.gz'):
+    gzip -cd '$reference' > reference.fa &&
+#else:
+    ln -s '$reference' reference.fa &&
+#end if
+#for $vcf in $input_vcfs:
+    #set $name = str($vcf.element_identifier).replace(' ', '_').replace('/', '_').replace("'", '')
+    #if not $name.endswith('.gz'):
+        #set $name = $name + '.gz'
+    #end if
+    #if $vcf.is_of_type('vcf_bgzip'):
+        ln -s '$vcf' 'vcf_inputs/${name}' &&
+    #else:
+        gzip -c '$vcf' > 'vcf_inputs/${name}' &&
+    #end if
+#end for
+multivcfanalyzer -Xmx"\${GALAXY_MEMORY_MB:-4096}m"
+    '${annotations.snp_eff_results or "NA"}'
+    reference.fa
+    '${annotations.reference_gff_annotations or "NA"}'
+    out
+    $thresholds.write_allele_frequencies
+    $thresholds.min_genotype_quality
+    $thresholds.min_base_coverage
+    $thresholds.min_allele_freq_hom
+    $thresholds.min_allele_freq_het
+    '${annotations.reference_gff_exclude or "NA"}'
+    vcf_inputs/*.gz
+    ]]></command>
+    <inputs>
+        <param name="input_vcfs" type="data" format="vcf,vcf_bgzip" multiple="true" min="1" label="Input VCF files" help="One or more GATK UnifiedGenotyper all-sites VCF files (plain VCF or bgzipped VCF)."/>
+        <param name="reference" type="data" format="fasta,fasta.gz" label="Reference genome (FASTA)" help="Reference genome sequence in FASTA format."/>
+        <section name="thresholds" title="Filtering Thresholds" expanded="true">
+            <param name="write_allele_frequencies" type="boolean" truevalue="T" falsevalue="F" checked="false" label="Write allele frequencies?" help="Include allele frequencies in the SNP table output ('T' or 'F')."/>
+            <param name="min_genotype_quality" type="integer" min="0" value="30" label="Minimum genotyping quality" help="Minimal GATK genotyping quality score."/>
+            <param name="min_base_coverage" type="integer" min="1" value="5" label="Minimum base coverage" help="Minimal read depth required to make a base call."/>
+            <param name="min_allele_freq_hom" type="float" min="0" max="1" value="0.9" label="Minimum allele frequency for homozygous call" help="Minimal allele fraction supporting a homozygous call."/>
+            <param name="min_allele_freq_het" type="float" min="0" max="1" value="0.9" label="Minimum allele frequency for heterozygous call" help="Minimal allele fraction for heterozygous calls."/>
+        </section>
+        <section name="annotations" title="Optional Annotations and Exclusion Regions" expanded="false">
+            <param name="snp_eff_results" type="data" format="txt" optional="true" label="SnpEff results file" help="Optional SnpEff annotation results file in text format."/>
+            <param name="reference_gff_annotations" type="data" format="gff,gff3" optional="true" label="Reference gene annotations (GFF)" help="Optional GFF gene annotation file for the reference genome."/>
+            <param name="reference_gff_exclude" type="data" format="gff,gff3" optional="true" label="Positions to exclude (GFF)" help="Optional GFF file specifying genomic intervals to exclude from SNP calling."/>
+        </section>
+        <param name="extra_outputs" type="select" multiple="true" optional="true" display="checkboxes" label="Additional outputs" help="Select optional secondary output files to include in history.">
+            <option value="snp_table_uncertain">SNP table with uncertainty calls (TSV)</option>
+            <option value="snp_table_snpeff">SNP table for SnpEff (TSV)</option>
+            <option value="snp_alignment_ref">SNP alignment including reference (FASTA)</option>
+            <option value="structure_genotypes">Structure genotypes (TSV)</option>
+            <option value="structure_genotypes_nomissing">Structure genotypes without missing data columns (TSV)</option>
+            <option value="info_txt">Run info log (TXT)</option>
+        </param>
+    </inputs>
+    <outputs>
+        <data name="snp_statistics" format="tabular" from_work_dir="out/snpStatistics.tsv" label="${tool.name} on ${on_string}: SNP statistics"/>
+        <data name="snp_table" format="tabular" from_work_dir="out/snpTable.tsv" label="${tool.name} on ${on_string}: SNP table"/>
+        <data name="snp_alignment" format="fasta" from_work_dir="out/snpAlignment.fasta" label="${tool.name} on ${on_string}: SNP alignment (FASTA)"/>
+        <data name="full_alignment" format="fasta" from_work_dir="out/fullAlignment.fasta" label="${tool.name} on ${on_string}: Full alignment (FASTA)"/>
+        <data name="output_json" format="json" from_work_dir="out/MultiVCFAnalyzer.json" label="${tool.name} on ${on_string}: Summary metrics (JSON)"/>
+        <data name="snp_table_uncertain" format="tabular" from_work_dir="out/snpTableWithUncertaintyCalls.tsv" label="${tool.name} on ${on_string}: SNP table (with uncertainty calls)">
+            <filter>extra_outputs and 'snp_table_uncertain' in extra_outputs</filter>
+        </data>
+        <data name="snp_table_snpeff" format="tabular" from_work_dir="out/snpTableForSnpEff.tsv" label="${tool.name} on ${on_string}: SNP table for SnpEff">
+            <filter>extra_outputs and 'snp_table_snpeff' in extra_outputs</filter>
+        </data>
+        <data name="snp_alignment_ref" format="fasta" from_work_dir="out/snpAlignmentIncludingRefGenome.fasta" label="${tool.name} on ${on_string}: SNP alignment with reference (FASTA)">
+            <filter>extra_outputs and 'snp_alignment_ref' in extra_outputs</filter>
+        </data>
+        <data name="structure_genotypes" format="tabular" from_work_dir="out/structureGenotypes.tsv" label="${tool.name} on ${on_string}: Structure genotypes">
+            <filter>extra_outputs and 'structure_genotypes' in extra_outputs</filter>
+        </data>
+        <data name="structure_genotypes_nomissing" format="tabular" from_work_dir="out/structureGenotypes_noMissingData-Columns.tsv" label="${tool.name} on ${on_string}: Structure genotypes (no missing data)">
+            <filter>extra_outputs and 'structure_genotypes_nomissing' in extra_outputs</filter>
+        </data>
+        <data name="info_txt" format="txt" from_work_dir="out/info.txt" label="${tool.name} on ${on_string}: Run info">
+            <filter>extra_outputs and 'info_txt' in extra_outputs</filter>
+        </data>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="5">
+            <param name="input_vcfs" value="sample1.vcf,sample2.vcf" ftype="vcf"/>
+            <param name="reference" value="ref.fa" ftype="fasta"/>
+            <section name="thresholds">
+                <param name="write_allele_frequencies" value="false"/>
+                <param name="min_genotype_quality" value="30"/>
+                <param name="min_base_coverage" value="5"/>
+                <param name="min_allele_freq_hom" value="0.9"/>
+                <param name="min_allele_freq_het" value="0.9"/>
+            </section>
+            <assert_command>
+                <has_text text="multivcfanalyzer"/>
+                <has_text text="vcf_inputs/sample1.vcf.gz"/>
+                <has_text text="vcf_inputs/sample2.vcf.gz"/>
+            </assert_command>
+            <output name="snp_statistics" ftype="tabular">
+                <assert_contents>
+                    <has_text text="SNP statistics for 2 samples."/>
+                    <has_text text="sample1.vcf.gz"/>
+                    <has_text text="sample2.vcf.gz"/>
+                </assert_contents>
+            </output>
+            <output name="snp_table" ftype="tabular">
+                <assert_contents>
+                    <has_line line="Chrom&#9;Position&#9;Ref&#9;sample1.vcf.gz&#9;sample2.vcf.gz"/>
+                    <has_line line="chr1&#9;2&#9;C&#9;T&#9;."/>
+                </assert_contents>
+            </output>
+            <output name="snp_alignment" ftype="fasta">
+                <assert_contents>
+                    <has_line line="&gt;sample1.vcf.gz"/>
+                    <has_line line="T"/>
+                    <has_line line="&gt;sample2.vcf.gz"/>
+                    <has_line line="C"/>
+                </assert_contents>
+            </output>
+            <output name="full_alignment" ftype="fasta">
+                <assert_contents>
+                    <has_line line="&gt;Reference"/>
+                    <has_line line="ACGTACGTAC"/>
+                    <has_line line="&gt;sample1.vcf.gz"/>
+                    <has_line line="ATGNACNTAC"/>
+                </assert_contents>
+            </output>
+            <output name="output_json" ftype="json">
+                <assert_contents>
+                    <has_text text="&quot;tool_name&quot;: &quot;MultiVCFAnalyzer&quot;"/>
+                    <has_text text="&quot;numVCFs&quot;: 2"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+    <help format="restructuredtext"><![CDATA[
+**What it does**
+
+MultiVCFAnalyzer jointly evaluates multiple GATK UnifiedGenotyper all-sites VCF files to generate filtered SNP
+tables, multi-sample FASTA alignments, STRUCTURE-compatible genotype matrices, and a MultiQC-compatible JSON
+summary.
+
+**Inputs**
+
+* **Input VCF files**: one or more GATK UnifiedGenotyper all-sites VCF files (``vcf`` or ``vcf_bgzip``).
+* **Reference genome (FASTA)**: matching reference sequence (``fasta`` or ``fasta.gz``).
+* **Optional annotations & exclusion regions**: SnpEff text results, gene annotation GFF, and/or genomic
+  intervals to exclude (GFF).
+
+**Outputs**
+
+* **SNP statistics & JSON metrics**: per-sample SNP counts, reference calls, fold/percent coverage, and MultiQC JSON summary.
+* **SNP table**: filtered SNP calls (``snpTable.tsv``).
+* **Alignments (FASTA)**: variable-site alignment (``snpAlignment.fasta``) and full genome alignment (``fullAlignment.fasta``).
+* **Additional outputs** *(optional)*: uncertainty-annotated SNP table, SnpEff input table, SNP alignment with reference,
+  STRUCTURE genotype matrices, and run info log.
+    ]]></help>
+    <expand macro="citations"/>
+    <expand macro="creator"/>
+</tool>
