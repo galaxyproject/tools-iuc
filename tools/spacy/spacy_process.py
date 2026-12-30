@@ -175,8 +175,11 @@ def main():
     parser = argparse.ArgumentParser(description="Process text with spaCy NLP")
     parser.add_argument("--input", required=True, help="Input text file")
     parser.add_argument("--output", required=True, help="Output file")
-    parser.add_argument("--model-dir", required=True,
-                        help="Path to a spaCy model directory (from the data manager)")
+    model = parser.add_mutually_exclusive_group(required=True)
+    model.add_argument("--model-dir",
+                       help="Path to a spaCy model directory (from the data manager)")
+    model.add_argument("--model-safetensors",
+                       help="spaCy model converted to safetensors (from the history)")
     parser.add_argument("--format", choices=["json", "conll", "conllu", "text"],
                         default="json", help="Output format")
     parser.add_argument("--annotators", required=True,
@@ -204,8 +207,20 @@ def main():
         {c for annotator in selected for c in component_map[annotator]}
     )
 
-    # Load the data-manager-installed model directory
-    nlp = spacy.load(args.model_dir)
+    if args.model_safetensors:
+        # Untrusted model from the history: loaded without running any of its code
+        from spacy_safetensors import load, UnsafeModelError
+        try:
+            nlp = load(args.model_safetensors)
+        except UnsafeModelError as e:
+            parser.exit(1, f"Error: {e}\n")
+    else:
+        # Load the data-manager-installed model directory
+        nlp = spacy.load(args.model_dir)
+
+    # The output always lists sentences; NER-only pipelines cannot split them
+    if not {"parser", "senter", "sentencizer"} & set(nlp.pipe_factories.values()):
+        nlp.add_pipe("sentencizer", first=True)
 
     # Read input text
     with open(args.input, 'r', encoding='utf-8') as f:
