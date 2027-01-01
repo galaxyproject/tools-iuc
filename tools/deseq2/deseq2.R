@@ -57,6 +57,9 @@ spec <- matrix(c(
     "factors", "f", 1, "character",
     "files_to_labels", "l", 1, "character",
     "plots", "p", 1, "character",
+    "pca_table", "N", 1, "character",
+    "pca_variance_table", "W", 1, "character",
+    "sample_dists_table", "I", 1, "character",
     "tximport", "i", 0, "logical",
     "txtype", "y", 1, "character",
     "tx2gene", "x", 1, "character", # a space-sep tx-to-gene map or GTF/GFF3 file
@@ -679,12 +682,11 @@ transform_for_plotting <- function(dds) {
 }
 
 # these are plots which are made once for each analysis
-generate_generic_plots <- function(dds, factors) {
+generate_generic_plots <- function(dds, factors, transformed) {
     library("ggplot2")
     library("ggrepel")
     library("pheatmap")
 
-    transformed <- transform_for_plotting(dds)
     p <- plotPCA(transformed, intgroup = rev(factors))
     print(p + geom_text_repel(aes_string(x = "PC1", y = "PC2", label = factor(colnames(dds))), size = 3) + geom_point())
     dat <- assay(transformed)
@@ -699,6 +701,34 @@ generate_generic_plots <- function(dds, factors) {
         main = "Sample-to-sample distances"
     )
     plotDispEsts(dds, main = "Dispersion estimates")
+}
+
+# the tables with the numbers behind the PCA plot and the sample-to-sample distances
+write_sample_tables <- function(transformed, factors, pca_file, pca_variance_file, sample_dists_file) {
+    # the PCA behind the plot, computed as plotPCA does (on the 500 genes with
+    # the highest variance), with all components instead of the first two
+    rv <- rowVars(assay(transformed))
+    select <- order(rv, decreasing = TRUE)[seq_len(min(500L, length(rv)))]
+    pca <- prcomp(t(assay(transformed)[select, ]))
+    percent_var <- 100 * pca$sdev^2 / sum(pca$sdev^2)
+    # centred data of n samples have at most n - 1 components with variance
+    components <- seq_len(min(ncol(pca$x), ncol(transformed) - 1L))
+    pca_table <- data.frame(
+        sample = colnames(transformed),
+        pca$x[, components, drop = FALSE],
+        as.data.frame(colData(transformed)[, rev(factors), drop = FALSE]),
+        check.names = FALSE
+    )
+    write.table(pca_table, file = pca_file, sep = "\t", quote = FALSE, row.names = FALSE)
+    write.table(
+        data.frame(component = colnames(pca$x)[components], percent_variance = percent_var[components]),
+        file = pca_variance_file, sep = "\t", quote = FALSE, row.names = FALSE
+    )
+    mat <- as.matrix(dist(t(assay(transformed))))
+    write.table(
+        data.frame(sample = rownames(mat), mat, check.names = FALSE),
+        file = sample_dists_file, sep = "\t", quote = FALSE, row.names = FALSE
+    )
 }
 
 # these are plots which can be made for each comparison, e.g.
@@ -1057,11 +1087,20 @@ if (verbose && !is.null(opt$custom_design_formula)) {
     cat(paste0("model coefficients (resultsNames): ", paste(resultsNames(dds), collapse = ", "), "\n"))
 }
 
+# the plots and the tables use the same transformed counts
+if (!is.null(opt$plots) || !is.null(opt$pca_table)) {
+    transformed <- transform_for_plotting(dds)
+}
+
 # create the generic plots and leave the device open
 if (!is.null(opt$plots)) {
     if (verbose) cat("creating plots\n")
     pdf(opt$plots)
-    generate_generic_plots(dds, factors)
+    generate_generic_plots(dds, factors, transformed)
+}
+
+if (!is.null(opt$pca_table)) {
+    write_sample_tables(transformed, factors, opt$pca_table, opt$pca_variance_table, opt$sample_dists_table)
 }
 
 n <- nlevels(colData(dds)[[primary_factor]])
