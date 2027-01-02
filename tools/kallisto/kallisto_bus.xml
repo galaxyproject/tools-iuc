@@ -1,0 +1,159 @@
+<tool id="kallisto_bus" name="Kallisto bus" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@PROFILE@">
+    <description>pseudoalign bulk RNA-Seq reads to a BUS file</description>
+    <macros>
+        <import>macros.xml</import>
+    </macros>
+    <expand macro="xrefs"/>
+    <expand macro="requirements"/>
+    <command detect_errors="exit_code"><![CDATA[
+        @INDEX@
+        @SET_READS@
+        kallisto bus
+            --index '$index_path'
+            --output-dir bus
+            --threads \${GALAXY_SLOTS:-1}
+            --technology bulk
+            $single_paired.lib_type
+            #if str($single_paired.single_paired_selector) == 'single':
+                '$single_reads'
+            #else:
+                --paired
+                '$forward_reads' '$reverse_reads'
+            #end if
+        && cat bus/run_info.json
+    ]]></command>
+    <inputs>
+        <expand macro="reference_input"/>
+        <conditional name="single_paired">
+            <param name="single_paired_selector" type="select" label="Single-end or paired reads">
+                <option value="paired_single" selected="true">Paired-end (individual files)</option>
+                <option value="paired_collection">Paired-end (collections)</option>
+                <option value="single">Single-end</option>
+            </param>
+            <when value="single">
+                <param name="reads" type="data" format="fastq,fastq.gz" label="Reads in FASTQ format"/>
+                <expand macro="macro_lib_type"/>
+            </when>
+            <expand macro="paired_reads_whens"/>
+        </conditional>
+    </inputs>
+    <outputs>
+        <data name="bus_output" format="bus" from_work_dir="bus/output.bus" label="${tool.name} on ${on_string}: BUS file"/>
+        <data name="ec_output" format="tabular" from_work_dir="bus/matrix.ec" label="${tool.name} on ${on_string}: equivalence classes"/>
+        <data name="transcripts_output" format="txt" from_work_dir="bus/transcripts.txt" label="${tool.name} on ${on_string}: transcript names"/>
+        <data name="flens_output" format="txt" from_work_dir="bus/flens.txt" label="${tool.name} on ${on_string}: fragment length distribution">
+            <filter>single_paired['single_paired_selector'] != 'single'</filter>
+        </data>
+        <data name="run_info" format="json" from_work_dir="bus/run_info.json" label="${tool.name} on ${on_string}: run info"/>
+    </outputs>
+    <tests>
+        <!-- paired-end, built-in index -->
+        <test expect_num_outputs="5">
+            <conditional name="reference_transcriptome">
+                <param name="reference_transcriptome_source" value="indexed"/>
+                <param name="index" value="hg38_tx"/>
+            </conditional>
+            <conditional name="single_paired">
+                <param name="single_paired_selector" value="paired_single"/>
+                <param name="forward" ftype="fastq.gz" value="hg38_F.fq.gz"/>
+                <param name="reverse" ftype="fastq.gz" value="hg38_R.fq.gz"/>
+            </conditional>
+            <!-- 49-byte header plus 32 bytes per pseudoaligned pair -->
+            <output name="bus_output" ftype="bus">
+                <assert_contents>
+                    <has_size value="11825"/>
+                </assert_contents>
+            </output>
+            <output name="ec_output" file="kallisto_bus_out1.ec" ftype="tabular"/>
+            <output name="transcripts_output" file="kallisto_bus_out1.transcripts.txt" ftype="txt"/>
+            <output name="flens_output" file="kallisto_bus_out1.flens.txt" ftype="txt"/>
+            <output name="run_info" ftype="json">
+                <assert_contents>
+                    <has_json_property_with_value property="n_processed" value="744"/>
+                    <has_json_property_with_value property="n_pseudoaligned" value="368"/>
+                    <has_json_property_with_value property="index_version" value="13"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- paired collection, reference from history, reverse stranded -->
+        <test expect_num_outputs="5">
+            <conditional name="reference_transcriptome">
+                <param name="reference_transcriptome_source" value="history"/>
+                <param name="reference" ftype="fasta" value="hg38_transcripts.fa"/>
+            </conditional>
+            <conditional name="single_paired">
+                <param name="single_paired_selector" value="paired_collection"/>
+                <param name="reads">
+                    <collection type="paired">
+                        <element name="forward" ftype="fastq.gz" value="hg38_F.fq.gz"/>
+                        <element name="reverse" ftype="fastq.gz" value="hg38_R.fq.gz"/>
+                    </collection>
+                </param>
+                <param name="lib_type" value="--rf-stranded"/>
+            </conditional>
+            <output name="bus_output" ftype="bus">
+                <assert_contents>
+                    <has_size value="7953"/>
+                </assert_contents>
+            </output>
+            <output name="ec_output" file="kallisto_bus_out2.ec" ftype="tabular"/>
+            <output name="transcripts_output" file="kallisto_bus_out1.transcripts.txt" ftype="txt"/>
+            <output name="flens_output" file="kallisto_bus_out2.flens.txt" ftype="txt"/>
+            <output name="run_info" ftype="json">
+                <assert_contents>
+                    <has_json_property_with_value property="n_pseudoaligned" value="247"/>
+                </assert_contents>
+            </output>
+            <assert_command>
+                <has_text text="--rf-stranded"/>
+            </assert_command>
+        </test>
+        <!-- single-end: no fragment length distribution -->
+        <test expect_num_outputs="4">
+            <conditional name="reference_transcriptome">
+                <param name="reference_transcriptome_source" value="indexed"/>
+                <param name="index" value="hg38_tx"/>
+            </conditional>
+            <conditional name="single_paired">
+                <param name="single_paired_selector" value="single"/>
+                <param name="reads" ftype="fastq.gz" value="hg38_F.fq.gz"/>
+            </conditional>
+            <output name="bus_output" ftype="bus">
+                <assert_contents>
+                    <has_size value="16945"/>
+                </assert_contents>
+            </output>
+            <output name="run_info" ftype="json">
+                <assert_contents>
+                    <has_json_property_with_value property="n_pseudoaligned" value="528"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+    <help><![CDATA[
+**What it does**
+
+Pseudoaligns bulk RNA-Seq reads with ``kallisto bus --technology bulk`` and writes the result as a BUS file, without quantifying it.
+Each read (or read pair) becomes one BUS record that names its equivalence class: the set of transcripts it is compatible with.
+
+Use it when reads have to be counted before they are quantified, for example when the reads of one library arrive in several batches:
+map each batch once with this tool, count transcript compatibility classes (TCCs) with **bustools count**, combine the counts,
+and estimate abundances once with **Kallisto quant-tcc**. On the same reads, this gives the same abundances as **Kallisto quant**.
+
+**Outputs**
+
+- **BUS file**: one record per pseudoaligned read or pair, unsorted. Sort it with **bustools sort**, or let **bustools count** sort it.
+- **Equivalence classes** (``matrix.ec``): equivalence class number, then the comma-separated 0-based indices of its transcripts.
+  The numbering is specific to this run: classes from different runs must be matched by their transcript sets, not by number.
+- **Transcript names** (``transcripts.txt``): the transcripts in index order.
+- **Fragment length distribution** (``flens.txt``, paired-end only): observed fragment length counts, used by **Kallisto quant-tcc** to compute effective transcript lengths.
+  Distributions from several batches of the same library can be added element-wise.
+- **Run info**: numbers of processed and pseudoaligned reads.
+
+**Single-end reads**
+
+``kallisto bus`` keeps single-end reads whose fragment would extend past the end of the transcript.
+Quantifying them with **Kallisto quant-tcc** therefore matches **Kallisto quant** with *Single overhang* enabled.
+    ]]></help>
+    <expand macro="bus_citations"/>
+</tool>

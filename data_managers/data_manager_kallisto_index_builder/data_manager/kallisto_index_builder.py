@@ -1,14 +1,13 @@
 #!/usr/bin/env python
 # Based heavily on the Bowtie 2 data manager wrapper script by Dan Blankenberg
-from __future__ import print_function
-
 import argparse
 import json
 import os
 import subprocess
 import sys
+import tempfile
 
-DEFAULT_DATA_TABLE_NAME = "kallisto_indexes"
+DEFAULT_DATA_TABLE_NAME = "kallisto_indexes_versioned"
 
 
 def get_id_name(params, dbkey, fasta_description=None):
@@ -33,14 +32,13 @@ def build_kallisto_index(data_manager_dict, options, params, sequence_id, sequen
     fasta_base_name = os.path.split(options.fasta_filename)[-1]
     sym_linked_fasta_filename = os.path.join(target_directory, fasta_base_name)
     os.symlink(options.fasta_filename, sym_linked_fasta_filename)
-    args = ['kallisto', 'index']
-    args.extend([sym_linked_fasta_filename, '-i', sequence_id])
-    proc = subprocess.Popen(args=args, shell=False, cwd=target_directory)
-    return_code = proc.wait()
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        args = ['kallisto', 'index', '--threads', str(options.threads), '--tmp', os.path.join(tmp_dir, 'kallisto'), '--index', sequence_id, sym_linked_fasta_filename]
+        return_code = subprocess.call(args=args, shell=False, cwd=target_directory)
     if return_code:
         print("Error building index.", file=sys.stderr)
         sys.exit(return_code)
-    data_table_entry = dict(value=sequence_id, dbkey=options.fasta_dbkey, name=sequence_name, path=sequence_id)
+    data_table_entry = dict(value=sequence_id, dbkey=options.fasta_dbkey, name=sequence_name, path=sequence_id, version=options.index_version)
     _add_data_table_entry(data_manager_dict, data_table_name, data_table_entry)
 
 
@@ -58,7 +56,9 @@ def main():
     parser.add_argument('--fasta_filename', dest='fasta_filename', action='store', type=str, default=None)
     parser.add_argument('--fasta_dbkey', dest='fasta_dbkey', action='store', type=str, default=None)
     parser.add_argument('--fasta_description', dest='fasta_description', action='store', type=str, default=None)
-    parser.add_argument('--data_table_name', dest='data_table_name', action='store', type=str, default='kallisto_indexes')
+    parser.add_argument('--data_table_name', dest='data_table_name', action='store', type=str, default=DEFAULT_DATA_TABLE_NAME)
+    parser.add_argument('--index_version', dest='index_version', action='store', type=str, required=True)
+    parser.add_argument('--threads', dest='threads', action='store', type=int, default=1)
     options = parser.parse_args()
 
     filename = options.output
